@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="MarkType Themes and Publishing Export">
+  <defs>
+    <filter id="panelShadow" x="-4%" y="-6%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.06" />
+    </filter>
+  </defs>
+
+  <rect width="1120" height="340" rx="16" fill="#F2F5F5" />
+
+  <!-- Left Card: 6 Paired Light/Dark Theme Families -->
+  <g filter="url(#panelShadow)">
+    <rect x="24" y="22" width="526" height="296" rx="14" fill="#FFFFFF" stroke="#D8E0E0" stroke-width="1" />
+  </g>
+  <text x="48" y="56" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#182121">12 套双色主题家族 + 自定义 TOML</text>
+  <text x="48" y="78" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" fill="#5C6B6B">每套主题均含经过 WCAG 对比度校准的浅色 / 深色双版本，支持跟随系统自动切换</text>
+
+  <!-- 6 Swatch Cards (3x2 grid) using exact ThemeFamily hexes from src/desktop/theme.rs -->
+  <!-- 1. Paper -->
+  <g transform="translate(48, 98)">
+    <rect width="148" height="86" rx="10" fill="#FDFDFC" stroke="#E5E4DE" />
+    <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#16181D" />
+    <circle cx="24" cy="28" r="10" fill="#C85A36" />
+    <circle cx="123" cy="28" r="8" fill="#E07B59" />
+    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#1C1E22">素白 Paper</text>
+    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#6E717A">#C85A36</text>
+  </g>
+
+  <!-- 2. Warm Paper -->
+  <g transform="translate(212, 98)">
+    <rect width="148" height="86" rx="10" fill="#FBF8F2" stroke="#DFD7C8" />
+    <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#1E1B18" />
+    <circle cx="24" cy="28" r="10" fill="#B8562F" />
+    <circle cx="123" cy="28" r="8" fill="#DB7F58" />
+    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#26211B">暖纸 Warm</text>
+    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#746A5E">#B8562F</text>
+  </g>
+
+  <!-- 3. Sakura -->
+  <g transform="translate(376, 98)">
+    <rect width="148" height="86" rx="10" fill="#FFF9FB" stroke="#E9D4DC" />
+    <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#1D171A" />
+    <circle cx="24" cy="28" r="10" fill="#C94E78" />
+    <circle cx="123" cy="28" r="8" fill="#E4769B" />
+    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#2A1F24">樱雾 Sakura</text>
+    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#7A666F">#C94E78</text>
+  </g>
+
+  <!-- 4. Slate -->
+  <g transform="translate(48, 200)">
+    <rect width="148" height="86" rx="10" fill="#F8FAFA" stroke="#366D6B" stroke-width="1.6" />
+    <path d="M98 1.5 H139 A8.5 8.5 0 0 1 146.5 10 V76 A8.5 8.5 0 0 1 139 84.5 H98 Z" fill="#151B1C" />
+    <circle cx="24" cy="28" r="10" fill="#366D6B" />
+    <circle cx="123" cy="28" r="8" fill="#56A8A5" />
+    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#182121">黛青 Slate</text>
+    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#5C6B6B">#366D6B</text>
+  </g>
+
+  <!-- 5. Forest -->
+  <g transform="translate(212, 200)">
+    <rect width="148" height="86" rx="10" fill="#F7FAF7" stroke="#D0DDD0" />
+    <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#141A15" />
+    <circle cx="24" cy="28" r="10" fill="#2F7449" />
+    <circle cx="123" cy="28" r="8" fill="#54AE76" />
+    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#19231B">松烟 Forest</text>
+    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#5B6C5E">#2F7449</text>
+  </g>
+
+  <!-- 6. Graphite -->
+  <g transform="translate(376, 200)">
+    <rect width="148" height="86" rx="10" fill="#FAFAFC" stroke="#D6D7E0" />
+    <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#141519" />
+    <circle cx="24" cy="28" r="10" fill="#4466CC" />
+    <circle cx="123" cy="28" r="8" fill="#6F8EF0" />
+    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#1C1D24">玄石 Graphite</text>
+    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#626472">#4466CC</text>
+  </g>
+
+  <!-- Right Card: Publishing-Grade Export Pipeline -->
+  <g filter="url(#panelShadow)">
+    <rect x="570" y="22" width="526" height="296" rx="14" fill="#FFFFFF" stroke="#D8E0E0" stroke-width="1" />
+  </g>
+  <text x="594" y="56" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#182121">出版级一键导出引擎</text>
+  <text x="594" y="78" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" fill="#5C6B6B">从同一份权威 UTF-8 Markdown 源码出发，同时支持印刷级排版与离线静态分享</text>
+
+  <!-- Source Box -->
+  <rect x="594" y="106" width="152" height="176" rx="10" fill="#F8FAFA" stroke="#D4DCDD" />
+  <text x="610" y="130" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">权威 Markdown</text>
+  <g font-family="'Consolas', monospace" font-size="11" fill="#5C6B6B">
+    <text x="610" y="156">---</text>
+    <text x="610" y="172">title: "技术指南"</text>
+    <text x="610" y="188">author: "MarkType"</text>
+    <text x="610" y="204">---</text>
+    <text x="610" y="228">$$E = mc^2$$</text>
+    <text x="610" y="246">```mermaid</text>
+    <text x="610" y="264">| 表格 | 批注 |</text>
+  </g>
+
+  <!-- Arrows -->
+  <path d="M746 164 H788" fill="none" stroke="#366D6B" stroke-width="1.6" />
+  <polygon points="786,160 794,164 786,168" fill="#366D6B" />
+  <path d="M746 236 H788" fill="none" stroke="#C85A36" stroke-width="1.6" />
+  <polygon points="786,232 794,236 786,240" fill="#C85A36" />
+
+  <!-- Output 1: Typst PDF -->
+  <rect x="796" y="106" width="276" height="106" rx="10" fill="#EEF5F4" stroke="#366D6B" stroke-opacity="0.55" />
+  <text x="814" y="130" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#182121">Typst PDF  (Ctrl+Shift+P)</text>
+  <text x="814" y="150" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#465454">内置 3 套中英双语模板 + 自定义模板目录</text>
+  <g transform="translate(814, 166)">
+    <rect width="78" height="24" rx="6" fill="#FFFFFF" stroke="#B7CECD" />
+    <text x="39" y="16" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#366D6B">现代技术文档</text>
+    <rect x="86" width="78" height="24" rx="6" fill="#FFFFFF" stroke="#B7CECD" />
+    <text x="125" y="16" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#366D6B">正式规格书</text>
+    <rect x="172" width="72" height="24" rx="6" fill="#FFFFFF" stroke="#B7CECD" />
+    <text x="208" y="16" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#366D6B">简洁汇报</text>
+  </g>
+
+  <!-- Output 2: Standalone HTML5 -->
+  <rect x="796" y="224" width="276" height="72" rx="10" fill="#FDF5F2" stroke="#C85A36" stroke-opacity="0.45" />
+  <text x="814" y="248" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#1C1E22">单文件 HTML5  (Ctrl+Shift+E)</text>
+  <text x="814" y="270" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#5D514D">主题 CSS · MathML · Mermaid SVG · 可选 Base64 图片内联</text>
+</svg>

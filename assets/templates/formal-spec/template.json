@@ -1,0 +1,18 @@
+{
+  "id": "formal-spec",
+  "name": "正式规格书 / 手册",
+  "nameEn": "Formal Spec / Manual",
+  "description": "经典工程规范与手册版式：宋体正文 + 黑体层级标题、双线庄重封面、目录与标准三线表。",
+  "descriptionEn": "Classic engineering manual layout: serif body, bold sans headings, double-rule cover, TOC, and three-line tables.",
+  "version": "1.0.0",
+  "author": "MarkType",
+  "tags": ["双线封面", "黑体标题", "工程规范"],
+  "tagsEn": ["Double-Rule Cover", "Spec Manual", "Three-Line Table"],
+  "entry": "template.typ",
+  "defaults": {
+    "showCover": true,
+    "showToc": true,
+    "tocDepth": 2,
+    "shiftHeadings": true
+  }
+}

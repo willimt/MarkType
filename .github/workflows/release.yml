@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Ensure Inno Setup 6 is installed
+        run: |
+          $found = $null -ne (Get-Command iscc -ErrorAction SilentlyContinue)
+          if (-not $found) {
+              $candidates = @(
+                  "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe",
+                  "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                  "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+              )
+              $found = $null -ne ($candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1)
+          }
+          if (-not $found) {
+              choco install innosetup -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run verification checks & build portable + installer packages
+        run: |
+          .\scripts\build.ps1 -Check -Installer -NoPause
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = $env:INPUT_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+              if ($env:REF_TYPE -eq "tag") {
+                  $tag = $env:REF_NAME
+              } else {
+                  $verMatch = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+                  if (-not $verMatch) {
+                      Write-Error "Unable to determine version from Cargo.toml"
+                      exit 1
+                  }
+                  $tag = "v$($verMatch.Matches[0].Groups[1].Value)"
+              }
+          }
+
+          $zipSha = (Get-Content "dist\MarkType-windows-x64.zip.sha256" -Raw).Trim()
+          $exeSha = (Get-Content "dist\MarkType-windows-x64-setup.exe.sha256" -Raw).Trim()
+
+          $notesLines = @(
+              "## MarkType $tag (Windows x64)",
+              "",
+              "### Downloads",
+              "- **Portable**: ``MarkType-windows-x64.zip`` — Extract and run ``marktype.exe`` (解压即用)",
+              "- **Installer**: ``MarkType-windows-x64-setup.exe`` — Windows x64 installer with optional desktop shortcut & ``.md`` / ``.markdown`` association (安装向导)",
+              "",
+              "### SHA-256 Checksums",
+              '```text',
+              $zipSha,
+              $exeSha,
+              '```'
+          )
+          $notes = ($notesLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\release-notes.md"), $notes)
+
+          $assets = @(
+              "dist\MarkType-windows-x64.zip",
+              "dist\MarkType-windows-x64.zip.sha256",
+              "dist\MarkType-windows-x64-setup.exe",
+              "dist\MarkType-windows-x64-setup.exe.sha256"
+          )
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+              gh release upload $tag @assets --clobber
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              gh release edit $tag --title "MarkType $tag" --notes-file "dist\release-notes.md"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+              gh release create $tag @assets --title "MarkType $tag" --notes-file "dist\release-notes.md"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

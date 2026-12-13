@@ -1,0 +1,43 @@
+; MarkType Windows Inno Setup Script
+
+[Setup]
+AppId={{8F6C2C4E-42A1-4F3B-9B9A-6E1C4C0D2026}
+AppName=MarkType
+AppVersion=0.1.0
+AppPublisher=MarkType
+DefaultDirName={localappdata}\Programs\MarkType
+DefaultGroupName=MarkType
+SetupIconFile=..\..\assets\icons\marktype.ico
+UninstallDisplayIcon={app}\marktype.exe
+OutputDir=..\..\dist
+OutputBaseFilename=MarkType-windows-x64-setup
+Compression=lzma2/ultra64
+SolidCompression=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional tasks:"
+Name: "assocmd"; Description: "Associate .md and .markdown files with MarkType"; GroupDescription: "File associations:"
+
+[Files]
+Source: "..\..\dist\MarkType\marktype.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\MarkType"; Filename: "{app}\marktype.exe"
+Name: "{autodesktop}\MarkType"; Filename: "{app}\marktype.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\MarkType.Markdown"; ValueType: string; ValueData: "Markdown Document (MarkType)"; Flags: uninsdeletekey; Tasks: assocmd
+Root: HKCU; Subkey: "Software\Classes\MarkType.Markdown\DefaultIcon"; ValueType: string; ValueData: """{app}\marktype.exe"",0"; Tasks: assocmd
+Root: HKCU; Subkey: "Software\Classes\MarkType.Markdown\shell\open\command"; ValueType: string; ValueData: """{app}\marktype.exe"" ""%1"""; Tasks: assocmd
+Root: HKCU; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "MarkType.Markdown"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assocmd
+Root: HKCU; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: string; ValueName: "MarkType.Markdown"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assocmd
+
+[Run]
+Filename: "{app}\marktype.exe"; Description: "Launch MarkType"; Flags: nowait postinstall skipifsilent

@@ -1,0 +1,18 @@
+{
+  "id": "brief-report",
+  "name": "简洁汇报 / 纪要",
+  "nameEn": "Brief Report / Minutes",
+  "description": "克制紧凑的高扫读性简报版式：默认无封面，题头信息卡 + 黛青点缀 + 细线表格，适合周报与会议纪要。",
+  "descriptionEn": "Compact high-scannability briefing layout without cover by default, featuring header card and slate-teal accents.",
+  "version": "1.0.0",
+  "author": "MarkType",
+  "tags": ["黛青简报", "无封面", "会议纪要"],
+  "tagsEn": ["Slate Briefing", "No Cover", "Minutes"],
+  "entry": "template.typ",
+  "defaults": {
+    "showCover": false,
+    "showToc": false,
+    "tocDepth": 2,
+    "shiftHeadings": true
+  }
+}

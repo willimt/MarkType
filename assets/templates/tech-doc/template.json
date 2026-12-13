@@ -1,0 +1,18 @@
+{
+  "id": "tech-doc",
+  "name": "现代技术文档",
+  "nameEn": "Modern Tech Doc",
+  "description": "暖纸衬线阅读排版与克制赤陶点缀，适合长篇技术指南、架构设计文档与个人知识出版。",
+  "descriptionEn": "Warm parchment editorial typography with restrained terracotta accents for technical guides and architecture docs.",
+  "version": "1.0.0",
+  "author": "MarkType",
+  "tags": ["暖纸衬线", "编辑留白", "现代代码卡片"],
+  "tagsEn": ["Warm Parchment", "Editorial", "Code Cards"],
+  "entry": "template.typ",
+  "defaults": {
+    "showCover": true,
+    "showToc": true,
+    "tocDepth": 3,
+    "shiftHeadings": true
+  }
+}

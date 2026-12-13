@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="paperGrad" x1="128" y1="14" x2="128" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEFEFC"/>
+      <stop offset="100%" stop-color="#F3EDE2"/>
+    </linearGradient>
+    <linearGradient id="ribbonGrad" x1="175" y1="14" x2="175" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D4653F"/>
+      <stop offset="100%" stop-color="#B84C29"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect x="16" y="16" width="224" height="224" rx="50"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer warm-paper squircle fill + subtle inner top highlight -->
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#paperGrad)"/>
+  <rect x="16" y="16" width="224" height="224" rx="50" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="2"/>
+
+  <!-- Top-right editorial bookmark ribbon tucked cleanly inside card border -->
+  <g clip-path="url(#cardClip)">
+    <path d="M160 14 H192 V66 L176 53 L160 66 Z" fill="url(#ribbonGrad)"/>
+  </g>
+
+  <!-- Crisp outer warm-stone frame -->
+  <rect x="14" y="14" width="228" height="228" rx="52" stroke="#D6CDC0" stroke-width="4"/>
+
+  <!-- Bold geometric charcoal ink M monogram -->
+  <path d="M54 74 H80 L128 134 L176 74 H202 V176 H176 V114 L134 164 H122 L80 114 V176 H54 Z" fill="#1C1E22"/>
+
+  <!-- Typesetting baseline accent -->
+  <rect x="54" y="196" width="104" height="10" rx="5" fill="#C85A36"/>
+  <rect x="166" y="196" width="36" height="10" rx="5" fill="#D6CDC0"/>
+</svg>
