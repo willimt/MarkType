@@ -591,7 +591,7 @@ pub(crate) fn render_sidebar(
                     .child(tr(lang, "sidebar.recent_empty")),
             );
         } else {
-            for (idx, path) in recent_paths.iter().take(12).enumerate() {
+            for (idx, path) in recent_paths.iter().enumerate() {
                 let open_recent = on_open_entry.clone();
                 let p_clone = path.clone();
                 let is_active = active_file.is_some_and(|p| p == path);

@@ -4,6 +4,7 @@ use crate::rich_editor::{
     formats::{BlockSpan, MarkdownFormat},
     model::Node,
 };
+use std::borrow::Cow;
 
 /// The source the document was read from, block by block, so writing the
 /// document back keeps the exact bytes of every block left untouched.
@@ -28,9 +29,9 @@ impl Baseline {
         spans: &[BlockSpan],
         normalized: &str,
         raw_source: String,
-        norm_to_orig: &[usize],
+        norm_to_orig: &OriginalOffsets,
     ) -> Self {
-        let map = |idx: usize| norm_to_orig[idx.min(normalized.len())];
+        let map = |idx: usize| norm_to_orig.original(idx.min(normalized.len()));
         let mut entries = Vec::with_capacity(spans.len());
         let mut by_key: std::collections::HashMap<String, Vec<usize>> = Default::default();
         let mut index = 0;
@@ -95,44 +96,153 @@ pub(super) fn is_empty_paragraph(node: &Node) -> bool {
 }
 
 pub(super) fn same_blocks(a: &Node, b: &Node) -> bool {
-    let blocks = |doc: &Node| -> Vec<Node> {
-        (0..doc.child_count())
-            .map(|i| doc.child(i).clone())
-            .filter(|n| !is_empty_paragraph(n))
-            .collect()
-    };
-    blocks(a) == blocks(b)
+    fn blocks(doc: &Node) -> impl Iterator<Item = &Node> {
+        doc.content()
+            .iter()
+            .filter(|node| !is_empty_paragraph(node))
+    }
+    blocks(a).eq(blocks(b))
 }
 
-pub(super) fn normalize_line_endings_with_map(source: &str) -> (String, Vec<usize>, bool) {
-    let bytes = source.as_bytes();
-    let mut crlf_count = 0usize;
-    let mut lf_count = 0usize;
-    let mut normalized = String::with_capacity(source.len());
-    let mut norm_to_orig = Vec::with_capacity(source.len() + 1);
+/// A fully round-tripped document with one independently readable block.
+/// Only this block can change before the next full-document validation.
+pub(super) struct VerifiedBlock {
+    doc: Node,
+    index: usize,
+    prefix: usize,
+    suffix: usize,
+}
 
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            crlf_count += 1;
-            lf_count += 1;
-            norm_to_orig.push(i);
-            normalized.push('\n');
-            i += 2;
-        } else {
-            let ch = source[i..].chars().next().unwrap();
-            let ch_len = ch.len_utf8();
-            if ch == '\n' {
-                lf_count += 1;
-            }
-            for k in 0..ch_len {
-                norm_to_orig.push(i + k);
-            }
-            normalized.push(ch);
-            i += ch_len;
+impl VerifiedBlock {
+    pub(super) fn from_parse(
+        doc: &Node,
+        head: usize,
+        text: &str,
+        spans: &[BlockSpan],
+        offsets: &OriginalOffsets,
+    ) -> Option<Self> {
+        // Ambiguous source ranges and document-wide link/footnote definitions
+        // always go through the complete parser.
+        if spans.len() != doc.child_count()
+            || spans.iter().any(|span| span.nodes != 1)
+            || text.contains("]:")
+        {
+            return None;
         }
+        let (index, _) = doc.content().find_index(head, -1);
+        let span = spans.get(index)?;
+        let start = offsets.original(span.range.start);
+        let end = offsets.original(span.range.end);
+        let line = text.get(start..end)?.trim_end_matches(['\r', '\n']);
+        let end = start + line.len();
+        let left = &text[..start];
+        let right = &text[end..];
+        if !(left.is_empty() || left.ends_with("\n\n") || left.ends_with("\r\n\r\n"))
+            || !(matches!(right, "" | "\n" | "\r\n")
+                || right.starts_with("\n\n")
+                || right.starts_with("\r\n\r\n"))
+            || !Self::standalone(doc.child(index), line)
+        {
+            return None;
+        }
+        Some(Self {
+            doc: doc.clone(),
+            index,
+            prefix: start,
+            suffix: right.len(),
+        })
     }
-    norm_to_orig.push(bytes.len());
-    let mostly_crlf = crlf_count > 0 && crlf_count * 2 >= lf_count;
-    (normalized, norm_to_orig, mostly_crlf)
+
+    // A single line starting as plain prose or an ATX heading cannot start a
+    // container, definition, HTML block, code fence, front matter or table.
+    fn standalone(node: &Node, line: &str) -> bool {
+        !line.contains(['\r', '\n'])
+            // Treat possible hard breaks at the end of a line in their original
+            // context, rather than substituting end-of-input for a line ending.
+            && !line.ends_with(['\\', ' ', '\t'])
+            && match node.ty().name() {
+                "heading" => line.starts_with('#'),
+                "paragraph" => line.starts_with(char::is_alphabetic),
+                _ => false,
+            }
+    }
+
+    pub(super) fn validate_edit(
+        &self,
+        markdown: &MarkdownFormat,
+        doc: &Node,
+        previous: &str,
+        candidate: &str,
+    ) -> Option<Self> {
+        if self.doc.child_count() != doc.child_count()
+            || !self.doc.same_markup(doc)
+            || self
+                .doc
+                .content()
+                .iter()
+                .zip(doc.content().iter())
+                .enumerate()
+                .any(|(i, (a, b))| i != self.index && !a.ptr_eq(b))
+        {
+            return None;
+        }
+        let line = candidate
+            .strip_prefix(&previous[..self.prefix])?
+            .strip_suffix(&previous[previous.len() - self.suffix..])?;
+        let block = doc.child(self.index);
+        if !block.same_markup(self.doc.child(self.index))
+            || !Self::standalone(block, line)
+            || line.contains("]:")
+        {
+            return None;
+        }
+        let (parsed, _) = markdown.parse_blocks(doc.schema(), line).ok()?;
+        if parsed.child_count() != 1 || parsed.child(0) != block {
+            return None;
+        }
+        Some(Self {
+            doc: doc.clone(),
+            ..*self
+        })
+    }
+}
+
+/// Normalized offsets immediately after CRLF pairs. All other bytes retain
+/// their relative positions, so LF files need no mapping table at all.
+pub(super) struct OriginalOffsets(Vec<usize>);
+
+impl OriginalOffsets {
+    pub(super) fn original(&self, pos: usize) -> usize {
+        pos + self.0.partition_point(|&after| after <= pos)
+    }
+}
+
+pub(super) fn normalize_line_endings_with_map(
+    source: &str,
+) -> (Cow<'_, str>, OriginalOffsets, bool) {
+    if !source.as_bytes().contains(&b'\r') {
+        return (Cow::Borrowed(source), OriginalOffsets(Vec::new()), false);
+    }
+    let mut normalized = String::new();
+    let mut offsets = Vec::new();
+    let mut start = 0;
+    for (at, _) in source.match_indices("\r\n") {
+        if start == 0 {
+            normalized.reserve(source.len());
+        }
+        normalized.push_str(&source[start..at]);
+        normalized.push('\n');
+        offsets.push(normalized.len());
+        start = at + 2;
+    }
+    if offsets.is_empty() {
+        return (Cow::Borrowed(source), OriginalOffsets(offsets), false);
+    }
+    normalized.push_str(&source[start..]);
+    let mostly_crlf = offsets.len() * 2 >= normalized.matches('\n').count();
+    (
+        Cow::Owned(normalized),
+        OriginalOffsets(offsets),
+        mostly_crlf,
+    )
 }

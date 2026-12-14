@@ -45,7 +45,10 @@ if (-not $isccPath) {
     exit 1
 }
 
-& $isccPath (Join-Path $Root "packaging\windows\setup.iss")
+$verMatch = Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+$appVersion = if ($verMatch) { $verMatch.Matches[0].Groups[1].Value } else { "0.2.0" }
+
+& $isccPath "/DAppVersion=$appVersion" (Join-Path $Root "packaging\windows\setup.iss")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $InstallerPath = Join-Path $Root "dist\MarkType-windows-x64-setup.exe"

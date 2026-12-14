@@ -118,8 +118,11 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
     (text, spans)
 }
 
-pub(super) fn parse_hex_rgb(raw: &str) -> Option<u32> {
+pub(in crate::desktop) fn parse_hex_rgb(raw: &str) -> Option<u32> {
     let s = raw.trim().strip_prefix('#')?;
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match s.len() {
         3 => {
             let r = u8::from_str_radix(&s[0..1], 16).ok()? * 0x11;
@@ -131,6 +134,15 @@ pub(super) fn parse_hex_rgb(raw: &str) -> Option<u32> {
         8 => u32::from_str_radix(&s[..6], 16).ok(),
         _ => None,
     }
+}
+
+#[::core::prelude::v1::test]
+fn colors_are_checked_before_slicing() {
+    assert_eq!(parse_hex_rgb("#红"), None);
+    assert_eq!(parse_hex_rgb("#1é"), None);
+    assert_eq!(parse_hex_rgb("#12345蓝"), None);
+    assert_eq!(parse_hex_rgb("#aBc"), Some(0xAABBCC));
+    assert_eq!(parse_hex_rgb("#ff770033"), Some(0xFF7700));
 }
 
 /// Split a plain text span around currency-safe inline `$...$` / `$$...$$` math

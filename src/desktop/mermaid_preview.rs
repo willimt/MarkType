@@ -529,6 +529,41 @@ fn inject_svg_text_selection(svg: &str, fill_hex: &str, fill_opacity: f32) -> St
     out
 }
 
+fn diamond_boundary_y_top(dst: &NodeLayout, end_x: f32) -> f32 {
+    if dst.shape != NodeShape::Diamond {
+        return dst.y;
+    }
+    let dst_cx = dst.x + dst.width * 0.5;
+    let half_w = (dst.width * 0.5).max(1.0);
+    let frac = ((end_x - dst_cx).abs() / half_w).min(1.0);
+    dst.y + (dst.height * 0.5) * frac
+}
+
+fn diamond_boundary_x_left(dst: &NodeLayout, end_y: f32) -> f32 {
+    if dst.shape != NodeShape::Diamond {
+        return dst.x;
+    }
+    let dst_cy = dst.y + dst.height * 0.5;
+    let half_h = (dst.height * 0.5).max(1.0);
+    let frac = ((end_y - dst_cy).abs() / half_h).min(1.0);
+    dst.x + (dst.width * 0.5) * frac
+}
+
+fn compute_td_dst_x(dst: &NodeLayout, in_rank: usize, in_count: usize) -> f32 {
+    let dst_cx = dst.x + dst.width * 0.5;
+    if in_count <= 1 {
+        return dst_cx;
+    }
+    let max_spread = if dst.shape == NodeShape::Diamond {
+        dst.width * 0.28
+    } else {
+        dst.width * 0.35
+    };
+    let spread = max_spread.min(24.0 * (in_count as f32 - 1.0));
+    let t = in_rank as f32 / (in_count as f32 - 1.0) - 0.5;
+    dst_cx + t * spread
+}
+
 fn estimate_label_visual_width(lines: &[String], layout_width: f32) -> f32 {
     let line_est = lines
         .iter()
@@ -719,6 +754,36 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
         let max_rank_len = ranks.iter().map(Vec::len).max().unwrap_or(0);
         if ranks.len() >= 3 && max_rank_len <= 3 {
             const SIBLING_GAP: f32 = 56.0;
+
+            // Pre-scan symmetric 2-node ranks so parallel branches share uniform
+            // column centers instead of jogging side-to-side when box widths differ.
+            let mut max_sym2_left_w = 0.0_f32;
+            let mut max_sym2_right_w = 0.0_f32;
+            for rank in &ranks {
+                if rank.len() == 2 {
+                    let mut row = rank.clone();
+                    row.sort_by(|a, b| layout.nodes[a].x.total_cmp(&layout.nodes[b].x));
+                    let left_out = out_deg.get(&row[0]).copied().unwrap_or(0);
+                    let right_out = out_deg.get(&row[1]).copied().unwrap_or(0);
+                    let is_asym_leaf =
+                        (left_out == 0 && right_out > 0) || (right_out == 0 && left_out > 0);
+                    if !is_asym_leaf {
+                        max_sym2_left_w = max_sym2_left_w.max(layout.nodes[&row[0]].width);
+                        max_sym2_right_w = max_sym2_right_w.max(layout.nodes[&row[1]].width);
+                    }
+                }
+            }
+            let (sym2_left_cx, sym2_right_cx) =
+                if (max_sym2_left_w - max_sym2_right_w).abs() <= 80.0 {
+                    let half_span = (max_sym2_left_w.max(max_sym2_right_w) + SIBLING_GAP) * 0.5;
+                    (-half_span, half_span)
+                } else {
+                    (
+                        -(SIBLING_GAP * 0.5 + max_sym2_left_w * 0.5),
+                        SIBLING_GAP * 0.5 + max_sym2_right_w * 0.5,
+                    )
+                };
+
             for rank in &ranks {
                 if rank.len() == 1 {
                     if let Some(n) = layout.nodes.get_mut(&rank[0]) {
@@ -749,15 +814,14 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
                             rn.x = lw * 0.5 + SIBLING_GAP;
                         }
                     } else {
-                        // Symmetric parallel fork: center the pair around x = 0.
+                        // Symmetric parallel fork: align left/right column centers uniformly.
                         let lw = layout.nodes[&row[0]].width;
                         let rw = layout.nodes[&row[1]].width;
-                        let total = lw + SIBLING_GAP + rw;
                         if let Some(ln) = layout.nodes.get_mut(&row[0]) {
-                            ln.x = -total * 0.5;
+                            ln.x = sym2_left_cx - lw * 0.5;
                         }
                         if let Some(rn) = layout.nodes.get_mut(&row[1]) {
-                            rn.x = -total * 0.5 + lw + SIBLING_GAP;
+                            rn.x = sym2_right_cx - rw * 0.5;
                         }
                     }
                 } else {
@@ -982,6 +1046,35 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
     const GUTTER_MARGIN: f32 = 24.0;
     const LANE_STEP: f32 = 18.0;
 
+    // Precompute direct side exits from diamonds in TD mode so clean 1-per-side
+    // branches can exit horizontally from the diamond's left/right tips.
+    let mut diamond_left_out: HashMap<String, usize> = HashMap::new();
+    let mut diamond_right_out: HashMap<String, usize> = HashMap::new();
+    if is_td {
+        for (idx, edge) in layout.edges.iter().enumerate() {
+            if route_kinds[idx] != RouteKind::Direct {
+                continue;
+            }
+            let (Some(src), Some(dst)) = (nodes.get(&edge.from), nodes.get(&edge.to)) else {
+                continue;
+            };
+            if src.shape != NodeShape::Diamond {
+                continue;
+            }
+            let in_list = incoming_direct.get(&edge.to);
+            let in_rank = in_list
+                .and_then(|l| l.iter().position(|&i| i == idx))
+                .unwrap_or(0);
+            let in_count = in_list.map(Vec::len).unwrap_or(1);
+            let end_x = compute_td_dst_x(dst, in_rank, in_count);
+            if end_x < src.x - 18.0 {
+                *diamond_left_out.entry(src.id.clone()).or_default() += 1;
+            } else if end_x > src.x + src.width + 18.0 {
+                *diamond_right_out.entry(src.id.clone()).or_default() += 1;
+            }
+        }
+    }
+
     for (idx, edge) in layout.edges.iter_mut().enumerate() {
         if edge.from == edge.to {
             continue;
@@ -1000,16 +1093,64 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
             if is_td {
                 let src_cx = src.x + src.width * 0.5;
                 let src_cy = src.y + src.height * 0.5;
-                let dst_cx = dst.x + dst.width * 0.5;
-                let dst_offset = if in_count > 1 {
-                    let spread = (dst.width * 0.35).min(24.0 * (in_count as f32 - 1.0));
-                    let t = in_rank as f32 / (in_count as f32 - 1.0) - 0.5;
-                    t * spread
+                let end_x = compute_td_dst_x(dst, in_rank, in_count);
+                let end_y = diamond_boundary_y_top(dst, end_x)
+                    - if edge.arrow_end { ARROW_INSET } else { 0.0 };
+
+                // Try clean diamond side-tip L-bend when a single direct edge exits left/right.
+                let side_tip_x = if src.shape == NodeShape::Diamond {
+                    if end_x < src.x - 18.0
+                        && diamond_left_out.get(&src.id).copied().unwrap_or(0) == 1
+                    {
+                        Some(src.x)
+                    } else if end_x > src.x + src.width + 18.0
+                        && diamond_right_out.get(&src.id).copied().unwrap_or(0) == 1
+                    {
+                        Some(src.x + src.width)
+                    } else {
+                        None
+                    }
                 } else {
-                    0.0
+                    None
                 };
-                let end_x = dst_cx + dst_offset;
-                let end_y = dst.y - if edge.arrow_end { ARROW_INSET } else { 0.0 };
+
+                if let Some(tip_x) = side_tip_x {
+                    let h_lo = tip_x.min(end_x);
+                    let h_hi = tip_x.max(end_x);
+                    let v_lo = src_cy.min(end_y);
+                    let v_hi = src_cy.max(end_y);
+                    let side_clear = !nodes.values().any(|other| {
+                        if other.id == src.id || other.id == dst.id {
+                            return false;
+                        }
+                        let blocks_h = other.y < src_cy + 10.0
+                            && other.y + other.height > src_cy - 10.0
+                            && other.x < h_hi
+                            && other.x + other.width > h_lo;
+                        let blocks_v = other.y < v_hi
+                            && other.y + other.height > v_lo
+                            && other.x < end_x + 10.0
+                            && other.x + other.width > end_x - 10.0;
+                        blocks_h || blocks_v
+                    });
+                    if side_clear {
+                        edge.points = vec![(tip_x, src_cy), (end_x, src_cy), (end_x, end_y)];
+                        if let Some(label) = edge.label.as_ref() {
+                            let lw = estimate_label_visual_width(&label.lines, label.width);
+                            let lh = label.height.max(18.0);
+                            let horiz_len = (end_x - tip_x).abs();
+                            let drop_len = (end_y - src_cy).max(0.0);
+                            if in_count > 1 && horiz_len >= lw + 20.0 {
+                                edge.label_anchor = Some(((tip_x + end_x) * 0.5, src_cy));
+                            } else if drop_len >= lh + 44.0 {
+                                edge.label_anchor = Some((end_x, src_cy + (drop_len - 12.0) * 0.5));
+                            } else {
+                                edge.label_anchor = Some(((tip_x + end_x) * 0.5, src_cy));
+                            }
+                        }
+                        continue;
+                    }
+                }
 
                 let (start_x, start_y) =
                     if src.shape == NodeShape::Diamond && (end_x - src_cx).abs() > 14.0 {
@@ -1030,18 +1171,44 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
                     }
                 } else {
                     let gap = (end_y - start_y).max(16.0);
-                    let mid_y = start_y + (gap * 0.34).clamp(10.0, 22.0);
-                    edge.points = vec![
-                        (start_x, start_y),
-                        (start_x, mid_y),
-                        (end_x, mid_y),
-                        (end_x, end_y),
-                    ];
-                    if edge.label.is_some() {
-                        let lh = edge.label.as_ref().map(|l| l.height).unwrap_or(18.0);
-                        let raw_y = mid_y + (end_y - mid_y) * 0.46;
-                        let max_y = (end_y - (lh * 0.5 + 14.0)).max(mid_y + 4.0);
-                        edge.label_anchor = Some((end_x, raw_y.min(max_y)));
+                    let rank_gap = (dst.y - start_y).max(16.0);
+                    let horiz_len = (end_x - start_x).abs();
+                    let default_mid_y = start_y + (gap * 0.34).clamp(10.0, 22.0);
+                    if let Some(label) = edge.label.as_ref() {
+                        let lw = estimate_label_visual_width(&label.lines, label.width);
+                        let lh = label.height.max(18.0);
+                        let default_drop = (end_y - default_mid_y).max(0.0);
+                        if (in_count > 1 || default_drop < lh + 42.0) && horiz_len >= lw + 20.0 {
+                            let mid_y = (start_y + (rank_gap * 0.48).clamp(20.0, 36.0))
+                                .min((end_y - 20.0).max(start_y + 8.0));
+                            edge.points = vec![
+                                (start_x, start_y),
+                                (start_x, mid_y),
+                                (end_x, mid_y),
+                                (end_x, end_y),
+                            ];
+                            edge.label_anchor = Some(((start_x + end_x) * 0.5, mid_y));
+                        } else {
+                            let mid_y = default_mid_y;
+                            edge.points = vec![
+                                (start_x, start_y),
+                                (start_x, mid_y),
+                                (end_x, mid_y),
+                                (end_x, end_y),
+                            ];
+                            let drop_y = mid_y + (end_y - mid_y - 12.0).max(8.0) * 0.5;
+                            let min_y = mid_y + lh * 0.5 + 8.0;
+                            let max_y = (end_y - (lh * 0.5 + 14.0)).max(min_y);
+                            edge.label_anchor = Some((end_x, drop_y.clamp(min_y, max_y)));
+                        }
+                    } else {
+                        let mid_y = default_mid_y;
+                        edge.points = vec![
+                            (start_x, start_y),
+                            (start_x, mid_y),
+                            (end_x, mid_y),
+                            (end_x, end_y),
+                        ];
                     }
                 }
             } else {
@@ -1055,8 +1222,9 @@ fn polish_graph_layout(layout: &mut Layout, direction: Direction) {
                 } else {
                     0.0
                 };
-                let end_x = dst.x - if edge.arrow_end { ARROW_INSET } else { 0.0 };
                 let end_y = dst_cy + dst_offset;
+                let end_x = diamond_boundary_x_left(dst, end_y)
+                    - if edge.arrow_end { ARROW_INSET } else { 0.0 };
 
                 let (start_x, start_y) =
                     if src.shape == NodeShape::Diamond && (end_y - src_cy).abs() > 14.0 {
@@ -2089,6 +2257,150 @@ mod tests {
                 .expect("rasterize welcome LR");
             std::fs::write(dir.join("welcome-lr-flowchart.png"), png)
                 .expect("write welcome LR png");
+        }
+    }
+
+    #[test]
+    fn aligns_parallel_td_lanes_and_diamond_entries_cleanly() {
+        let src = r#"flowchart TD
+    A[内部提交人登记] --> B[指定工程师初审并分派]
+    B --> C1[系统部派工人指定负责人]
+    B --> C2[质量部派工人指定负责人]
+    C1 --> D1[拆解复测工作项并复核结果]
+    D1 --> E1[系统部提交复测结果]
+    E1 --> F1[工单负责人验收复测]
+    F1 -->|退回| E1
+    C2 --> D2[直接办理批次回溯]
+    D2 --> E2[质量部提交回溯报告]
+    E2 --> F2[工单负责人验收回溯]
+    F2 -->|退回| E2
+    F1 -->|通过| G{"所有部门任务均已通过"}
+    F2 -->|通过| G
+    G -->|否| H1[继续办理未通过的分支]
+    G -->|是| H2[工单负责人填写结论并关闭]"#;
+
+        let cleaned = super::preprocess_mermaid_source(src);
+        let parsed =
+            mermaid_rs_renderer::parse_mermaid_strict(&cleaned).expect("parse parallel TD");
+        let theme = super::mermaid_theme_from_palette(THEME_FAMILIES[0].light);
+        let config = mermaid_rs_renderer::LayoutConfig {
+            node_spacing: 64.0,
+            rank_spacing: 72.0,
+            ..Default::default()
+        };
+        let mut layout = mermaid_rs_renderer::compute_layout(&parsed.graph, &theme, &config);
+        super::polish_graph_layout(&mut layout, parsed.graph.direction);
+
+        let center_x = |id: &str| {
+            let n = &layout.nodes[id];
+            n.x + n.width * 0.5
+        };
+
+        let left_cx = center_x("C1");
+        for id in ["D1", "E1", "F1", "H1"] {
+            assert!(
+                (center_x(id) - left_cx).abs() < 0.5,
+                "left lane node {id} center {} should align with C1 center {left_cx}",
+                center_x(id)
+            );
+        }
+
+        let right_cx = center_x("C2");
+        for id in ["D2", "E2", "F2", "H2"] {
+            assert!(
+                (center_x(id) - right_cx).abs() < 0.5,
+                "right lane node {id} center {} should align with C2 center {right_cx}",
+                center_x(id)
+            );
+        }
+
+        for (from, to) in [
+            ("C1", "D1"),
+            ("D1", "E1"),
+            ("E1", "F1"),
+            ("C2", "D2"),
+            ("D2", "E2"),
+            ("E2", "F2"),
+        ] {
+            let edge = layout
+                .edges
+                .iter()
+                .find(|e| e.from == from && e.to == to)
+                .unwrap_or_else(|| panic!("missing edge {from}->{to}"));
+            assert_eq!(
+                edge.points.len(),
+                2,
+                "aligned chain edge {from}->{to} should be straight 2-point line, got {:?}",
+                edge.points
+            );
+        }
+
+        let g = &layout.nodes["G"];
+        let g_cy = g.y + g.height * 0.5;
+        let pass_edges: Vec<_> = layout.edges.iter().filter(|e| e.to == "G").collect();
+        assert_eq!(pass_edges.len(), 2);
+        for edge in &pass_edges {
+            let &(end_x, end_y) = edge.points.last().expect("endpoint");
+            let expected_y = super::diamond_boundary_y_top(g, end_x) - 4.0;
+            assert!(
+                (end_y - expected_y).abs() < 0.5,
+                "edge {}->G end_y={end_y:.2} should land flush with diamond boundary {expected_y:.2}",
+                edge.from
+            );
+            let (_lx, ly) = edge.label_anchor.expect("pass label anchor");
+            let mid_y = edge.points[1].1;
+            assert!(
+                (ly - mid_y).abs() < 0.5,
+                "pass label y={ly:.2} should sit on horizontal arm mid_y={mid_y:.2}"
+            );
+        }
+        let lx1 = pass_edges[0].label_anchor.unwrap().0;
+        let lx2 = pass_edges[1].label_anchor.unwrap().0;
+        assert!(
+            (lx1 - lx2).abs() >= 80.0,
+            "converging pass labels should be separated horizontally: lx1={lx1:.1}, lx2={lx2:.1}"
+        );
+
+        let g_out_left = layout
+            .edges
+            .iter()
+            .find(|e| e.from == "G" && e.to == "H1")
+            .expect("G->H1");
+        let g_out_right = layout
+            .edges
+            .iter()
+            .find(|e| e.from == "G" && e.to == "H2")
+            .expect("G->H2");
+        assert_eq!(g_out_left.points.len(), 3);
+        assert_eq!(g_out_right.points.len(), 3);
+        assert!((g_out_left.points[0].0 - g.x).abs() < 0.5);
+        assert!((g_out_left.points[0].1 - g_cy).abs() < 0.5);
+        assert!((g_out_right.points[0].0 - (g.x + g.width)).abs() < 0.5);
+        assert!((g_out_right.points[0].1 - g_cy).abs() < 0.5);
+
+        for edge in [g_out_left, g_out_right] {
+            let elbow_y = edge.points[1].1;
+            let end_y = edge.points[2].1;
+            let (_lx, ly) = edge.label_anchor.expect("branch label anchor");
+            let lh = edge.label.as_ref().map(|l| l.height).unwrap_or(18.0);
+            assert!(
+                (ly - lh * 0.5) - elbow_y >= 18.0,
+                "label top too close to elbow: ly={ly:.1}, elbow_y={elbow_y:.1}"
+            );
+            assert!(
+                end_y - (ly + lh * 0.5) >= 18.0,
+                "label bottom too close to arrowhead: ly={ly:.1}, end_y={end_y:.1}"
+            );
+        }
+
+        if let Some(dir) =
+            std::env::var_os("MARKTYPE_DUMP_MERMAID_DIR").map(std::path::PathBuf::from)
+        {
+            let _ = std::fs::create_dir_all(&dir);
+            let png = super::rasterize_mermaid_png(src, THEME_FAMILIES[0].light)
+                .expect("rasterize parallel TD");
+            std::fs::write(dir.join("parallel-td-flowchart.png"), png)
+                .expect("write parallel TD png");
         }
     }
 }

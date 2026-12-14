@@ -2,6 +2,263 @@ use super::*;
 use crate::rich_editor::tables::CellSelection;
 
 #[test]
+fn paired_typing_keeps_selection_marks_and_undo() {
+    let mut engine = ProseEngine::from_markdown("**甲🙂**");
+    engine.set_text_selection(4, 1);
+    assert!(engine.insert_text("("));
+    assert_eq!(engine.doc().text_content(), "(甲🙂)");
+    assert_eq!(engine.selection().anchor(), 5);
+    assert_eq!(engine.selection().head(), 2);
+    assert!(engine.to_markdown().contains("**"));
+    assert!(engine.undo());
+    assert_eq!(engine.to_markdown(), "**甲🙂**");
+}
+
+#[test]
+fn pairing_keeps_inline_code_input_rules_and_wraps_select_all() {
+    let mut engine = ProseEngine::from_markdown("");
+    for input in ["`", "abc", "`"] {
+        assert!(engine.insert_text(input));
+    }
+    assert_eq!(engine.doc().text_content(), "abc");
+    assert_eq!(engine.to_markdown().trim(), "`abc`");
+    engine.select_all();
+    assert!(engine.insert_text("["));
+    assert_eq!(engine.doc().text_content(), "[abc]");
+}
+
+#[test]
+fn pairs_skip_existing_closers_and_respect_literal_input() {
+    let mut engine = ProseEngine::from_markdown("");
+    assert!(engine.insert_text("("));
+    assert_eq!(engine.doc().text_content(), "()");
+    assert_eq!(engine.selection().head(), 2);
+    assert!(engine.insert_text(")"));
+    assert_eq!(engine.doc().text_content(), "()");
+    assert_eq!(engine.selection().head(), 3);
+    for literal in ["(", "*", "\""] {
+        let mut engine = ProseEngine::from_markdown("abc");
+        engine.set_text_selection(1, 4);
+        assert!(engine.insert_text_with_pairs(literal, false));
+        assert_eq!(engine.doc().text_content(), literal);
+    }
+    let mut engine = ProseEngine::from_markdown("");
+    engine.set_preedit("拼");
+    assert!(engine.commit_preedit("("));
+    assert_eq!(engine.doc().text_content(), "(");
+}
+
+#[test]
+fn editor_configuration_shares_no_document_history_or_selection() {
+    let mut a = ProseEngine::from_markdown("alpha");
+    let mut b = ProseEngine::from_markdown("beta");
+    assert!(a.set_text_selection(2, 2));
+    assert!(a.insert_text("!"));
+    let head = a.selection().head();
+    assert!(!b.undo());
+    assert!(b.set_text_selection(1, 1));
+    assert!(b.insert_text("B"));
+    assert_eq!(a.selection().head(), head);
+    assert!(a.undo());
+    assert_eq!(a.to_markdown().trim(), "alpha");
+    assert_eq!(b.to_markdown().trim(), "Bbeta");
+    b.set_markdown("fresh");
+    assert!(!b.undo());
+    assert!(a.redo());
+    assert_eq!(a.to_markdown().trim(), "a!lpha");
+    assert_eq!(b.to_markdown().trim(), "fresh");
+}
+
+#[test]
+fn sparse_line_offsets_map_every_utf8_byte_with_mixed_endings() {
+    for source in [
+        "",
+        "中🙂\nplain",
+        "\r\n\r\n",
+        "中\r\n🙂\r\nhi\n\r",
+        "a\nb\nc\r\n",
+    ] {
+        let (normalized, offsets, crlf) = normalize_line_endings_with_map(source);
+        assert_eq!(normalized, source.replace("\r\n", "\n"));
+        let pairs = source.matches("\r\n").count();
+        assert_eq!(crlf, pairs > 0 && pairs * 2 >= source.matches('\n').count());
+        if pairs == 0 {
+            assert!(matches!(normalized, std::borrow::Cow::Borrowed(_)));
+        }
+        let mut raw = 0;
+        for i in 0..normalized.len() {
+            assert_eq!(offsets.original(i), raw);
+            raw += if source.as_bytes()[raw..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            };
+        }
+        assert_eq!(offsets.original(normalized.len()), source.len());
+    }
+}
+
+fn check_full_roundtrip(engine: &mut ProseEngine) {
+    let snapshot = engine.snapshot_markdown();
+    assert_eq!(engine.markdown(), snapshot);
+    let cache = engine.cached_markdown.take().unwrap();
+    assert_eq!(cache.text, engine.write_markdown().0);
+    engine.cached_markdown = Some(cache);
+}
+
+#[test]
+fn isolated_heading_and_rich_paragraph_edits_match_full_validation() {
+    for eol in ["\n", "\r\n"] {
+        let source = "## Heading\n\n中文 **bold** text and [a](https://example.org/).\n\nLast\n"
+            .replace('\n', eol);
+        let mut engine = ProseEngine::from_markdown(&source);
+        for index in 0..3 {
+            let pos = 2
+                + (0..index)
+                    .map(|i| engine.doc().child(i).node_size())
+                    .sum::<usize>();
+            assert!(engine.set_text_selection(pos, pos));
+            assert!(engine.insert_text("a"));
+            check_full_roundtrip(&mut engine);
+            for text in ["Z", "中", "🙂"] {
+                assert!(engine.insert_text(text));
+                let cache = engine.cached_markdown.as_ref().unwrap();
+                let last = cache.verified.as_ref().expect("verified isolated block");
+                let splice = engine.splice(engine.doc(), true);
+                assert!(
+                    last.validate_edit(&engine.markdown, engine.doc(), &cache.text, &splice)
+                        .is_some()
+                );
+                check_full_roundtrip(&mut engine);
+            }
+        }
+        assert!(engine.undo());
+        check_full_roundtrip(&mut engine);
+        assert!(engine.redo());
+        check_full_roundtrip(&mut engine);
+    }
+}
+
+#[test]
+fn contextual_markdown_and_structural_edits_fall_back_to_full_validation() {
+    for src in [
+        "[label]: https://example.org\n\nA [label].\n",
+        "Heading\n=======\n\nAfter",
+        "Alpha\nBeta\n\nThird",
+        "- one\n- two\n\nAfter",
+        "Alpha\n# Heading",
+        "~~~\ncode\n~~~\n",
+    ] {
+        let mut engine = ProseEngine::from_markdown(src);
+        engine.set_text_selection(2, 2);
+        check_full_roundtrip(&mut engine);
+        assert!(
+            engine.cached_markdown.as_ref().unwrap().verified.is_none(),
+            "{src}"
+        );
+        assert!(engine.insert_text("x"));
+        check_full_roundtrip(&mut engine);
+    }
+    let mut engine = ProseEngine::from_markdown("Alpha\n\nBeta\n\nGamma");
+    engine.set_text_selection(2, 2);
+    check_full_roundtrip(&mut engine);
+    assert!(engine.handle_key("Enter"));
+    let old = engine.cached_markdown.as_ref().unwrap();
+    assert!(
+        old.verified
+            .as_ref()
+            .unwrap()
+            .validate_edit(
+                &engine.markdown,
+                engine.doc(),
+                &old.text,
+                &engine.splice(engine.doc(), true)
+            )
+            .is_none()
+    );
+    check_full_roundtrip(&mut engine);
+}
+
+#[test]
+fn format_changes_and_edits_in_a_different_block_do_not_reuse_stale_context() {
+    for replacement in [
+        "# Heading",
+        "> Quote",
+        "- item",
+        "1. item",
+        "~~~",
+        "$$",
+        "---",
+        "<pre>",
+        "[label]: https://example.org",
+        "word\\",
+        "word  ",
+        "A\n===",
+    ] {
+        let mut engine = ProseEngine::from_markdown("Alpha\n\nBeta\n\nGamma\n");
+        engine.set_text_selection(1, 6);
+        check_full_roundtrip(&mut engine);
+        let cache = engine.cached_markdown.as_ref().unwrap();
+        let verified = cache.verified.as_ref().unwrap();
+        let candidate = format!("{replacement}\n\nBeta\n\nGamma\n");
+        assert!(
+            verified
+                .validate_edit(&engine.markdown, engine.doc(), &cache.text, &candidate)
+                .is_none()
+        );
+        assert!(engine.insert_text(replacement));
+        check_full_roundtrip(&mut engine);
+    }
+    let mut engine = ProseEngine::from_markdown("Alpha\n\nBeta\n\nGamma");
+    engine.set_text_selection(2, 2);
+    check_full_roundtrip(&mut engine);
+    let next = engine.doc().child(0).node_size() + 1;
+    engine.set_text_selection(next, next);
+    assert!(engine.insert_text("new"));
+    let cache = engine.cached_markdown.as_ref().unwrap();
+    let candidate = engine.splice(engine.doc(), true);
+    assert!(
+        cache
+            .verified
+            .as_ref()
+            .unwrap()
+            .validate_edit(&engine.markdown, engine.doc(), &cache.text, &candidate)
+            .is_none()
+    );
+    check_full_roundtrip(&mut engine);
+}
+
+#[test]
+fn visual_search_scope_preserves_full_block_context_and_utf16_positions() {
+    let mut engine = ProseEngine::from_markdown("before\n\n- foo\n- 🙂fo**o**x\n\nafter foo");
+    let opts = crate::search::SearchOptions::default();
+    let matches = engine.find_visual_matches(&opts, false, "foo").unwrap();
+    assert_eq!(matches.len(), 3);
+    let target = matches[1].clone();
+    assert!(engine.set_text_selection(target.start, target.end));
+    assert_eq!(engine.selected_text(), "foo");
+    assert_eq!(
+        engine.find_visual_matches(&opts, true, "foo").unwrap(),
+        matches[1..2]
+    );
+    let regex = crate::search::SearchOptions {
+        regex: true,
+        ..Default::default()
+    };
+    assert!(
+        engine
+            .find_visual_matches(&regex, true, "^foo$")
+            .unwrap()
+            .is_empty()
+    );
+    let re = crate::search::compile_pattern("(f)(oo)", regex).unwrap();
+    let replacements = engine
+        .expand_visual_matches(&re, &matches[1..2], "$2$1")
+        .unwrap();
+    assert_eq!(replacements, ["oof"]);
+}
+
+#[test]
 fn markdown_roundtrip_preserves_tables_tasks_code_and_headings() {
     let src = "# MarkType\n\n**bold** and `code`\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n- [x] done\n- [ ] todo\n\n```rust\nlet x = 1;\n```\n";
     let mut engine = ProseEngine::from_markdown(src);
@@ -388,6 +645,65 @@ fn visual_search_ignores_hidden_urls_matches_unescaped_text_and_undoes_once() {
 }
 
 #[test]
+fn visual_regex_uses_the_original_context_for_single_and_batch_replacement() {
+    let mut eng = ProseEngine::from_markdown("foo oo");
+    let opts = crate::search::SearchOptions {
+        regex: true,
+        ..Default::default()
+    };
+    let pattern = r"(\boo)|(o+)";
+    let re = crate::search::compile_pattern(pattern, opts.clone()).unwrap();
+    let ranges = eng.find_visual_matches(&opts, false, pattern).unwrap();
+    let expand =
+        |ranges: &[std::ops::Range<usize>]| eng.expand_visual_matches(&re, ranges, "$1-$2");
+    assert_eq!(expand(&ranges[..1]).unwrap(), ["-oo"]);
+    assert_eq!(expand(&ranges[1..]).unwrap(), ["oo-"]);
+    assert_eq!(expand(&[2..4, 5..6]), None);
+    let replacements = expand(&ranges).unwrap();
+    assert!(eng.replace_visual_matches_expanded(&ranges, &replacements));
+    assert_eq!(eng.doc().text_content(), "f-oo oo-");
+    assert!(eng.undo());
+    assert_eq!(eng.doc().text_content(), "foo oo");
+    assert!(eng.redo());
+    assert_eq!(eng.doc().text_content(), "f-oo oo-");
+}
+
+#[test]
+fn visual_matches_stop_at_images_and_share_one_undo_step() {
+    let md = "🙂**前**缀![示意](foo.jpg)后";
+    let mut eng = ProseEngine::from_markdown(md);
+    let opts = crate::search::SearchOptions {
+        regex: true,
+        ..Default::default()
+    };
+    assert!(
+        eng.find_visual_matches(&opts, false, "缀后")
+            .unwrap()
+            .is_empty()
+    );
+    let ranges = eng.find_visual_matches(&opts, false, "前缀|后").unwrap();
+    assert_eq!(ranges, [3..5, 6..7]);
+    assert!(eng.select_text_match("后", 0));
+    assert_eq!(eng.selection().from()..eng.selection().to(), 6..7);
+    let scoped = eng
+        .find_visual_matches_in_scope(&opts, true, "前缀|后", Some(6..7))
+        .unwrap();
+    assert_eq!(scoped, ranges[1..]);
+    let before = eng.revision();
+    assert!(!eng.replace_visual_matches_expanded(&ranges, &["only one".into()]));
+    assert!(!eng.replace_visual_matches(&[3..5, 4..7], "bad"));
+    assert!(eng.replace_visual_matches_expanded(&ranges, &["新的🙂".into(), String::new()]));
+    assert_eq!(eng.revision(), before + 1);
+    assert_eq!(eng.doc().text_content(), "🙂新的🙂");
+    let after = eng.to_markdown();
+    assert!(after.contains("![示意](foo.jpg)"));
+    assert!(eng.undo());
+    assert_eq!(eng.to_markdown().trim(), md);
+    assert!(eng.redo());
+    assert_eq!(eng.to_markdown(), after);
+}
+
+#[test]
 fn backspace_and_caret_step_cleanly_in_paragraph_with_hard_break_and_inline_image() {
     let mut eng = ProseEngine::from_markdown("Line 1\\\nLine 2");
     let end = eng.doc().child(0).content().size() + 1;
@@ -418,6 +734,28 @@ fn backspace_and_caret_step_cleanly_in_paragraph_with_hard_break_and_inline_imag
     let styled = ProseEngine::from_markdown("<span style=\"color:red\">前 <!--注--> 后</span>");
     assert!(styled.doc().text_content().contains("前"));
     assert!(styled.doc().text_content().contains("后"));
+}
+
+#[test]
+fn ime_commit_adds_one_step_and_cancelling_preserves_redo() {
+    let mut eng = ProseEngine::from_markdown("foo");
+    assert!(eng.insert_text("A"));
+    assert!(eng.select_all());
+    eng.set_preedit("p");
+    eng.set_preedit("pin");
+    assert!(eng.commit_preedit("拼"));
+    assert_eq!(eng.doc().text_content(), "拼");
+    assert!(eng.undo());
+    assert_eq!(eng.doc().text_content(), "Afoo");
+    assert!(eng.undo());
+    assert_eq!(eng.doc().text_content(), "foo");
+    assert!(eng.select_all());
+    eng.set_preedit("ni");
+    eng.cancel_preedit();
+    assert!(eng.redo());
+    assert_eq!(eng.doc().text_content(), "Afoo");
+    assert!(eng.redo());
+    assert_eq!(eng.doc().text_content(), "拼");
 }
 
 #[test]

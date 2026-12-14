@@ -25,7 +25,7 @@ impl EntityInputHandler for Writer {
         }
         let range = self.editor.byte_range(range);
         *actual = Some(self.editor.utf16_range(range.clone()));
-        Some(self.editor.text()[range].to_owned())
+        Some(self.editor.display_text()[range].to_owned())
     }
     fn selected_text_range(
         &mut self,
@@ -78,7 +78,7 @@ impl EntityInputHandler for Writer {
             let (_, _, text) = self.prose.active_textblock_snapshot()?;
             return Some(text.encode_utf16().count());
         }
-        Some(self.editor.text().encode_utf16().count())
+        Some(self.editor.display_text().encode_utf16().count())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         if self.is_prose_mode() {
@@ -140,28 +140,7 @@ impl EntityInputHandler for Writer {
                     let b = (start + r.end).min(end);
                     self.prose.set_text_selection(a, b);
                 }
-                if self.auto_pairs && !self.prose.selection().empty() {
-                    let wrapped = match text {
-                        "*" => self
-                            .prose
-                            .run_command("toggleItalic", serde_json::Value::Null),
-                        "~" => self
-                            .prose
-                            .run_command("toggleStrike", serde_json::Value::Null),
-                        "=" => self
-                            .prose
-                            .run_command("toggleHighlight", serde_json::Value::Null),
-                        "`" => self
-                            .prose
-                            .run_command("toggleCode", serde_json::Value::Null),
-                        _ => false,
-                    };
-                    if !wrapped {
-                        self.prose.insert_text(text);
-                    }
-                } else {
-                    self.prose.insert_text(text);
-                }
+                self.prose.insert_text_with_pairs(text, self.auto_pairs);
             }
             if trigger || self.slash_resume || self.slash.is_some() {
                 self.slash = Some(0);
@@ -175,6 +154,11 @@ impl EntityInputHandler for Writer {
         }
         let now = std::time::Instant::now();
         let before = self.editor.document.selection();
+        if self.auto_pairs && range.is_none() && self.editor.pair_typed(text) {
+            self.last_typing = None;
+            self.changed(window, cx);
+            return;
+        }
         let revision = self.editor.document.revision();
         let typing = range.is_none()
             && self.editor.marked_range().is_none()

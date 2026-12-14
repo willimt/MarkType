@@ -19,60 +19,66 @@
   <g transform="translate(48, 98)">
     <rect width="148" height="86" rx="10" fill="#FDFDFC" stroke="#E5E4DE" />
     <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#16181D" />
-    <circle cx="24" cy="28" r="10" fill="#C85A36" />
-    <circle cx="123" cy="28" r="8" fill="#E07B59" />
-    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#1C1E22">素白 Paper</text>
-    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#6E717A">#C85A36</text>
+    <circle cx="24" cy="22" r="9" fill="#C85A36" />
+    <circle cx="123" cy="22" r="8" fill="#E07B59" />
+    <text x="16" y="49" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#1C1E22">原纸</text>
+    <text x="16" y="63" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#6E717A">Paper</text>
+    <text x="16" y="77" font-family="'Consolas', monospace" font-size="9.5" fill="#6E717A">#C85A36</text>
   </g>
 
-  <!-- 2. Warm Paper -->
+  <!-- 2. Parchment -->
   <g transform="translate(212, 98)">
     <rect width="148" height="86" rx="10" fill="#FBF8F2" stroke="#DFD7C8" />
     <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#1E1B18" />
-    <circle cx="24" cy="28" r="10" fill="#B8562F" />
-    <circle cx="123" cy="28" r="8" fill="#DB7F58" />
-    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#26211B">暖纸 Warm</text>
-    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#746A5E">#B8562F</text>
+    <circle cx="24" cy="22" r="9" fill="#B8562F" />
+    <circle cx="123" cy="22" r="8" fill="#DB7F58" />
+    <text x="16" y="49" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#26211B">羊皮纸</text>
+    <text x="16" y="63" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#746A5E">Parchment</text>
+    <text x="16" y="77" font-family="'Consolas', monospace" font-size="9.5" fill="#746A5E">#B8562F</text>
   </g>
 
   <!-- 3. Sakura -->
   <g transform="translate(376, 98)">
     <rect width="148" height="86" rx="10" fill="#FFF9FB" stroke="#E9D4DC" />
     <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#1D171A" />
-    <circle cx="24" cy="28" r="10" fill="#C94E78" />
-    <circle cx="123" cy="28" r="8" fill="#E4769B" />
-    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#2A1F24">樱雾 Sakura</text>
-    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#7A666F">#C94E78</text>
+    <circle cx="24" cy="22" r="9" fill="#C94E78" />
+    <circle cx="123" cy="22" r="8" fill="#E4769B" />
+    <text x="16" y="49" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#2A1F24">樱粉</text>
+    <text x="16" y="63" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#7A666F">Sakura</text>
+    <text x="16" y="77" font-family="'Consolas', monospace" font-size="9.5" fill="#7A666F">#C94E78</text>
   </g>
 
-  <!-- 4. Slate -->
+  <!-- 4. Celadon -->
   <g transform="translate(48, 200)">
     <rect width="148" height="86" rx="10" fill="#F8FAFA" stroke="#366D6B" stroke-width="1.6" />
     <path d="M98 1.5 H139 A8.5 8.5 0 0 1 146.5 10 V76 A8.5 8.5 0 0 1 139 84.5 H98 Z" fill="#151B1C" />
-    <circle cx="24" cy="28" r="10" fill="#366D6B" />
-    <circle cx="123" cy="28" r="8" fill="#56A8A5" />
-    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#182121">黛青 Slate</text>
-    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#5C6B6B">#366D6B</text>
+    <circle cx="24" cy="22" r="9" fill="#366D6B" />
+    <circle cx="123" cy="22" r="8" fill="#56A8A5" />
+    <text x="16" y="49" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#182121">青瓷</text>
+    <text x="16" y="63" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5C6B6B">Celadon</text>
+    <text x="16" y="77" font-family="'Consolas', monospace" font-size="9.5" fill="#5C6B6B">#366D6B</text>
   </g>
 
   <!-- 5. Forest -->
   <g transform="translate(212, 200)">
     <rect width="148" height="86" rx="10" fill="#F7FAF7" stroke="#D0DDD0" />
     <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#141A15" />
-    <circle cx="24" cy="28" r="10" fill="#2F7449" />
-    <circle cx="123" cy="28" r="8" fill="#54AE76" />
-    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#19231B">松烟 Forest</text>
-    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#5B6C5E">#2F7449</text>
+    <circle cx="24" cy="22" r="9" fill="#2F7449" />
+    <circle cx="123" cy="22" r="8" fill="#54AE76" />
+    <text x="16" y="49" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#19231B">松林</text>
+    <text x="16" y="63" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5B6C5E">Forest</text>
+    <text x="16" y="77" font-family="'Consolas', monospace" font-size="9.5" fill="#5B6C5E">#2F7449</text>
   </g>
 
-  <!-- 6. Graphite -->
+  <!-- 6. Cobalt -->
   <g transform="translate(376, 200)">
     <rect width="148" height="86" rx="10" fill="#FAFAFC" stroke="#D6D7E0" />
     <path d="M98 1 H139 A9 9 0 0 1 147 10 V76 A9 9 0 0 1 139 85 H98 Z" fill="#141519" />
-    <circle cx="24" cy="28" r="10" fill="#4466CC" />
-    <circle cx="123" cy="28" r="8" fill="#6F8EF0" />
-    <text x="16" y="60" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#1C1D24">玄石 Graphite</text>
-    <text x="16" y="75" font-family="'Consolas', monospace" font-size="10.5" fill="#626472">#4466CC</text>
+    <circle cx="24" cy="22" r="9" fill="#4466CC" />
+    <circle cx="123" cy="22" r="8" fill="#6F8EF0" />
+    <text x="16" y="49" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="600" fill="#1C1D24">钴蓝</text>
+    <text x="16" y="63" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#626472">Cobalt</text>
+    <text x="16" y="77" font-family="'Consolas', monospace" font-size="9.5" fill="#626472">#4466CC</text>
   </g>
 
   <!-- Right Card: Publishing-Grade Export Pipeline -->

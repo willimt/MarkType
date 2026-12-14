@@ -1,7 +1,7 @@
 //! User preferences, typography settings, and customizable shortcuts catalog.
 
 use crate::i18n::UiLanguage;
-use crate::storage::write_atomic_file;
+use crate::storage::write_atomic_bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,6 +23,18 @@ pub enum LineEndingPref {
     Preserve,
     Lf,
     Crlf,
+}
+
+pub const DEFAULT_TOC_WIDTH: f32 = 228.0;
+pub const MIN_TOC_WIDTH: f32 = 168.0;
+pub const MAX_TOC_WIDTH: f32 = 460.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TocPosition {
+    Left,
+    #[default]
+    Right,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +91,8 @@ pub struct Preferences {
     pub typewriter: bool,
     pub multi_tab: bool,
     pub toc_auto_open: bool,
+    pub toc_position: TocPosition,
+    pub toc_width: f32,
     pub column_tier: ColumnTier,
     pub external_open_readonly: bool,
     pub allow_remote_images: bool,
@@ -87,6 +101,9 @@ pub struct Preferences {
     pub default_typst_template: String,
     pub default_show_cover: bool,
     pub default_show_toc: bool,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: Option<String>,
+    pub last_update_check_epoch: u64,
     pub shortcuts: BTreeMap<String, String>,
     pub window_width: f32,
     pub window_height: f32,
@@ -112,6 +129,8 @@ impl Default for Preferences {
             typewriter: false,
             multi_tab: true,
             toc_auto_open: true,
+            toc_position: TocPosition::Right,
+            toc_width: DEFAULT_TOC_WIDTH,
             column_tier: ColumnTier::Standard,
             external_open_readonly: true,
             allow_remote_images: false,
@@ -120,6 +139,9 @@ impl Default for Preferences {
             default_typst_template: "tech-doc".into(),
             default_show_cover: true,
             default_show_toc: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
+            last_update_check_epoch: 0,
             shortcuts: BTreeMap::new(),
             window_width: 1220.0,
             window_height: 800.0,
@@ -134,11 +156,21 @@ impl Preferences {
         self.line_height_x100 = self.line_height_x100.clamp(135, 210);
         self.code_size = self.code_size.clamp(11, 20);
         self.tab_size = if self.tab_size >= 4 { 4 } else { 2 };
+        self.toc_width = if self.toc_width.is_finite() {
+            self.toc_width.clamp(MIN_TOC_WIDTH, MAX_TOC_WIDTH)
+        } else {
+            DEFAULT_TOC_WIDTH
+        };
         self.window_width = self.window_width.clamp(800.0, 3840.0);
         self.window_height = self.window_height.clamp(560.0, 2160.0);
         if self.assets_subdir.trim().is_empty() {
             self.assets_subdir = "assets".into();
         }
+        self.skipped_update_version = self
+            .skipped_update_version
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -172,9 +204,7 @@ pub fn load_preferences(base_dir: &Path) -> Preferences {
 pub fn save_preferences(base_dir: &Path, prefs: &Preferences) -> Result<(), String> {
     let path = preferences_path(base_dir);
     let json = serde_json::to_vec_pretty(&prefs.clone().clamped()).map_err(|e| e.to_string())?;
-    write_atomic_file(&path, &json)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    write_atomic_bytes(&path, &json).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,8 +266,8 @@ pub const CUSTOMIZABLE_SHORTCUTS: &[ShortcutSpec] = &[
     },
     ShortcutSpec {
         id: "find_replace",
-        label_zh: "查找与替换",
-        label_en: "Find & Replace",
+        label_zh: "查找",
+        label_en: "Find",
         default_win: "ctrl-f",
     },
     ShortcutSpec {
@@ -511,6 +541,35 @@ mod tests {
         assert!(!loaded.typewriter);
         assert!(loaded.multi_tab);
         assert!(loaded.toc_auto_open);
+        assert_eq!(loaded.toc_position, TocPosition::Right);
+        assert!((loaded.toc_width - DEFAULT_TOC_WIDTH).abs() < f32::EPSILON);
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
+        assert_eq!(loaded.last_update_check_epoch, 0);
+    }
+
+    #[test]
+    fn update_preferences_roundtrip_and_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = Preferences {
+            auto_check_updates: false,
+            skipped_update_version: Some("  0.2.0  ".into()),
+            last_update_check_epoch: 1_700_000_000,
+            ..Default::default()
+        };
+        save_preferences(dir.path(), &prefs).unwrap();
+        let loaded = load_preferences(dir.path());
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version.as_deref(), Some("0.2.0"));
+        assert_eq!(loaded.last_update_check_epoch, 1_700_000_000);
+
+        let blank_skip = Preferences {
+            skipped_update_version: Some("   ".into()),
+            ..Default::default()
+        };
+        save_preferences(dir.path(), &blank_skip).unwrap();
+        let loaded_blank = load_preferences(dir.path());
+        assert_eq!(loaded_blank.skipped_update_version, None);
     }
 
     #[test]
@@ -527,6 +586,8 @@ mod tests {
             typewriter: true,
             multi_tab: false,
             toc_auto_open: false,
+            toc_position: TocPosition::Left,
+            toc_width: 999.0,
             ..Default::default()
         };
         save_preferences(dir.path(), &prefs).unwrap();
@@ -541,6 +602,22 @@ mod tests {
         assert!(loaded.typewriter);
         assert!(!loaded.multi_tab);
         assert!(!loaded.toc_auto_open);
+        assert_eq!(loaded.toc_position, TocPosition::Left);
+        assert!((loaded.toc_width - MAX_TOC_WIDTH).abs() < f32::EPSILON);
+
+        let too_narrow = Preferences {
+            toc_width: 50.0,
+            ..Default::default()
+        }
+        .clamped();
+        assert!((too_narrow.toc_width - MIN_TOC_WIDTH).abs() < f32::EPSILON);
+
+        let non_finite = Preferences {
+            toc_width: f32::NAN,
+            ..Default::default()
+        }
+        .clamped();
+        assert!((non_finite.toc_width - DEFAULT_TOC_WIDTH).abs() < f32::EPSILON);
     }
 
     #[test]

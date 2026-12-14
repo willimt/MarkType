@@ -20,9 +20,9 @@ mod tests;
 pub use preedit::Preedit;
 
 use baseline::{
-    Baseline, is_empty_paragraph, is_spacing, normalize_line_endings_with_map, same_blocks,
+    Baseline, VerifiedBlock, is_empty_paragraph, is_spacing, normalize_line_endings_with_map,
+    same_blocks,
 };
-use preedit::PreeditSaved;
 
 use crate::rich_editor::{
     commands::BoxCommand,
@@ -32,17 +32,40 @@ use crate::rich_editor::{
     state::{EditorState, EditorStateConfig, Selection, Transaction, TransactionOrigin},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::LazyLock;
+
+// Extension definitions, command factories and compiled input rules are
+// immutable. Each EditorState::create initializes its own plugin state,
+// including the selection, undo history and outstanding input rules.
+static EXTENSIONS: LazyLock<ExtensionManager> = LazyLock::new(|| {
+    ExtensionManager::new(vec![
+        kit::core_keymap(),
+        kit::starter_kit().configure(json!({ "typography": false })),
+        kit::table_kit().configure(json!({
+            "table": { "allowCrossCellTextSelection": true }
+        })),
+    ])
+    .expect("MarkType ProseMirror schema is valid")
+});
+
+static EDITOR_CONFIG: LazyLock<EditorStateConfig> = LazyLock::new(|| {
+    EditorStateConfig::new(EXTENSIONS.schema().clone()).plugins(EXTENSIONS.plugins())
+});
+
+struct MarkdownCache {
+    revision: u64,
+    text: String,
+    verified: Option<VerifiedBlock>,
+}
 
 /// Live ProseMirror document session shared between a tab and its GPUI canvas.
 pub struct ProseEngine {
-    manager: Arc<ExtensionManager>,
     markdown: MarkdownFormat,
     state: EditorState,
     revision: u64,
-    cached_markdown: Option<(u64, String)>,
+    cached_markdown: Option<MarkdownCache>,
     preedit: Option<Preedit>,
-    preedit_saved: Option<PreeditSaved>,
+    preedit_saved: Option<EditorState>,
     last_op_was_delete: bool,
     /// The source the document was last read from, by top-level block.
     baseline: Baseline,
@@ -55,52 +78,17 @@ pub struct ProseEngine {
 impl ProseEngine {
     /// Build a new editor session initialized from GFM Markdown `source`.
     pub fn from_markdown(source: &str) -> Self {
-        let extensions = vec![
-            kit::core_keymap(),
-            kit::starter_kit().configure(json!({ "typography": false })),
-            kit::table_kit().configure(json!({
-                "table": { "allowCrossCellTextSelection": true }
-            })),
-        ];
-        let manager = Arc::new(
-            ExtensionManager::new(extensions).expect("MarkType ProseMirror schema is valid"),
-        );
-        let schema = manager.schema().clone();
         let markdown = MarkdownFormat::new(MarkdownNames::default());
-        let config = EditorStateConfig::new(schema).plugins(manager.plugins());
-        let state = EditorState::create(config).expect("ProseMirror EditorState creation");
-        let mut engine = Self {
-            manager,
-            markdown,
-            state,
-            revision: 1,
-            cached_markdown: None,
-            preedit: None,
-            preedit_saved: None,
-            last_op_was_delete: false,
-            baseline: Baseline::default(),
-            crlf: false,
-            load_error: None,
-        };
-        engine.load(source);
-        engine.revision = 1;
-        engine
-    }
-
-    fn load(&mut self, source: &str) {
-        self.preedit = None;
-        self.preedit_saved = None;
+        let mut config = EDITOR_CONFIG.clone();
         let (normalized, norm_to_orig, crlf) = normalize_line_endings_with_map(source);
-        let schema = self.state.schema().clone();
         let parsed = if normalized.trim().is_empty() {
             Ok(None)
         } else {
-            self.markdown
-                .parse_blocks(&schema, &normalized)
+            markdown
+                .parse_blocks(&config.schema, &normalized)
                 .map(Some)
                 .map_err(|e| e.to_string())
         };
-        let mut config = EditorStateConfig::new(schema).plugins(self.manager.plugins());
         let mut spans = Vec::new();
         let mut load_error = None;
         match parsed {
@@ -111,23 +99,37 @@ impl ProseEngine {
             Ok(None) => {}
             Err(error) => load_error = Some(error),
         }
-        let Ok(state) = EditorState::create(config) else {
-            self.load_error = Some("the document could not be opened for visual editing".into());
-            return;
-        };
-        self.state = state;
-        self.baseline = Baseline::new(
-            &self.markdown,
-            self.state.doc(),
+        let state = EditorState::create(config).unwrap_or_else(|_| {
+            load_error = Some("the document could not be opened for visual editing".into());
+            spans.clear();
+            EditorState::create(EDITOR_CONFIG.clone()).expect("empty editor state")
+        });
+        let baseline = Baseline::new(
+            &markdown,
+            state.doc(),
             &spans,
             &normalized,
             source.to_owned(),
             &norm_to_orig,
         );
-        self.crlf = crlf;
-        self.load_error = load_error;
-        self.revision += 1;
-        self.cached_markdown = None;
+        Self {
+            markdown,
+            state,
+            revision: 1,
+            cached_markdown: None,
+            preedit: None,
+            preedit_saved: None,
+            last_op_was_delete: false,
+            baseline,
+            crlf,
+            load_error,
+        }
+    }
+
+    fn load(&mut self, source: &str) {
+        let revision = self.revision + 1;
+        *self = Self::from_markdown(source);
+        self.revision = revision;
     }
 
     pub fn load_error(&self) -> Option<&str> {
@@ -158,69 +160,92 @@ impl ProseEngine {
         self.preedit.as_ref()
     }
 
-    pub fn to_markdown(&mut self) -> String {
-        if let Some((rev, ref text)) = self.cached_markdown
-            && rev == self.revision
+    /// Borrow the synchronized source without copying the whole document.
+    pub fn markdown(&mut self) -> &str {
+        if self
+            .cached_markdown
+            .as_ref()
+            .is_none_or(|cache| cache.revision != self.revision)
         {
-            return text.clone();
+            let (text, verified) = self.write_markdown();
+            self.cached_markdown = Some(MarkdownCache {
+                revision: self.revision,
+                text,
+                verified,
+            });
         }
-        let text = self.write_markdown();
-        self.cached_markdown = Some((self.revision, text.clone()));
-        text
+        &self.cached_markdown.as_ref().unwrap().text
+    }
+
+    pub fn to_markdown(&mut self) -> String {
+        self.markdown().to_owned()
     }
 
     pub fn snapshot_markdown(&self) -> String {
-        if let Some((rev, ref text)) = self.cached_markdown
-            && rev == self.revision
+        if let Some(cache) = &self.cached_markdown
+            && cache.revision == self.revision
         {
-            return text.clone();
+            return cache.text.clone();
         }
-        self.write_markdown()
+        self.write_markdown().0
     }
 
-    fn write_markdown(&self) -> String {
+    fn write_markdown(&self) -> (String, Option<VerifiedBlock>) {
         if self.load_error.is_some() {
-            return self.baseline.source.clone();
+            return (self.baseline.source.clone(), None);
         }
         let doc = match &self.preedit_saved {
-            Some(saved) => &saved.doc_before,
+            Some(saved) => saved.doc(),
             None => self.state.doc(),
         };
         if Self::is_doc_empty(doc) {
-            return String::new();
+            return (String::new(), None);
         }
         let schema = self.state.schema();
         let read = |text: &str| {
-            if text.contains("\r\n") {
-                self.markdown
-                    .parse(schema, &text.replace("\r\n", "\n"))
-                    .ok()
-            } else {
-                self.markdown.parse(schema, text).ok()
-            }
+            let (normalized, offsets, _) = normalize_line_endings_with_map(text);
+            let (node, spans) = self.markdown.parse_blocks(schema, &normalized).ok()?;
+            Some((node, spans, offsets))
         };
         let mut canonical: Option<(String, Option<Node>)> = None;
         for minimal in [true, false] {
             let candidate = self.splice(doc, minimal);
-            let Some(back) = read(&candidate) else {
+            if let Some(cache) = &self.cached_markdown
+                && let Some(previous) = &cache.verified
+                && let Some(verified) =
+                    previous.validate_edit(&self.markdown, doc, &cache.text, &candidate)
+            {
+                return (candidate, Some(verified));
+            }
+            let Some((back, spans, offsets)) = read(&candidate) else {
                 continue;
             };
+            if &back == doc {
+                let verified = VerifiedBlock::from_parse(
+                    doc,
+                    self.selection().head(),
+                    &candidate,
+                    &spans,
+                    &offsets,
+                );
+                return (candidate, verified);
+            }
             if same_blocks(&back, doc) {
-                return candidate;
+                return (candidate, None);
             }
             let (_, canonical_doc) = canonical.get_or_insert_with(|| {
                 let text = self.markdown.serialize(doc).unwrap_or_default();
-                let back = read(&text);
+                let back = read(&text).map(|(doc, _, _)| doc);
                 (text, back)
             });
             if canonical_doc.as_ref() == Some(&back) {
-                return candidate;
+                return (candidate, None);
             }
         }
         let text = canonical
             .map(|(text, _)| text)
             .unwrap_or_else(|| self.markdown.serialize(doc).unwrap_or_default());
-        self.with_line_endings(text)
+        (self.with_line_endings(text), None)
     }
 
     fn with_line_endings(&self, text: String) -> String {
@@ -240,7 +265,7 @@ impl ProseEngine {
         let src = base.source.as_str();
         let eol = if self.crlf { "\r\n" } else { "\n" };
         let double_eol = if self.crlf { "\r\n\r\n" } else { "\n\n" };
-        let mut out = String::new();
+        let mut out = String::with_capacity(src.len());
         let mut prev: Option<usize> = None;
         let mut expected = 0;
         let mut wrote = false;
@@ -392,8 +417,9 @@ impl ProseEngine {
             Ok(next) => {
                 self.state = next;
                 if doc_changed {
+                    // The old version cannot be returned, but can still verify
+                    // that the next splice differs in just one isolated block.
                     self.revision += 1;
-                    self.cached_markdown = None;
                 }
                 true
             }
@@ -417,11 +443,7 @@ impl ProseEngine {
 
     /// Run a named Tiptap / ProseMirror / TableKit command (e.g. `"toggleBold"`, `"addRowAfter"`).
     pub fn run_command(&mut self, name: &str, args: Value) -> bool {
-        let Ok(cmd) = self
-            .manager
-            .commands()
-            .make(name, &args, self.state.schema())
-        else {
+        let Ok(cmd) = EXTENSIONS.commands().make(name, &args, self.state.schema()) else {
             return false;
         };
         self.exec(&cmd)

@@ -28,6 +28,8 @@ pub(crate) enum ExportFormat {
 }
 
 pub(crate) struct ExportDialogState {
+    pub source_id: Option<usize>,
+    pub source_label: String,
     pub format: ExportFormat,
     pub template_id: String,
     pub templates: Vec<TemplateConfig>,
@@ -35,7 +37,9 @@ pub(crate) struct ExportDialogState {
     pub inline_html_images: bool,
     pub light_print: bool,
     pub running: bool,
+    pub previous_source: Option<String>,
     pub logs: Vec<String>,
+    pub warning: Option<String>,
     pub error: Option<String>,
     pub last_output: Option<PathBuf>,
     pub typst_status: TypstAvailability,
@@ -44,6 +48,8 @@ pub(crate) struct ExportDialogState {
 impl Default for ExportDialogState {
     fn default() -> Self {
         Self {
+            source_id: None,
+            source_label: String::new(),
             format: ExportFormat::TypstPdf,
             template_id: "tech-doc".into(),
             templates: Vec::new(),
@@ -51,7 +57,9 @@ impl Default for ExportDialogState {
             inline_html_images: true,
             light_print: false,
             running: false,
+            previous_source: None,
             logs: Vec::new(),
+            warning: None,
             error: None,
             last_output: None,
             typst_status: detect_typst(),
@@ -90,20 +98,59 @@ pub(crate) fn render_export_dialog(
         .width(660.0)
         .on_dismiss(move |w, cx| c1(w, cx))
         .child(
-            div().flex().items_center().justify_between().child(
-                UiSegmented::new("export-fmt-seg", palette)
-                    .item(
-                        tr(lang, "export.format_typst"),
-                        state.format == ExportFormat::TypstPdf,
-                        move |w, cx| f1(ExportFormat::TypstPdf, w, cx),
-                    )
-                    .item(
-                        tr(lang, "export.format_html"),
-                        state.format == ExportFormat::Html,
-                        move |w, cx| f2(ExportFormat::Html, w, cx),
-                    ),
-            ),
+            div()
+                .text_size(px(13.0))
+                .text_color(Palette::hsla(palette.muted))
+                .child(state.source_label.clone()),
         );
+    if state.running {
+        return dlg
+            .child(UiInlineNotice::new(
+                FeedbackTone::Info,
+                format!("{}\n{}", tr(lang, "export.running"), state.logs.join("\n")),
+                palette,
+            ))
+            .footer_action(
+                UiButton::new("exp-background", tr(lang, "export.background"), palette)
+                    .tone(ButtonTone::Secondary)
+                    .on_click(move |_, w, cx| on_close(w, cx)),
+            );
+    }
+    let with_notice = |mut dialog: UiDialog| {
+        if let Some(err) = &state.error {
+            dialog = dialog.child(UiInlineNotice::new(
+                FeedbackTone::Error,
+                err.clone(),
+                palette,
+            ));
+        }
+        if let Some(warning) = &state.warning {
+            dialog = dialog.child(UiInlineNotice::new(
+                FeedbackTone::Warning,
+                warning.clone(),
+                palette,
+            ));
+        }
+        dialog
+    };
+    if state.previous_source.is_none() {
+        dlg = with_notice(dlg);
+    }
+    dlg = dlg.child(
+        div().flex().items_center().justify_between().child(
+            UiSegmented::new("export-fmt-seg", palette)
+                .item(
+                    tr(lang, "export.format_typst"),
+                    state.format == ExportFormat::TypstPdf,
+                    move |w, cx| f1(ExportFormat::TypstPdf, w, cx),
+                )
+                .item(
+                    tr(lang, "export.format_html"),
+                    state.format == ExportFormat::Html,
+                    move |w, cx| f2(ExportFormat::Html, w, cx),
+                ),
+        ),
+    );
 
     if state.format == ExportFormat::TypstPdf {
         // Typst availability notice
@@ -285,21 +332,28 @@ pub(crate) fn render_export_dialog(
             );
     }
 
-    if let Some(err) = &state.error {
-        dlg = dlg.child(UiInlineNotice::new(
-            FeedbackTone::Error,
-            err.clone(),
-            palette,
-        ));
+    if let Some(previous) = &state.previous_source {
+        let title = if english {
+            "Previous export"
+        } else {
+            "上次导出"
+        };
+        dlg = dlg.child(
+            div()
+                .text_size(px(13.0))
+                .text_color(Palette::hsla(palette.muted))
+                .child(format!("{title} · {previous}")),
+        );
+        dlg = with_notice(dlg);
     }
-
     if !state.logs.is_empty() {
         let log_text = state.logs.join("\n");
         dlg = dlg.child(
             div()
+                .id("export-logs")
                 .w_full()
                 .max_h(px(100.0))
-                .overflow_y_hidden()
+                .overflow_y_scroll()
                 .p(px(8.0))
                 .rounded(px(6.0))
                 .bg(Palette::hsla(palette.surface))
@@ -342,23 +396,32 @@ pub(crate) fn render_export_dialog(
     let c2 = on_close;
 
     dlg = dlg.footer_action(
-        UiButton::new("exp-cancel", tr(lang, "dialogs.cancel"), palette)
-            .tone(ButtonTone::Ghost)
-            .on_click(move |_, w, cx| c2(w, cx)),
+        UiButton::new(
+            "exp-cancel",
+            tr(
+                lang,
+                if state.last_output.is_some() {
+                    "dialogs.close"
+                } else {
+                    "dialogs.cancel"
+                },
+            ),
+            palette,
+        )
+        .tone(ButtonTone::Ghost)
+        .on_click(move |_, w, cx| c2(w, cx)),
     );
 
     if state.format == ExportFormat::TypstPdf {
         dlg = dlg.footer_action(
             UiButton::new("exp-typ-src", tr(lang, "export.export_typ_only"), palette)
                 .tone(ButtonTone::Secondary)
-                .disabled(state.running)
                 .on_click(move |_, w, cx| exp_typ(true, w, cx)),
         );
     }
 
-    let pdf_disabled = state.running
-        || (state.format == ExportFormat::TypstPdf
-            && matches!(state.typst_status, TypstAvailability::Missing));
+    let pdf_disabled = state.format == ExportFormat::TypstPdf
+        && matches!(state.typst_status, TypstAvailability::Missing);
 
     dlg.footer_action(
         UiButton::new("exp-run", tr(lang, "export.export_btn"), palette)

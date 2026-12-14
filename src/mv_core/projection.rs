@@ -478,6 +478,68 @@ impl Projection {
     }
 }
 
+/// The source outline only needs top-level ATX headings. Keep the parser
+/// (including fenced-code and metadata handling) without building a second
+/// display string, its ranges, styles, table models and a full snapshot.
+pub(crate) fn source_headings(source: &str) -> Vec<(usize, u8, String)> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    if !source.contains('#') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    for (event, range) in
+        Parser::new_ext(source, crate::mv_core::markdown::options()).into_offset_iter()
+    {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0
+                    && let Tag::Heading { level, .. } = tag
+                {
+                    let start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                    let line = source[start..]
+                        .split_once('\n')
+                        .map_or(&source[start..], |(line, _)| {
+                            line.strip_suffix('\r').unwrap_or(line)
+                        });
+                    if let Some(body) = atx_body(line, level as u8) {
+                        out.push((start + body.start, level as u8, line[body].to_owned()));
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn lightweight_outline_matches_projection() {
+    for source in [
+        "# One\r\n## 二 **bold** ###\r\n",
+        "> # Nested\n\n  # Top\n\n~~~\n## code\n~~~\n",
+        "No headings\n===\n\n#\n\n### Last",
+    ] {
+        let doc = Document::new(source);
+        let projection = Projection::new(&doc);
+        let expected: Vec<_> = projection
+            .lines()
+            .iter()
+            .filter(|line| line.heading > 0)
+            .map(|line| {
+                (
+                    line.content.start,
+                    line.heading,
+                    source[line.content.clone()].to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(source_headings(source), expected);
+    }
+}
+
 fn atx_body(line: &str, level: u8) -> Option<Range<usize>> {
     let bytes = line.as_bytes();
     let indent = bytes.iter().take_while(|&&b| b == b' ').count();

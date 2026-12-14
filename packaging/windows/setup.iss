@@ -1,9 +1,13 @@
 ; MarkType Windows Inno Setup Script
 
+#ifndef AppVersion
+  #define AppVersion "0.2.0"
+#endif
+
 [Setup]
 AppId={{8F6C2C4E-42A1-4F3B-9B9A-6E1C4C0D2026}
 AppName=MarkType
-AppVersion=0.1.0
+AppVersion={#AppVersion}
 AppPublisher=MarkType
 DefaultDirName={localappdata}\Programs\MarkType
 DefaultGroupName=MarkType

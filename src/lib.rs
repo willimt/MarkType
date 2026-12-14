@@ -21,6 +21,7 @@ pub mod search;
 pub mod session;
 pub(crate) mod sort;
 pub mod storage;
+pub mod updater;
 
 #[cfg(feature = "desktop")]
 extern crate gpui_kit as gpui;

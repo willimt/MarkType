@@ -2,7 +2,7 @@ use crate::desktop::theme::Palette;
 use crate::desktop::ui::UiCb;
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    SharedString, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -52,13 +52,15 @@ impl UiDialog {
 }
 
 impl RenderOnce for UiDialog {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let pal = self.palette;
+        let viewport = window.viewport_size();
         let dismiss = self.on_backdrop_click;
         let mut card = div()
             .id(self.id)
             .w(px(self.width))
-            .max_w(px(860.0))
+            .max_w((viewport.width - px(32.0)).min(px(860.0)))
+            .max_h(viewport.height - px(32.0))
             .rounded(px(14.0))
             .bg(Palette::hsla(pal.paper))
             .border_1()
@@ -73,6 +75,7 @@ impl RenderOnce for UiDialog {
             })
             .child(
                 div()
+                    .flex_shrink_0()
                     .pb(px(12.0))
                     .border_b_1()
                     .border_color(Palette::hsla_alpha(pal.border, 0.7))
@@ -82,13 +85,23 @@ impl RenderOnce for UiDialog {
                     .child(self.title),
             );
 
-        for c in self.children {
-            card = card.child(c);
+        let mut body = div()
+            .id("dialog-body")
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .overflow_y_scroll();
+        for child in self.children {
+            body = body.child(div().flex_shrink_0().w_full().child(child));
         }
+        card = card.child(body);
 
         if !self.footer.is_empty() {
             let mut row = div()
                 .flex()
+                .flex_shrink_0()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))

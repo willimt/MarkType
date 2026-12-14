@@ -3,6 +3,10 @@ use std::borrow::Cow;
 
 pub struct Assets;
 
+// The component bundle covers the standard controls. Only these extra
+// application icons need to be linked from the full Lucide catalog.
+gpui_kit::assets::icon_assets!(ExtraIcons, [FileDown, FilePlus, Save, X]);
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         macro_rules! icons {
@@ -32,6 +36,7 @@ impl AssetSource for Assets {
             "chevron-right",
             "chevron",
             "chevrons-left",
+            "chevrons-right",
             "close",
             "code",
             "col-after",
@@ -70,6 +75,7 @@ impl AssetSource for Assets {
             "no-color",
             "numbered-list",
             "outline",
+            "panel-right",
             "paragraph",
             "pin",
             "plus",
@@ -100,14 +106,52 @@ impl AssetSource for Assets {
             "window-minimize",
             "window-restore"
         );
-        gpui_kit::assets::AllAssets.load(path)
+        if let Some(svg) = ExtraIcons.load(path)? {
+            return Ok(Some(svg));
+        }
+        gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        gpui_kit::assets::AllAssets.list(path)
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        Ok(paths)
     }
 }
 
 pub fn icon(name: &str) -> Icon {
     Icon::default().path(format!("marktype/editor/{name}.svg"))
+}
+
+#[test]
+fn application_icons_resolve_in_the_reduced_bundle() {
+    use gpui_kit::assets::IconName::*;
+    for icon in [
+        ArrowDown,
+        ArrowUp,
+        Check,
+        ChevronsUpDown,
+        ChevronUp,
+        CircleCheck,
+        CircleX,
+        ExternalLink,
+        FileDown,
+        FilePlus,
+        FileText,
+        Folder,
+        FolderOpen,
+        Info,
+        Moon,
+        Palette,
+        Save,
+        Search,
+        Settings,
+        Sun,
+        TriangleAlert,
+        X,
+    ] {
+        let path = icon.path();
+        assert!(Assets.load(&path).unwrap().is_some(), "{path}");
+    }
+    assert!(Assets.load("marktype/editor/bold.svg").unwrap().is_some());
 }

@@ -2,6 +2,7 @@
 
 use super::ProseEngine;
 use super::selection::{pm_offset_to_text_byte, text_byte_to_pm_offset};
+use crate::mv_core::editing::{PairAction, pair_action};
 use crate::rich_editor::{
     model::{Fragment, Node},
     state::{KeyEvent, Selection, TextSelection, Transaction, TransactionOrigin},
@@ -125,6 +126,10 @@ impl ProseEngine {
     /// Insert typed text, firing ProseMirror InputRules (`# `, `- `, `[ ] `, `**x**`, `` `x` ``, `---`, typography...)
     /// and smart selection auto-wrap (`*`, `` ` ``, `~`, `=`).
     pub fn insert_text(&mut self, text: &str) -> bool {
+        self.insert_text_with_pairs(text, true)
+    }
+
+    pub(crate) fn insert_text_with_pairs(&mut self, text: &str, auto_pairs: bool) -> bool {
         if text.is_empty() {
             return false;
         }
@@ -137,7 +142,7 @@ impl ProseEngine {
         let (from, to) = (sel.from(), sel.to());
 
         // Smart auto-wrap on non-empty text selection
-        if from < to && !self.in_code_block() {
+        if auto_pairs && from < to && !self.in_code_block() {
             match text {
                 "*" => return self.run_command("toggleItalic", Value::Null),
                 "`" => return self.run_command("toggleCode", Value::Null),
@@ -147,7 +152,56 @@ impl ProseEngine {
             }
         }
 
+        let mut skip_backtick = false;
+        if auto_pairs {
+            let action = pair_action(text, !sel.empty(), || {
+                let pos = sel.resolved_from();
+                let before = pos
+                    .node_before()
+                    .and_then(|n| n.text()?.chars().next_back());
+                let after = pos.node_after().and_then(|n| n.text()?.chars().next());
+                (before, after)
+            });
+            match action {
+                // Give the inline-code input rule a chance to consume both
+                // delimiters before simply moving past the existing one.
+                Some(PairAction::Skip) if text == "`" => skip_backtick = true,
+                Some(PairAction::Skip) => return self.set_text_selection(from + 1, from + 1),
+                Some(PairAction::Wrap(close)) => {
+                    // Do not replace a structural selection (e.g. a table)
+                    // with a pair of delimiters. Preserve marks and direction
+                    // by inserting only at the two edges in one transaction.
+                    let (anchor, head) = if sel.is_all() {
+                        let start = Selection::at_start(self.doc());
+                        let end = Selection::at_end(self.doc());
+                        if !start.empty() || !end.empty() {
+                            return false;
+                        }
+                        (start.head(), end.head())
+                    } else if sel.resolved_from().parent().is_textblock()
+                        && sel.resolved_to().parent().is_textblock()
+                    {
+                        (sel.anchor(), sel.head())
+                    } else {
+                        return false;
+                    };
+                    let (from, to) = (anchor.min(head), anchor.max(head));
+                    let mut tr = self.state.tr();
+                    tr.set_origin(TransactionOrigin::Input);
+                    tr.insert_text(close, Some(to), Some(to));
+                    tr.insert_text(text, Some(from), Some(from));
+                    if tr.doc().content().size() != self.doc().content().size() + 2 {
+                        return false;
+                    }
+                    tr.set_selection(TextSelection::create(tr.doc(), anchor + 1, Some(head + 1)));
+                    return self.apply(tr);
+                }
+                None => {}
+            }
+        }
+
         // Let plugins' InputRules intercept first!
+        let to = to + usize::from(skip_backtick);
         for plugin in self.state.plugins() {
             let mut produced: Vec<Transaction> = Vec::new();
             let handled = plugin.handle_text_input(&self.state, from, to, text, &mut |tr| {
@@ -165,6 +219,9 @@ impl ProseEngine {
             }
         }
 
+        if skip_backtick {
+            return self.set_text_selection(to, to);
+        }
         if self.is_cross_cell_text_selection() {
             return self.delete_cross_cell_text_selection(Some(text));
         }

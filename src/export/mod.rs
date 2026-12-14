@@ -1,13 +1,147 @@
 //! Publishing exports: standalone HTML5 and Typst -> PDF pipeline.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod html;
+pub(crate) mod raw_html;
 pub mod typst;
 
 pub type HighlightHook<'a> = &'a dyn Fn(&str, &str) -> String;
 pub type MermaidHook<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Both output formats need the optional radical degree *before* reading the
+/// radicand. Keep the original slice so the usual math converter handles it.
+fn root_degree<'a>(chars: &'a [char], pos: &mut usize) -> Option<&'a [char]> {
+    let start = *pos
+        + chars[*pos..]
+            .iter()
+            .take_while(|c| c.is_whitespace())
+            .count();
+    if chars.get(start) != Some(&'[') {
+        return None;
+    }
+    let mut depth = 0;
+    let mut escaped = false;
+    for (i, ch) in chars.iter().enumerate().skip(start + 1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => depth += 1,
+            ']' if depth == 0 => {
+                *pos = i + 1;
+                let index = &chars[start + 1..i];
+                return index.iter().any(|c| !c.is_whitespace()).then_some(index);
+            }
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Visit ordinary and highlighted runs without parsing code or raw HTML as
+/// Markdown. Each renderer still escapes the text for its own output language.
+fn highlight_runs(mut text: &str, mut emit: impl FnMut(&str, bool)) {
+    while let Some((before, rest)) = text.split_once("==") {
+        emit(before, false);
+        if let Some((inner, after)) = rest.split_once("==")
+            && !inner.is_empty()
+            && !inner.starts_with(char::is_whitespace)
+            && !inner.ends_with(char::is_whitespace)
+            && !inner.contains(['\n', '='])
+        {
+            emit(inner, true);
+            text = after;
+        } else {
+            emit("==", false);
+            text = rest;
+        }
+    }
+    emit(text, false);
+}
+
+/// Only carry the image fields the editor understands into the exporters.
+/// Never copy arbitrary HTML or attributes into the generated document.
+#[derive(Default)]
+struct ExportImage {
+    src: String,
+    alt: String,
+    title: Option<String>,
+    width: Option<u64>,
+    align: Option<String>,
+}
+
+impl ExportImage {
+    fn from_html(html: &str) -> Option<Self> {
+        let mut attrs = crate::rich_editor::formats::markdown::parse_html_image(html)?;
+        let width = attrs.get("width").and_then(serde_json::Value::as_u64);
+        let mut take = |key: &str| {
+            attrs
+                .remove(key)
+                .and_then(|v| v.as_str().map(str::to_owned))
+        };
+        Some(Self {
+            src: take("src")?,
+            alt: take("alt").unwrap_or_default(),
+            title: take("title"),
+            width: width.filter(|w| *w > 0),
+            // The editor omits the attribute for left-aligned images.
+            align: Some(take("align").unwrap_or_else(|| "left".to_owned())),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Footnotes {
+    ids: HashMap<String, usize>,
+    notes: Vec<Footnote>,
+    definitions: Vec<(usize, usize)>,
+}
+
+struct Footnote {
+    label: String,
+    body: String,
+    references: usize,
+}
+
+impl Footnotes {
+    fn index(&mut self, label: &str) -> usize {
+        *self.ids.entry(label.to_lowercase()).or_insert_with(|| {
+            let i = self.notes.len();
+            self.notes.push(Footnote {
+                label: label.to_owned(),
+                body: String::new(),
+                references: 0,
+            });
+            i
+        })
+    }
+
+    /// Use numeric identifiers so user labels never become HTML IDs or Typst code.
+    fn reference(&mut self, label: &str) -> (usize, usize) {
+        let i = self.index(label);
+        self.notes[i].references += 1;
+        (i + 1, self.notes[i].references)
+    }
+
+    // Reuse the normal event renderer for paragraphs, links, images and math in notes.
+    fn begin(&mut self, label: &str, offset: usize) {
+        let i = self.index(label);
+        self.definitions.push((i, offset));
+    }
+
+    fn finish(&mut self, output: &mut String) {
+        if let Some((i, offset)) = self.definitions.pop() {
+            self.notes[i].body.push_str(&output[offset..]);
+            output.truncate(offset);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportPalette {

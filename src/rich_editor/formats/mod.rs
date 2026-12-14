@@ -14,7 +14,7 @@
 mod html;
 mod html_out;
 mod json;
-mod markdown;
+pub(crate) mod markdown;
 mod text;
 
 use std::fmt;

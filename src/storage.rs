@@ -105,20 +105,29 @@ pub fn read_markdown_file(path: &Path) -> Result<LoadedDocument, StorageError> {
             bytes: bytes.len() as u64,
         });
     }
-    let raw_text =
+    let mut text =
         String::from_utf8(bytes).map_err(|_| StorageError::InvalidUtf8(path.to_path_buf()))?;
-    let text = raw_text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&raw_text)
-        .to_owned();
-    let hash = sha256_hex(raw_text.as_bytes());
     let snapshot = FileSnapshot {
         path: path.to_path_buf(),
-        sha256_hex: hash,
-        byte_len: raw_text.len() as u64,
+        sha256_hex: sha256_hex(text.as_bytes()),
+        byte_len: text.len() as u64,
         modified_nanos: modified_nanos(&meta),
     };
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
     Ok(LoadedDocument { text, snapshot })
+}
+
+fn check_document_size(path: &Path, content: &str) -> Result<(), StorageError> {
+    let bytes = content.len() as u64;
+    if bytes > MAX_DOC_BYTES {
+        return Err(StorageError::TooLarge {
+            path: path.to_owned(),
+            bytes,
+        });
+    }
+    Ok(())
 }
 
 /// Write `content` to `path` via a sibling temp file, verifying against `expected`
@@ -128,13 +137,18 @@ pub fn save_markdown_guarded(
     content: &str,
     expected: Option<&FileSnapshot>,
 ) -> Result<FileSnapshot, StorageError> {
+    check_document_size(path, content)?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(StorageError::SymlinkRejected(path.to_path_buf()));
         }
         if let Some(exp) = expected {
-            let current_bytes = fs::read(path)?;
-            let current_hash = sha256_hex(&current_bytes);
+            if meta.len() > MAX_DOC_BYTES {
+                return Err(StorageError::ExternalConflict(path.to_owned()));
+            }
+            let mut digest = Sha256::new();
+            io::copy(&mut File::open(path)?.take(MAX_DOC_BYTES + 1), &mut digest)?;
+            let current_hash = hex::encode(digest.finalize());
             if current_hash != exp.sha256_hex {
                 return Err(StorageError::ExternalConflict(path.to_path_buf()));
             }
@@ -155,6 +169,7 @@ pub fn save_as_new_file(
     content: &str,
     allow_overwrite: bool,
 ) -> Result<FileSnapshot, StorageError> {
+    check_document_size(path, content)?;
     if !allow_overwrite && fs::symlink_metadata(path).is_ok() {
         return Err(StorageError::DestinationExists(path.to_path_buf()));
     }
@@ -162,6 +177,18 @@ pub fn save_as_new_file(
 }
 
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<FileSnapshot, StorageError> {
+    write_atomic_bytes(path, bytes)?;
+    let meta = fs::metadata(path)?;
+    Ok(FileSnapshot {
+        path: path.to_path_buf(),
+        sha256_hex: sha256_hex(bytes),
+        byte_len: bytes.len() as u64,
+        modified_nanos: modified_nanos(&meta),
+    })
+}
+
+/// Recovery and preferences need a durable replacement, but no conflict hash.
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -201,31 +228,59 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<FileSnapshot, Stor
         return Err(StorageError::Io(err.to_string()));
     }
 
-    let meta = fs::metadata(path)?;
-    Ok(FileSnapshot {
-        path: path.to_path_buf(),
-        sha256_hex: sha256_hex(bytes),
-        byte_len: bytes.len() as u64,
-        modified_nanos: modified_nanos(&meta),
-    })
+    Ok(())
 }
 
 pub fn unsaved_assets_base_dir() -> PathBuf {
     std::env::temp_dir().join("marktype-unsaved-assets")
 }
 
-/// Save pasted/dropped PNG bytes into `<doc_dir>/<assets_dir>/img-<ts>-<seq>.png` and return relative markdown path.
+/// Store a pasted PNG and return both its file path and its Markdown URL.
 pub fn save_image_asset(
     doc_path: Option<&Path>,
     assets_subdir: &str,
     png_bytes: &[u8],
 ) -> Result<(PathBuf, String), StorageError> {
+    save_image_with_extension(doc_path, assets_subdir, png_bytes, "png")
+}
+
+fn image_extension_allowed(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "webp" | "gif" | "svg")
+}
+
+fn write_new_asset(path: &Path, mut bytes: impl Read) -> Result<(), StorageError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                StorageError::DestinationExists(path.to_owned())
+            } else {
+                err.into()
+            }
+        })?;
+    if let Err(err) = io::copy(&mut bytes, &mut file).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+pub fn save_image_with_extension(
+    doc_path: Option<&Path>,
+    assets_subdir: &str,
+    bytes: &[u8],
+    ext: &str,
+) -> Result<(PathBuf, String), StorageError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-
+    if !image_extension_allowed(ext) {
+        return Err(StorageError::Io("Unsupported image extension".into()));
+    }
     let base_dir = doc_path
         .and_then(|p| p.parent())
-        .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(unsaved_assets_base_dir);
     let folder_name = sanitize_assets_subdir(assets_subdir);
@@ -234,11 +289,197 @@ pub fn save_image_asset(
 
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
     let seq = IMAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = format!("img-{ts}-{seq}.png");
+    let file_name = format!("img-{ts}-{}-{seq}.{ext}", std::process::id());
     let abs_path = target_dir.join(&file_name);
-    write_atomic_file(&abs_path, png_bytes)?;
+    write_new_asset(&abs_path, bytes)?;
     let rel = format!("{folder_name}/{file_name}");
     Ok((abs_path, rel))
+}
+
+/// Rediscover images produced by MarkType, including after re-opening a file.
+/// A document may contain unrelated local image links or examples in code.
+fn managed_images(content: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    use std::sync::LazyLock;
+    static MANAGED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // Prior versions omitted the process ID before the sequence number.
+        regex::Regex::new(
+            r"^img-[0-9]{8}-[0-9]{6}-[0-9]{3}-[0-9]+(-[0-9]+)?\.(png|jpg|webp|gif|svg)$",
+        )
+        .expect("valid generated asset name")
+    });
+    if !content.contains("img-") {
+        return Vec::new();
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    let mut remember = |url: &str| {
+        let raw = url.trim().split(['?', '#']).next().unwrap_or_default();
+        if raw.contains(':') || raw.starts_with('/') {
+            return;
+        }
+        let rel = crate::export::percent_decode_path(raw);
+        let path = Path::new(&rel);
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| MANAGED.is_match(n))
+        {
+            paths.insert(rel.trim_start_matches("./").to_owned());
+        }
+    };
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
+    for event in Parser::new_ext(content, options) {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) => remember(&dest_url),
+            Event::Html(html) | Event::InlineHtml(html) => {
+                if let Some(attrs) = crate::rich_editor::formats::markdown::parse_html_image(&html)
+                    && let Some(src) = attrs.get("src").and_then(serde_json::Value::as_str)
+                {
+                    remember(src);
+                }
+            }
+            _ => {}
+        }
+    }
+    paths.into_iter().collect()
+}
+
+/// Save As uses the previous document directory for a named file. Only a
+/// new draft can use the shared temporary directory and its explicit manifest.
+pub fn save_document_as(
+    path: &Path,
+    content: &str,
+    previous_path: Option<&Path>,
+    draft_assets: &[String],
+    allow_overwrite: bool,
+) -> Result<FileSnapshot, StorageError> {
+    let Some(old) = previous_path else {
+        return save_with_draft_assets(
+            path,
+            content,
+            &unsaved_assets_base_dir(),
+            draft_assets,
+            allow_overwrite,
+        );
+    };
+    if old.parent() == path.parent() {
+        return save_as_new_file(path, content, allow_overwrite);
+    }
+    let base = old
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    save_with_images(
+        path,
+        content,
+        base,
+        managed_images(content).iter(),
+        allow_overwrite,
+    )
+}
+
+/// Copy images before committing Markdown. A retry may reuse an identical copy,
+/// but never overwrite a different image. Keep draft originals for crash recovery.
+pub fn save_with_draft_assets(
+    path: &Path,
+    content: &str,
+    draft_root: &Path,
+    assets: &[String],
+    allow_overwrite: bool,
+) -> Result<FileSnapshot, StorageError> {
+    // Unlike the parsed links in a named file, a draft manifest can also
+    // contain images the user has since deleted from the Markdown.
+    let referenced = assets.iter().filter(|rel| {
+        Path::new(rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.starts_with("img-") && content.contains(name))
+    });
+    save_with_images(path, content, draft_root, referenced, allow_overwrite)
+}
+
+fn save_with_images<'a>(
+    path: &Path,
+    content: &str,
+    source_root: &Path,
+    assets: impl Iterator<Item = &'a String>,
+    allow_overwrite: bool,
+) -> Result<FileSnapshot, StorageError> {
+    check_document_size(path, content)?;
+    if !allow_overwrite && fs::symlink_metadata(path).is_ok() {
+        return Err(StorageError::DestinationExists(path.to_owned()));
+    }
+    let base = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for rel in assets {
+        let relative = Path::new(rel);
+        // The manifest may have been deserialized from a recovery journal.
+        if relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            || !relative
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(image_extension_allowed)
+            || rel.contains(':')
+        {
+            return Err(StorageError::Io(format!("Invalid image path: {rel}")));
+        }
+        let src = source_root.join(relative);
+        let canonical = fs::canonicalize(&src)
+            .map_err(|err| StorageError::Io(format!("{} · {err}", display_path(&src))))?;
+        if !canonical.starts_with(fs::canonicalize(source_root)?) || !canonical.is_file() {
+            return Err(StorageError::SymlinkRejected(src));
+        }
+        fs::create_dir_all(base)?;
+        let canonical_base = fs::canonicalize(base)?;
+        let mut parent = base.to_owned();
+        for component in relative.parent().into_iter().flat_map(Path::components) {
+            parent.push(component);
+            fs::create_dir_all(&parent)?;
+            if !fs::canonicalize(&parent)?.starts_with(&canonical_base) {
+                return Err(StorageError::SymlinkRejected(parent));
+            }
+        }
+        let dest = base.join(relative);
+        if dest == path {
+            return Err(StorageError::DestinationExists(dest));
+        }
+        match write_new_asset(&dest, File::open(&src)?) {
+            Err(StorageError::DestinationExists(_)) => {
+                let meta = fs::symlink_metadata(&dest)?;
+                if !meta.is_file()
+                    || meta.len() != fs::metadata(&src)?.len()
+                    || !identical_files(&src, &dest)?
+                {
+                    return Err(StorageError::DestinationExists(dest));
+                }
+            }
+            other => other?,
+        }
+    }
+    save_as_new_file(path, content, allow_overwrite)
+}
+
+/// Repeated Save As may encounter an existing copy of every image. Compare
+/// chunks to bound memory usage even for large images referenced by a file.
+fn identical_files(left: &Path, right: &Path) -> io::Result<bool> {
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
+    let mut a = [0u8; 8192];
+    let mut b = [0u8; 8192];
+    loop {
+        let n = left.read(&mut a)?;
+        if n == 0 {
+            return Ok(right.read(&mut b[..1])? == 0);
+        }
+        right.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 fn sanitize_assets_subdir(raw: &str) -> String {
@@ -339,6 +580,115 @@ fn is_markdown_or_text(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_as_migrates_owned_images_after_reopening_but_ignores_examples() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("notes/A.md");
+        let copy = root.path().join("copies/B.md");
+        let (_, png) = save_image_asset(Some(&original), "my images", b"png").unwrap();
+        let (_, svg) = save_image_with_extension(Some(&original), "assets", b"svg", "svg").unwrap();
+        let (_, example) = save_image_asset(Some(&original), "assets", b"example").unwrap();
+        let md = format!(
+            "![a]({})\n\n<img src=\"{svg}\" width=\"50\">\n\n`![skip]({example})`\n\n![unmanaged](img-manual.png)",
+            png.replace(' ', "%20")
+        );
+        save_as_new_file(&original, &md, false).unwrap();
+        let loaded = read_markdown_file(&original).unwrap();
+        save_document_as(&copy, &loaded.text, Some(&original), &[], false).unwrap();
+        let base = copy.parent().unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), md);
+        assert_eq!(fs::read(base.join(&png)).unwrap(), b"png");
+        assert_eq!(fs::read(base.join(&svg)).unwrap(), b"svg");
+        assert!(!base.join(&example).exists());
+        fs::write(base.join(&svg), b"xxx").unwrap();
+        assert!(matches!(
+            save_document_as(&copy, &format!("{md}\nchanged"), Some(&original), &[], true),
+            Err(StorageError::DestinationExists(_))
+        ));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), md);
+        assert_eq!(fs::read(base.join(&svg)).unwrap(), b"xxx");
+    }
+
+    #[test]
+    fn missing_managed_image_is_reported_before_overwriting_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("A.md");
+        let destination = dir.path().join("target/B.md");
+        let (source, rel) = save_image_asset(Some(&original), "images", b"png").unwrap();
+        fs::remove_file(&source).unwrap();
+        save_as_new_file(&destination, "existing", false).unwrap();
+        let error = save_document_as(
+            &destination,
+            &format!("![img]({rel})"),
+            Some(&original),
+            &[],
+            true,
+        )
+        .unwrap_err();
+        let message = error.to_string().replace('\\', "/");
+        assert!(message.contains(&display_path(&source).replace('\\', "/")));
+        assert_eq!(fs::read_to_string(destination).unwrap(), "existing");
+    }
+
+    #[test]
+    fn first_save_copies_only_referenced_draft_images_and_allows_retry() {
+        let draft = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let draft_doc = draft.path().join("draft.md");
+        let (_, png) = save_image_asset(Some(&draft_doc), "images", b"one").unwrap();
+        let (_, svg) =
+            save_image_with_extension(Some(&draft_doc), "assets/icons", b"two", "svg").unwrap();
+        let (_, unused) = save_image_asset(Some(&draft_doc), "images", b"three").unwrap();
+        let assets = vec![png.clone(), svg.clone(), unused.clone()];
+        let md = format!("![one]({png})\n<img src=\"{svg}\" width=\"120\">");
+        let path = dest.path().join("new.md");
+        fs::write(&path, "original").unwrap();
+        let conflict = dest.path().join(&svg);
+        fs::create_dir_all(conflict.parent().unwrap()).unwrap();
+        fs::write(&conflict, "existing").unwrap();
+        assert!(matches!(
+            save_with_draft_assets(&path, &md, draft.path(), &assets, true),
+            Err(StorageError::DestinationExists(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&conflict).unwrap(), "existing");
+        fs::remove_file(&conflict).unwrap();
+        save_with_draft_assets(&path, &md, draft.path(), &assets, true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), md);
+        assert_eq!(fs::read(dest.path().join(&png)).unwrap(), b"one");
+        assert_eq!(fs::read(&conflict).unwrap(), b"two");
+        assert!(draft.path().join(&png).exists());
+        assert!(!dest.path().join(unused).exists());
+    }
+
+    #[test]
+    fn missing_or_escaping_draft_image_prevents_commit() {
+        let draft = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("doc.md");
+        for rel in ["assets/img-missing.png", "../img-private.png"] {
+            let md = format!("![image]({rel})");
+            assert!(
+                save_with_draft_assets(&path, &md, draft.path(), &[rel.to_owned()], true).is_err()
+            );
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn guarded_save_hashes_original_bytes_with_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bom.md");
+        let raw = "\u{feff}中文\r\n";
+        fs::write(&path, raw).unwrap();
+        let loaded = read_markdown_file(&path).unwrap();
+        assert_eq!(loaded.text, "中文\r\n");
+        assert_eq!(loaded.snapshot.sha256_hex, sha256_hex(raw.as_bytes()));
+        assert_eq!(loaded.snapshot.byte_len, raw.len() as u64);
+        save_markdown_guarded(&path, "changed", Some(&loaded.snapshot)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
+    }
 
     #[test]
     fn guarded_save_detects_external_modification() {

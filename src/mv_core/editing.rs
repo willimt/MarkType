@@ -4,12 +4,12 @@ use crate::mv_core::{
     document::{Document, EditError, Selection, Snapshot, byte_to_utf16, utf16_to_byte},
     projection::Projection,
 };
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range, sync::OnceLock};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Editor {
     pub document: Document,
-    projection: Projection,
+    projection: OnceLock<Projection>,
     source_mode: bool,
     staged: Option<Stage>,
 }
@@ -20,10 +20,86 @@ struct Stage {
     selection: Selection,
 }
 
+/// The content excludes its terminator. Whole-line deletion consumes that
+/// terminator, or the preceding one when the last line has none of its own.
+pub(crate) struct SourceLine {
+    pub content: Range<usize>,
+    pub deletion: Range<usize>,
+    pub ending: &'static str,
+}
+
+/// Only ASCII punctuation is paired. These tokens occupy a single byte in
+/// source and a single UTF-16 unit in the structured document.
+pub(crate) enum PairAction {
+    Wrap(&'static str),
+    Skip,
+}
+
+pub(crate) fn pair_action(
+    typed: &str,
+    selected: bool,
+    adjacent: impl FnOnce() -> (Option<char>, Option<char>),
+) -> Option<PairAction> {
+    let close = match typed {
+        "(" => ")",
+        "[" => "]",
+        "{" => "}",
+        "\"" => "\"",
+        "`" => "`",
+        ")" | "]" | "}" => "",
+        _ => return None,
+    };
+    if !selected {
+        let (prev, next) = adjacent();
+        if (close.is_empty() || typed == close) && next == typed.chars().next() {
+            return Some(PairAction::Skip);
+        }
+        // Allow literal escapes and triple-backtick fences.
+        if prev == Some('\\')
+            || (typed == "`" && prev == Some('`'))
+            || next.is_some_and(|c| close.starts_with(c))
+        {
+            return None;
+        }
+    }
+    (!close.is_empty()).then_some(PairAction::Wrap(close))
+}
+
+/// Keep a lone CR literal. Only the position inside a CRLF pair is invalid
+/// as a visible caret stop.
+pub(crate) fn line_content_end(text: &str, at: usize) -> usize {
+    if at > 0 && text.as_bytes().get(at - 1..=at) == Some(b"\r\n") {
+        at - 1
+    } else {
+        at
+    }
+}
+
+pub(crate) fn source_line(text: &str, head: usize) -> SourceLine {
+    let start = text[..head].rfind('\n').map_or(0, |at| at + 1);
+    let lf = text[head..].find('\n').map_or(text.len(), |i| head + i);
+    let end = line_content_end(text, lf);
+    let deletion = if lf < text.len() {
+        start..lf + 1
+    } else {
+        line_content_end(text, start.saturating_sub(1))..end
+    };
+    let ending = if end < lf || (lf == text.len() && text[..start].ends_with("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    SourceLine {
+        content: start..end,
+        deletion,
+        ending,
+    }
+}
+
 impl Editor {
     pub fn new(source: impl Into<String>) -> Self {
         let document = Document::new(source);
-        let projection = Projection::new(&document);
+        let projection = OnceLock::new();
         Self {
             document,
             projection,
@@ -62,7 +138,8 @@ impl Editor {
             })
     }
     pub fn projection(&self) -> &Projection {
-        &self.projection
+        self.projection
+            .get_or_init(|| Projection::new(&self.document))
     }
     pub fn committed_display_offset(&self, at: usize, end: bool) -> usize {
         if let Some(stage) = &self.staged {
@@ -86,7 +163,7 @@ impl Editor {
             return 0;
         }
         let at = self.committed_display_offset(at, false);
-        let lines = self.projection.lines();
+        let lines = self.projection().lines();
         let index = lines
             .partition_point(|l| l.visible.start <= at)
             .saturating_sub(1);
@@ -97,7 +174,7 @@ impl Editor {
             return crate::mv_core::markdown::Block::Paragraph;
         }
         let at = self.committed_display_offset(at, false);
-        let lines = self.projection.lines();
+        let lines = self.projection().lines();
         let index = lines
             .partition_point(|l| l.visible.start <= at)
             .saturating_sub(1);
@@ -128,7 +205,7 @@ impl Editor {
             }
         };
         let spans = self
-            .projection
+            .projection()
             .styles_for(
                 self.committed_display_offset(range.start, false)
                     ..self.committed_display_offset(range.end, true),
@@ -175,35 +252,43 @@ impl Editor {
         self.reproject();
         result
     }
-    pub fn indent(&mut self, outdent: bool) {
+    pub fn indent(&mut self, outdent: bool, tab_size: u8) {
         self.cancel_composition();
         let selection = self.document.selection();
         let range = selection.range();
         let source = self.document.source();
         let start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
         let end = if !range.is_empty() && source[..range.end].ends_with('\n') {
-            range.end - 1
+            range.end
         } else {
             source[range.end..]
                 .find('\n')
-                .map_or(source.len(), |i| range.end + i)
+                .map_or(source.len(), |i| range.end + i + 1)
         };
-        let quote = matches!(
-            self.block_at(self.selection().head),
-            crate::mv_core::markdown::Block::Quote { .. }
-        );
-        let prefix = if quote { "> " } else { "  " };
+        let spaces = if tab_size == 4 { "    " } else { "  " };
         let mut next = String::new();
         let mut at = start;
         let mut edits = vec![];
         for line in source[start..end].split_inclusive('\n') {
+            let quote = line.starts_with('>')
+                && matches!(
+                    self.projection()
+                        .syntax
+                        .block(source, at, at + line.trim_end_matches(['\r', '\n']).len())
+                        .0,
+                    crate::mv_core::markdown::Block::Quote { .. }
+                );
+            let prefix = if quote { "> " } else { spaces };
             let removed = if outdent {
-                if quote && line.starts_with("> ") {
-                    2
+                if quote {
+                    1 + usize::from(line.starts_with("> "))
                 } else if line.starts_with('\t') {
                     1
                 } else {
-                    line.bytes().take_while(|b| *b == b' ').count().min(2)
+                    line.bytes()
+                        .take_while(|b| *b == b' ')
+                        .count()
+                        .min(prefix.len())
                 }
             } else {
                 0
@@ -216,8 +301,8 @@ impl Editor {
             at += line.len();
         }
         if start == end && !outdent {
-            next.push_str(prefix);
-            edits.push((start, 0, prefix.len()));
+            next.push_str(spaces);
+            edits.push((start, 0, spaces.len()));
         }
         let map = |at: usize| {
             let mut delta: isize = 0;
@@ -248,7 +333,7 @@ impl Editor {
         }
         self.cancel_composition();
         let code = self
-            .projection
+            .projection()
             .syntax
             .codes
             .get(index)
@@ -281,7 +366,7 @@ impl Editor {
     }
     pub fn continue_code(&mut self, index: usize) {
         self.cancel_composition();
-        if let Some(code) = self.projection.syntax.codes.get(index).cloned() {
+        if let Some(code) = self.projection().syntax.codes.get(index).cloned() {
             let eol = if self.document.source().contains("\r\n") {
                 "\r\n"
             } else {
@@ -308,7 +393,7 @@ impl Editor {
         }
     }
     pub fn select_native(&mut self, selection: Selection) -> Result<(), EditError> {
-        crate::mv_core::document::validate_range(&self.text(), &selection.range())?;
+        crate::mv_core::document::validate_range(&self.display_text(), &selection.range())?;
         if let Some(marked) = self.marked_range()
             && selection.range().start >= marked.start
             && selection.range().end <= marked.end
@@ -332,15 +417,19 @@ impl Editor {
         if self.source_mode {
             self.document.source()
         } else {
-            self.projection.text()
+            self.projection().text()
         }
     }
-    pub fn text(&self) -> String {
-        let mut text = self.committed_text().to_owned();
+    pub fn display_text(&self) -> Cow<'_, str> {
+        let mut text = Cow::Borrowed(self.committed_text());
         if let Some(stage) = &self.staged {
-            text.replace_range(stage.original.range(), &stage.text);
+            text.to_mut()
+                .replace_range(stage.original.range(), &stage.text);
         }
         text
+    }
+    pub fn text(&self) -> String {
+        self.display_text().into_owned()
     }
     pub fn selection(&self) -> Selection {
         if let Some(stage) = &self.staged {
@@ -355,8 +444,8 @@ impl Editor {
             source
         } else {
             Selection {
-                anchor: self.projection.visible_offset(source.anchor).unwrap_or(0),
-                head: self.projection.visible_offset(source.head).unwrap_or(0),
+                anchor: self.projection().visible_offset(source.anchor).unwrap_or(0),
+                head: self.projection().visible_offset(source.head).unwrap_or(0),
             }
         }
     }
@@ -366,19 +455,23 @@ impl Editor {
             .map(|s| s.original.range().start..s.original.range().start + s.text.len())
     }
     pub fn utf16_range(&self, range: Range<usize>) -> Range<usize> {
-        let text = self.text();
+        let text = self.display_text();
         byte_to_utf16(&text, range.start).unwrap_or(0)..byte_to_utf16(&text, range.end).unwrap_or(0)
     }
     pub fn byte_range(&self, range: Range<usize>) -> Range<usize> {
-        let text = self.text();
+        let text = self.display_text();
         utf16_to_byte(&text, range.start, false)..utf16_to_byte(&text, range.end, true)
     }
     pub fn select(&mut self, selection: Selection) -> Result<(), EditError> {
         self.cancel_composition();
         self.document.select(if self.source_mode {
-            selection
+            if selection.anchor == selection.head {
+                Selection::caret(line_content_end(self.document.source(), selection.head))
+            } else {
+                selection
+            }
         } else {
-            self.projection.source_selection(selection)?
+            self.projection().source_selection(selection)?
         })
     }
     pub fn replace(&mut self, selection: Selection, text: &str) -> Result<bool, EditError> {
@@ -388,6 +481,7 @@ impl Editor {
             self.document.replace_selection(text)
         } else {
             self.projection
+                .get_or_init(|| Projection::new(&self.document))
                 .replace(&mut self.document, selection, text)
                 .map_err(|e| match e {
                     crate::mv_core::projection::ProjectionError::Edit(e) => e,
@@ -399,6 +493,35 @@ impl Editor {
     }
     pub fn insert(&mut self, text: &str) -> Result<bool, EditError> {
         self.replace(self.selection(), text)
+    }
+
+    pub(crate) fn pair_typed(&mut self, text: &str) -> bool {
+        if !self.source_mode || self.staged.is_some() {
+            return false;
+        }
+        let sel = self.document.selection();
+        let range = sel.range();
+        let src = self.document.source();
+        let action = pair_action(text, !range.is_empty(), || {
+            (
+                src[..sel.head].chars().next_back(),
+                src[sel.head..].chars().next(),
+            )
+        });
+        match action {
+            Some(PairAction::Skip) => self.select(Selection::caret(sel.head + 1)).is_ok(),
+            Some(PairAction::Wrap(close)) => {
+                let wrapped = format!("{text}{}{close}", &src[range.clone()]);
+                let after = Selection {
+                    anchor: sel.anchor + 1,
+                    head: sel.head + 1,
+                };
+                let changed = self.document.replace_and_select(range, &wrapped, after);
+                self.reproject();
+                changed.is_ok()
+            }
+            None => false,
+        }
     }
     pub fn set_source_mode(&mut self, source: bool) {
         self.cancel_composition();
@@ -423,7 +546,7 @@ impl Editor {
         text: &str,
         selection: Option<Range<usize>>,
     ) -> Result<(), EditError> {
-        let shown = self.text();
+        let shown = self.display_text();
         let range = range.unwrap_or_else(|| {
             self.marked_range()
                 .unwrap_or_else(|| self.selection().range())
@@ -467,7 +590,7 @@ impl Editor {
         let source = if self.source_mode {
             original
         } else {
-            self.projection.source_selection(original)?
+            self.projection().source_selection(original)?
         };
         self.document.cancel_composition();
         self.document.begin_composition(source.range())?;
@@ -511,7 +634,9 @@ impl Editor {
         self.reproject();
     }
     pub fn reproject(&mut self) {
-        self.projection = Projection::new(&self.document);
+        // Most edits never request a source-to-visual projection. Invalidate
+        // it now and parse only when a command actually needs these ranges.
+        self.projection.take();
     }
     pub fn horizontal(&mut self, forward: bool, extend: bool) {
         self.cancel_composition();
@@ -575,7 +700,7 @@ impl Editor {
             let caret = self.selection().head;
             let source = self.document.source();
             if let Some(line) = self
-                .projection
+                .projection()
                 .lines()
                 .iter()
                 .find(|line| {
@@ -688,7 +813,7 @@ impl Editor {
             .find('\n')
             .map_or(source.len(), |at| head + at);
         let body = self
-            .projection
+            .projection()
             .lines()
             .iter()
             .find(|l| {
@@ -696,7 +821,9 @@ impl Editor {
                     && !matches!(l.block, crate::mv_core::markdown::Block::Code { .. })
             })
             .map_or(&source[start..end], |l| &source[l.content.clone()]);
-        let body = if body.starts_with('/') { "" } else { body };
+        // Slash commands are consumed by the visual menu. A source line may
+        // start with a path or a comment and must survive block formatting.
+        let body = body.trim_end_matches('\r');
         let ending = if source.contains("\r\n") {
             "\r\n"
         } else {
@@ -709,7 +836,7 @@ impl Editor {
         } else {
             ""
         };
-        let replacement = format!("{prefix}{}{suffix}{cr}", body.trim_end_matches('\r'));
+        let replacement = format!("{prefix}{body}{suffix}{cr}");
         let _ = self.document.replace_and_select(
             start..end,
             &replacement,
@@ -721,7 +848,7 @@ impl Editor {
     /// The table containing source offset `at`, as an index into
     /// `syntax.tables`. Table operations are ordinary source transactions.
     pub fn table_at(&self, at: usize) -> Option<usize> {
-        self.projection
+        self.projection()
             .syntax
             .tables
             .iter()
@@ -730,7 +857,7 @@ impl Editor {
     /// The body row (`None` on the header or delimiter line) and column of
     /// the table cell holding source offset `at`.
     pub fn table_cell_at(&self, index: usize, at: usize) -> Option<(Option<usize>, usize)> {
-        let table = self.projection.syntax.tables.get(index)?;
+        let table = self.projection().syntax.tables.get(index)?;
         let source = self.document.source();
         let column = |line: &Range<usize>| {
             let raw = &source[line.start..at.clamp(line.start, line.end)];
@@ -768,7 +895,7 @@ impl Editor {
         after: Option<usize>,
     ) -> Result<bool, EditError> {
         self.cancel_composition();
-        let Some(table) = self.projection.syntax.tables.get(index) else {
+        let Some(table) = self.projection().syntax.tables.get(index) else {
             return Ok(false);
         };
         let source = self.document.source();
@@ -807,7 +934,7 @@ impl Editor {
     }
     pub fn table_delete_row(&mut self, index: usize, row: usize) -> Result<bool, EditError> {
         self.cancel_composition();
-        let Some(table) = self.projection.syntax.tables.get(index) else {
+        let Some(table) = self.projection().syntax.tables.get(index) else {
             return Ok(false);
         };
         let Some(range) = table.rows.get(row).cloned() else {
@@ -820,7 +947,7 @@ impl Editor {
     /// Insert a column so it becomes index `at` (`at == columns` appends).
     pub fn table_insert_column(&mut self, index: usize, at: usize) -> Result<bool, EditError> {
         self.cancel_composition();
-        let Some(table) = self.projection.syntax.tables.get(index).cloned() else {
+        let Some(table) = self.projection().syntax.tables.get(index).cloned() else {
             return Ok(false);
         };
         let source = self.document.source().to_owned();
@@ -836,7 +963,7 @@ impl Editor {
     }
     pub fn table_delete_column(&mut self, index: usize, column: usize) -> Result<bool, EditError> {
         self.cancel_composition();
-        let Some(table) = self.projection.syntax.tables.get(index).cloned() else {
+        let Some(table) = self.projection().syntax.tables.get(index).cloned() else {
             return Ok(false);
         };
         if table.alignments.len() <= 1 {
@@ -864,7 +991,7 @@ impl Editor {
         align: crate::mv_core::markdown::Align,
     ) -> Result<bool, EditError> {
         self.cancel_composition();
-        let Some(table) = self.projection.syntax.tables.get(index).cloned() else {
+        let Some(table) = self.projection().syntax.tables.get(index).cloned() else {
             return Ok(false);
         };
         if column >= table.alignments.len() {
@@ -918,7 +1045,7 @@ impl Editor {
 
     /// Move selection to a specific cell of `table` (`row == None` is the header).
     pub fn table_select_cell(&mut self, table: usize, row: Option<usize>, column: usize) -> bool {
-        let Some(t) = self.projection.syntax.tables.get(table).cloned() else {
+        let Some(t) = self.projection().syntax.tables.get(table).cloned() else {
             return false;
         };
         let line_range = match row {
@@ -948,7 +1075,7 @@ impl Editor {
         let Some(table) = self.table_at(head) else {
             return false;
         };
-        let Some(t) = self.projection.syntax.tables.get(table).cloned() else {
+        let Some(t) = self.projection().syntax.tables.get(table).cloned() else {
             return false;
         };
         let cols = t.alignments.len().max(1);
@@ -1003,7 +1130,7 @@ impl Editor {
             self.table_insert_row(index, row)?;
             let created = row.map_or(0, |row| row + 1);
             if let Some(row_range) = self
-                .projection
+                .projection()
                 .syntax
                 .tables
                 .get(index)
@@ -1022,7 +1149,7 @@ impl Editor {
             return Ok(true);
         }
         let line = self
-            .projection
+            .projection()
             .lines()
             .iter()
             .find(|l| l.source_start <= head && head <= l.source_end)
@@ -1047,7 +1174,7 @@ impl Editor {
         let end = source[head..].find('\n').map_or(source.len(), |i| head + i);
         let raw = &source[start..end].trim_end_matches('\r');
         if self
-            .projection
+            .projection()
             .syntax
             .codes
             .iter()
@@ -1320,6 +1447,139 @@ fn splice_columns<T: Clone>(
 #[cfg(test)]
 mod word_selection_tests {
     use super::*;
+
+    #[test]
+    fn source_line_edges_and_deletions_preserve_whole_terminators() {
+        for eol in ["\r\n", "\n"] {
+            let src = format!("a{eol}b");
+            let mut editor = Editor::new(&src);
+            editor.set_source_mode(true);
+            let first = source_line(&src, 0);
+            let last = source_line(&src, src.len());
+            assert_eq!(first.content, 0..1);
+            assert_eq!(first.ending, eol);
+            assert_eq!(last.ending, eol);
+            assert_eq!(&src[first.deletion], format!("a{eol}"));
+            assert_eq!(&src[last.deletion.clone()], format!("{eol}b"));
+            editor
+                .select(Selection::caret(src.find('\n').unwrap()))
+                .unwrap();
+            assert_eq!(editor.selection(), Selection::caret(first.content.end));
+            editor.insert("1").unwrap();
+            assert_eq!(editor.document.source(), format!("a1{eol}b"));
+            editor.undo();
+            editor
+                .select(Selection {
+                    anchor: 0,
+                    head: first.content.end,
+                })
+                .unwrap();
+            editor.insert("2").unwrap();
+            assert_eq!(editor.document.source(), format!("2{eol}b"));
+            editor.document.replace(last.deletion, "").unwrap();
+            assert_eq!(editor.document.source(), "2");
+        }
+        assert_eq!(source_line("a\r", 0).content, 0..2);
+        assert_eq!(source_line("a\r\n", 3).deletion, 1..3);
+    }
+
+    #[test]
+    fn source_tab_width_preserves_selection_and_markdown_context() {
+        for width in [2, 4] {
+            let mut editor = Editor::new("甲\r\nb\r\nc");
+            editor.set_source_mode(true);
+            let original = Selection {
+                anchor: "甲\r\nb\r\n".len(),
+                head: 0,
+            };
+            editor.select(original).unwrap();
+            editor.indent(false, width);
+            let prefix = " ".repeat(width as usize);
+            assert_eq!(
+                editor.document.source(),
+                format!("{prefix}甲\r\n{prefix}b\r\nc")
+            );
+            editor.indent(true, width);
+            assert_eq!(editor.document.source(), "甲\r\nb\r\nc");
+            assert_eq!(editor.selection(), original);
+            let mut quote = Editor::new("> b");
+            quote.set_source_mode(true);
+            quote.select(Selection::caret(3)).unwrap();
+            quote.indent(false, width);
+            assert_eq!(quote.document.source(), "> > b");
+            quote.indent(true, width);
+            assert_eq!(quote.document.source(), "> b");
+        }
+        let table = "| a | b |\n| --- | --- |\n| c | d |";
+        let mut editor = Editor::new(table);
+        editor.set_source_mode(true);
+        editor.select(Selection::caret(2)).unwrap();
+        assert!(editor.table_tab(false));
+        assert!(editor.table_tab(true));
+        assert_eq!(editor.document.source(), table);
+    }
+
+    #[test]
+    fn source_pairs_wrap_reversed_utf8_selection_and_skip_a_closer() {
+        let mut editor = Editor::new("甲🙂");
+        editor.set_source_mode(true);
+        let original = Selection {
+            anchor: "甲🙂".len(),
+            head: 0,
+        };
+        editor.select(original).unwrap();
+        assert!(editor.pair_typed("("));
+        assert_eq!(editor.document.source(), "(甲🙂)");
+        assert_eq!(
+            editor.selection(),
+            Selection {
+                anchor: original.anchor + 1,
+                head: 1
+            }
+        );
+        editor
+            .select(Selection::caret(1 + original.anchor))
+            .unwrap();
+        assert!(editor.pair_typed(")"));
+        assert_eq!(
+            editor.selection(),
+            Selection::caret(editor.document.source().len())
+        );
+        editor.undo();
+        assert_eq!(editor.document.source(), "甲🙂");
+        assert_eq!(editor.selection(), original);
+    }
+
+    #[test]
+    fn projection_is_lazy_and_invalidated_by_edits() {
+        let mut editor = Editor::new("# Hello");
+        assert!(editor.projection.get().is_none());
+        assert_eq!(editor.projection().text(), "Hello");
+        editor.set_source_mode(true);
+        editor
+            .replace(Selection { anchor: 2, head: 7 }, "world")
+            .unwrap();
+        assert!(editor.projection.get().is_none());
+        assert!(matches!(editor.display_text(), Cow::Borrowed("# world")));
+        editor.set_source_mode(false);
+        assert_eq!(editor.projection().text(), "world");
+        editor.undo();
+        assert_eq!(editor.projection().text(), "Hello");
+        editor.redo();
+        assert_eq!(editor.projection().text(), "world");
+    }
+
+    #[test]
+    fn source_heading_keeps_slash_prefixed_lines() {
+        for text in ["/usr/local/bin", "// 行注释", "/标题\r\n正文"] {
+            let mut editor = Editor::new(text);
+            editor.set_source_mode(true);
+            editor.block("# ", "");
+            assert_eq!(editor.document.source(), format!("# {text}"));
+            editor.undo();
+            assert_eq!(editor.document.source(), text);
+        }
+    }
 
     #[test]
     fn cjk_punctuation_splits_clauses_cleanly() {

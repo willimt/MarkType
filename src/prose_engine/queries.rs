@@ -255,18 +255,29 @@ impl ProseEngine {
         doc.child_count().checked_sub(1)
     }
 
+    /// Link `(href, from, to)` at ProseMirror document position `pos`, if any.
+    pub fn link_span_at(&self, pos: usize) -> Option<(String, usize, usize)> {
+        let ty = self.state.schema().mark_type("link")?;
+        let (mark, from, to) =
+            crate::rich_editor::extensions::link::link_at(self.state.doc(), pos, &ty)?;
+        let href = mark
+            .attrs()
+            .get("href")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        Some((href, from, to))
+    }
+
+    /// Active link `(href, from, to)` at current selection, if any.
+    pub fn active_link_span(&self) -> Option<(String, usize, usize)> {
+        self.link_span_at(self.state.selection().from())
+    }
+
     /// Active link href at current selection, if any.
     pub fn active_link_href(&self) -> Option<String> {
-        let rpos = self
-            .state
-            .doc()
-            .resolve(self.state.selection().from())
-            .ok()?;
-        rpos.marks()
-            .into_iter()
-            .find(|m| m.ty().name() == "link")
-            .and_then(|m| m.attrs().get("href").cloned())
-            .and_then(|v| v.as_str().map(str::to_owned))
+        self.active_link_span().map(|(href, _, _)| href)
     }
 
     /// If `pos` sits inside an Obsidian-style `[[target]]` or `[[target|alias]]`
@@ -343,5 +354,27 @@ impl ProseEngine {
     /// Character count across all text nodes (for footer statistics).
     pub fn char_count(&self) -> usize {
         self.state.doc().text_content().chars().count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prose_engine::ProseEngine;
+
+    #[test]
+    fn link_span_at_resolves_start_middle_end_and_excludes_outside_text() {
+        let mut engine =
+            ProseEngine::from_markdown("前缀 [阿里云 App 官方说明](https://help.aliyun.com/) 后缀");
+        // Paragraph starts at pos 1: "前缀 " is 3 UTF-16 units -> link starts at 4.
+        let (href, from, to) = engine.link_span_at(5).expect("middle of link");
+        assert_eq!(href, "https://help.aliyun.com/");
+        assert_eq!(engine.link_span_at(from), Some((href.clone(), from, to)));
+        assert_eq!(engine.link_span_at(to), Some((href.clone(), from, to)));
+        assert_eq!(engine.link_span_at(2), None);
+        assert_eq!(engine.link_span_at(to + 2), None);
+
+        engine.set_text_selection(from + 2, from + 2);
+        assert_eq!(engine.active_link_span(), Some((href.clone(), from, to)));
+        assert_eq!(engine.active_link_href().as_deref(), Some(href.as_str()));
     }
 }

@@ -2,6 +2,7 @@
 
 use super::{BLOCKS, Changed, Writer};
 use crate::mv_core::document::Selection;
+use crate::mv_core::editing::source_line;
 use gpui_kit::{prelude::*, *};
 
 impl Writer {
@@ -15,7 +16,7 @@ impl Writer {
         self.selected_image = None;
         self.caret_placed = true;
         self.caret_downstream = true;
-        if self.is_prose_mode() {
+        if self.uses_prose_canvas() {
             self.prose.move_horizontal(forward, extend);
             self.slash = None;
             self.prose_overlay_dirty = true;
@@ -64,7 +65,7 @@ impl Writer {
             }
             return;
         }
-        if self.is_prose_mode() {
+        if self.uses_prose_canvas() {
             self.caret_placed = true;
             self.prose.cancel_preedit();
             let head = self.prose.selection().head();
@@ -129,7 +130,7 @@ impl Writer {
     ) {
         self.caret_placed = true;
         self.caret_downstream = !end;
-        if self.is_prose_mode() {
+        if self.uses_prose_canvas() {
             if whole {
                 self.prose.cancel_preedit();
                 let anchor = self.prose.selection().anchor();
@@ -142,17 +143,29 @@ impl Writer {
             }
             self.prose_overlay_dirty = true;
             self.changed(window, cx);
+            if whole && self.read_only {
+                self.reveal = false;
+                let target = if end {
+                    f32::from(self.scroll.max_offset().y).abs()
+                } else {
+                    0.
+                };
+                self.start_smooth_scroll(target, cx);
+            }
             return;
         }
         self.editor.cancel_composition();
-        let text = self.editor.text();
+        let text = self.editor.committed_text();
         let s = self.editor.selection();
         let at = if whole {
             if end { text.len() } else { 0 }
-        } else if end {
-            text[s.head..].find('\n').map_or(text.len(), |i| s.head + i)
         } else {
-            text[..s.head].rfind('\n').map_or(0, |i| i + 1)
+            let line = source_line(text, s.head);
+            if end {
+                line.content.end
+            } else {
+                line.content.start
+            }
         };
         let _ = self.editor.select_native(Selection {
             anchor: if extend { s.anchor } else { at },
@@ -274,6 +287,8 @@ impl Writer {
                 self.changed(window, cx);
                 return;
             }
+            self.link_popover_dismissed_at = None;
+            self.link_clicked_at = None;
             self.dragging = event.click_count == 1;
             self.drag_anchor = None;
             if let Some((pos, downstream)) = hit {
@@ -293,32 +308,26 @@ impl Writer {
                         self.drag_anchor = Some(anchor);
                     }
                     self.prose.set_text_selection(anchor, pos);
-                    if self.read_only || event.modifiers.control || event.modifiers.platform {
-                        let open_target = if let Some(href) = self.prose.active_link_href() {
-                            if href.starts_with("https://") || href.starts_with("http://") {
-                                cx.open_url(&href);
-                                None
-                            } else if !href.trim().is_empty()
-                                && !href.to_ascii_lowercase().starts_with("javascript:")
-                            {
-                                Some(href)
-                            } else {
-                                None
-                            }
-                        } else if let Some(wiki_target) = self.prose.wikilink_at(pos) {
-                            Some(wiki_target)
-                        } else {
-                            self.prose.footnote_at(pos).map(|fn_id| format!("^{fn_id}"))
-                        };
-                        if let Some(target) = open_target {
-                            // Stop drag tracking so slight pointer jitter before mouse-up cannot
-                            // yank selection back to the clicked link after `jump_to_heading`.
-                            self.dragging = false;
-                            self.drag_anchor = None;
-                            self.prose_overlay_dirty = true;
-                            cx.emit(Changed::OpenTarget(target));
-                            return;
-                        }
+                    let hit_target = if event.modifiers.shift {
+                        None
+                    } else {
+                        self.hit_link_target_at(pos, event.position, direct_hit)
+                    };
+                    if let Some((_, true)) = hit_target {
+                        self.link_clicked_at = Some(pos);
+                    }
+                    if (self.read_only || event.modifiers.control || event.modifiers.platform)
+                        && let Some((target, _)) = hit_target
+                        && let Some(safe_target) = sanitize_open_target(&target)
+                    {
+                        // Stop drag tracking so slight pointer jitter before mouse-up cannot
+                        // yank selection back to the clicked link after `jump_to_heading`.
+                        self.dragging = false;
+                        self.drag_anchor = None;
+                        self.prose_overlay_dirty = true;
+                        cx.emit(Changed::OpenTarget(safe_target));
+                        cx.notify();
+                        return;
                     }
                 }
             }
@@ -352,12 +361,10 @@ impl Writer {
                 };
             }
         } else if event.click_count >= 3 {
-            let text = self.editor.text();
-            let start = text[..index].rfind('\n').map_or(0, |i| i + 1);
-            let end = text[index..].find('\n').map_or(text.len(), |i| index + i);
+            let line = source_line(self.editor.committed_text(), index);
             next = Selection {
-                anchor: start,
-                head: end,
+                anchor: line.content.start,
+                head: line.content.end,
             };
         }
         let _ = self.editor.select(next);
@@ -429,6 +436,34 @@ impl Writer {
                 cx.notify();
             }
         }
+        let next_hover_link = if self.uses_prose_canvas()
+            && !self.dragging
+            && self.block_drag.is_none()
+            && self.slash.is_none()
+            && (self.read_only || event.modifiers.control || event.modifiers.platform)
+        {
+            let viewport = self.scroll.bounds();
+            if viewport.contains(&event.position) {
+                let (direct_hit, hit) = {
+                    let layout = self.prose_layout.borrow();
+                    let direct = layout
+                        .blocks
+                        .iter()
+                        .any(|b| b.bounds.contains(&event.position));
+                    (direct, layout.pos_at_with_affinity(event.position))
+                };
+                hit.and_then(|(pos, _)| self.hit_link_target_at(pos, event.position, direct_hit))
+                    .is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if next_hover_link != self.hovered_link {
+            self.hovered_link = next_hover_link;
+            cx.notify();
+        }
     }
     pub(super) fn finish_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = self.block_drag.take() {
@@ -459,6 +494,58 @@ impl Writer {
         cx.emit(Changed::Selection);
         cx.notify();
     }
+    fn hit_link_target_at(
+        &self,
+        pos: usize,
+        pt: Point<Pixels>,
+        direct_hit: bool,
+    ) -> Option<(String, bool)> {
+        if let Some((href, from, to)) = self.prose.link_span_at(pos) {
+            let inside = self
+                .prose_layout
+                .borrow()
+                .selection_rects(from, to)
+                .into_iter()
+                .any(|rect| rect_contains_with_pad(rect, pt, 2.0));
+            return inside.then_some((href, true));
+        }
+        if !direct_hit {
+            return None;
+        }
+        if let Some(wiki_target) = self.prose.wikilink_at(pos) {
+            return Some((wiki_target, false));
+        }
+        self.prose
+            .footnote_at(pos)
+            .map(|fn_id| (format!("^{fn_id}"), false))
+    }
+}
+
+fn rect_contains_with_pad(rect: Bounds<Pixels>, pt: Point<Pixels>, pad: f32) -> bool {
+    let p = px(pad);
+    pt.x >= rect.left() - p
+        && pt.x <= rect.right() + p
+        && pt.y >= rect.top() - p
+        && pt.y <= rect.bottom() + p
+}
+
+fn sanitize_open_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 pub(super) fn point_fn(x: Pixels, y: Pixels) -> Point<Pixels> {

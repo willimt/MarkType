@@ -2,6 +2,7 @@
 
 use super::{BLOCKS, Changed, SLASH_ORDER, Writer};
 use crate::mv_core::document::Selection;
+use crate::mv_core::editing::source_line;
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
 
@@ -88,15 +89,13 @@ impl Writer {
         }
         // Source mode: duplicate the current line above or below in one undoable edit.
         self.editor.cancel_composition();
-        let text = self.editor.text().to_owned();
-        let head = self.editor.selection().head.min(text.len());
-        let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = text[head..].find('\n').map_or(text.len(), |i| head + i);
-        let line = text[line_start..line_end].to_owned();
+        let text = self.editor.committed_text();
+        let line = source_line(text, self.editor.selection().head);
+        let content = &text[line.content.clone()];
         let (ins_at, payload) = if up {
-            (line_start, format!("{line}\n"))
+            (line.content.start, format!("{content}{}", line.ending))
         } else {
-            (line_end, format!("\n{line}"))
+            (line.content.end, format!("{}{content}", line.ending))
         };
         let _ = self.editor.select(Selection {
             anchor: ins_at,
@@ -136,14 +135,12 @@ impl Writer {
             self.changed(window, cx);
             return;
         }
-        let text = self.editor.text().to_owned();
-        let head = sel.head.min(text.len());
+        let head = sel.head;
+        let line = source_line(self.editor.committed_text(), head);
         let (from, to) = if !forward {
-            let start = text[..head].rfind('\n').map_or(0, |i| i + 1);
-            (start, head)
+            (line.content.start, head)
         } else {
-            let end = text[head..].find('\n').map_or(text.len(), |i| head + i);
-            (head, end)
+            (head, line.content.end)
         };
         if from < to {
             let _ = self.editor.select(Selection {
@@ -176,25 +173,9 @@ impl Writer {
         }
         self.caret_placed = true;
         self.editor.cancel_composition();
-        let text = self.editor.text().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let head = self.editor.selection().head.min(text.len());
-        let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = text[head..].find('\n').map_or(text.len(), |i| head + i);
-        let (del_from, del_to) = if line_end < text.len() {
-            (line_start, line_end + 1)
-        } else if line_start > 0 {
-            (line_start - 1, line_end)
-        } else {
-            (0, text.len())
-        };
-        let _ = self.editor.select(Selection {
-            anchor: del_from,
-            head: del_to,
-        });
-        let _ = self.editor.insert("");
+        let line = source_line(self.editor.committed_text(), self.editor.selection().head);
+        let _ = self.editor.document.replace(line.deletion, "");
+        self.editor.reproject();
         self.changed(window, cx);
     }
     pub(super) fn move_page(
@@ -204,6 +185,15 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only && !extend {
+            let page = (f32::from(self.scroll.bounds().size.height) - 36.).max(1.);
+            let current = self
+                .scroll_anim
+                .map_or_else(|| f32::from(-self.scroll.offset().y), |anim| anim.target_y);
+            self.reveal = false;
+            self.start_smooth_scroll(current + if down { page } else { -page }, cx);
+            return;
+        }
         const PAGE_LINES: usize = 12;
         for _ in 0..PAGE_LINES {
             self.move_vertical(down, extend, window, cx);
@@ -531,12 +521,10 @@ impl Writer {
         }
         let head = self.editor.document.selection().head;
         let src = self.editor.document.source();
-        let line_start = src[..head.min(src.len())]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let line = source_line(src, head);
+        let line_start = line.content.start;
         let _ = self.editor.document.select(Selection::caret(line_start));
-        let _ = self.editor.insert("\n\n");
+        let _ = self.editor.insert(&line.ending.repeat(2));
         let _ = self.editor.document.select(Selection::caret(line_start));
         self.changed(window, cx);
     }
@@ -562,12 +550,12 @@ impl Writer {
         }
         let head = self.editor.document.selection().head;
         let src = self.editor.document.source();
-        let line_end = src[head.min(src.len())..]
-            .find('\n')
-            .map(|i| head.min(src.len()) + i)
-            .unwrap_or(src.len());
-        let _ = self.editor.document.select(Selection::caret(line_end));
-        let _ = self.editor.insert("\n\n");
+        let line = source_line(src, head);
+        let _ = self
+            .editor
+            .document
+            .select(Selection::caret(line.content.end));
+        let _ = self.editor.insert(&line.ending.repeat(2));
         self.changed(window, cx);
     }
 
@@ -716,31 +704,15 @@ impl Writer {
         self.editor.cancel_composition();
         let selection = self.editor.document.selection();
         if selection.range().is_empty() {
-            let text = self.editor.document.source().to_owned();
-            if text.is_empty() {
+            let text = self.editor.document.source();
+            let line = source_line(text, selection.head);
+            if line.content.is_empty() {
                 return;
             }
-            let head = selection.head.min(text.len());
-            let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
-            let line_end = text[head..].find('\n').map_or(text.len(), |i| head + i);
-            let copied = text[line_start..line_end].to_owned();
-            if copied.is_empty() && line_start == line_end {
-                return;
-            }
-            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+            cx.write_to_clipboard(ClipboardItem::new_string(text[line.content].to_owned()));
             if cut && !self.read_only {
-                let (del_from, del_to) = if line_end < text.len() {
-                    (line_start, line_end + 1)
-                } else if line_start > 0 {
-                    (line_start - 1, line_end)
-                } else {
-                    (0, text.len())
-                };
-                let _ = self.editor.select(Selection {
-                    anchor: del_from,
-                    head: del_to,
-                });
-                let _ = self.editor.insert("");
+                let _ = self.editor.document.replace(line.deletion, "");
+                self.editor.reproject();
                 self.changed(window, cx);
             }
             return;

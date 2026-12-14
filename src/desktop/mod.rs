@@ -17,6 +17,7 @@ pub mod recovery;
 pub mod settings_view;
 pub mod theme;
 pub mod ui;
+pub mod updater;
 pub mod workbench;
 pub mod writer;
 
@@ -89,24 +90,43 @@ fn user_pipe_name() -> String {
     format!(r"\\.\pipe\marktype-single-instance-v1-{suffix}")
 }
 
-pub fn run() {
-    let preview = std::env::args().any(|s| s == "--preview")
-        || std::env::var("MARKTYPE_EPHEMERAL").is_ok_and(|s| s == "1");
+#[derive(Default)]
+struct LaunchArgs {
+    preview: bool,
+    new_window: bool,
+    paths: Vec<PathBuf>,
+}
 
-    let mut initial_paths = Vec::new();
-    let mut new_window = false;
-    for arg in std::env::args_os().skip(1) {
-        let lossy = arg.to_string_lossy();
-        if lossy == "--new-window" {
-            new_window = true;
-            continue;
+fn parse_launch_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> LaunchArgs {
+    let mut launch = LaunchArgs::default();
+    let mut options = true;
+    for arg in args {
+        if options && arg.to_string_lossy().starts_with('-') {
+            match arg.to_str() {
+                Some("--preview") => launch.preview = true,
+                Some("--new-window") => launch.new_window = true,
+                Some("--") => options = false,
+                _ => {}
+            }
+        } else {
+            // Resolve in the caller's working directory, before IPC or session
+            // persistence. Canonicalization would bypass symlink checks on open.
+            match std::path::absolute(&arg) {
+                Ok(path) => launch.paths.push(path),
+                Err(error) => eprintln!("Could not resolve {arg:?}: {error}"),
+            }
         }
-        if lossy.starts_with('-') {
-            continue;
-        }
-        initial_paths.push(PathBuf::from(arg));
     }
+    launch
+}
 
+pub fn run() {
+    let LaunchArgs {
+        preview,
+        new_window,
+        paths: initial_paths,
+    } = parse_launch_args(std::env::args_os().skip(1));
+    let preview = preview || std::env::var("MARKTYPE_EPHEMERAL").is_ok_and(|s| s == "1");
     let (ipc_tx, ipc_rx) = std::sync::mpsc::channel::<LaunchPayload>();
     let _instance_guard = if preview || new_window {
         None
@@ -164,17 +184,33 @@ pub fn run() {
             if preview {
                 return;
             }
+            #[cfg(target_os = "windows")]
+            updater::confirm_update_startup();
+            let mut pending_paths = Vec::new();
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(200))
                     .await;
+                let mut activate = false;
                 while let Ok(payload) = ipc_rx.try_recv() {
-                    let paths = payload.paths;
+                    activate = true;
+                    // Older senders may send paths relative to an unknown directory.
+                    pending_paths.extend(payload.paths.into_iter().filter(|p| p.is_absolute()));
+                }
+                if activate || !pending_paths.is_empty() {
                     cx.update(|cx| {
                         let _ = win_handle.update(cx, |_, window, cx| {
-                            window.activate_window();
+                            if activate {
+                                window.activate_window();
+                            }
                             wb_entity.update(cx, |wb, cx| {
-                                wb.open_external_paths(paths, window, cx);
+                                if !pending_paths.is_empty() && wb.can_open_external_paths() {
+                                    wb.open_external_paths(
+                                        std::mem::take(&mut pending_paths),
+                                        window,
+                                        cx,
+                                    );
+                                }
                             });
                         });
                     });
@@ -202,7 +238,11 @@ fn window_options(prefs: &crate::preferences::Preferences, cx: &App) -> WindowOp
 }
 
 fn bind_default_app_keys(cx: &mut App) {
-    cx.bind_keys([
+    cx.bind_keys(default_app_bindings());
+}
+
+fn default_app_bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new("ctrl-n", NewDocument, Some("MarkType")),
         KeyBinding::new("ctrl-o", OpenDocument, Some("MarkType")),
         KeyBinding::new("ctrl-shift-o", OpenFolder, Some("MarkType")),
@@ -237,54 +277,40 @@ fn bind_default_app_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("MarkType")),
         KeyBinding::new("escape", Dismiss, Some("MarkTypeModal")),
         KeyBinding::new("ctrl-q", Quit, Some("MarkType")),
-    ]);
+    ]
 }
 
-pub(crate) fn canvas_reserved_keys() -> &'static [&'static str] {
-    &[
-        "left",
-        "right",
-        "up",
-        "down",
-        "shift-left",
-        "shift-right",
-        "shift-up",
-        "shift-down",
-        "ctrl-left",
-        "ctrl-right",
-        "ctrl-shift-left",
-        "ctrl-shift-right",
-        "home",
-        "end",
-        "shift-home",
-        "shift-end",
-        "ctrl-home",
-        "ctrl-end",
-        "ctrl-shift-home",
-        "ctrl-shift-end",
-        "backspace",
-        "delete",
-        "ctrl-backspace",
-        "ctrl-delete",
-        "enter",
-        "tab",
-        "shift-tab",
-        "ctrl-a",
-        "ctrl-c",
-        "ctrl-x",
-        "ctrl-v",
-        "ctrl-z",
-        "ctrl-shift-z",
-        "ctrl-y",
-        "ctrl-b",
-        "ctrl-i",
-        "ctrl-e",
-        "ctrl-shift-x",
-        "ctrl-shift-h",
-        "escape",
-        "ctrl-tab",
-        "ctrl-shift-tab",
-    ]
+/// Build from the actual platform bindings, including non-configurable app
+/// commands. Keep only stable strings here (GPUI bindings are thread-local).
+pub(crate) fn reserved_shortcut(binding: &str) -> Option<&'static str> {
+    static RESERVED: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    let keys = RESERVED.get_or_init(|| {
+        let mut reserved = BTreeMap::new();
+        for (bindings, app) in [
+            (default_app_bindings(), true),
+            (writer::editor_key_bindings(), false),
+        ] {
+            for key in bindings {
+                let [stroke] = key.keystrokes() else { continue };
+                let Some(chord) = keystroke_to_binding(stroke.inner()) else {
+                    continue;
+                };
+                if app
+                    && crate::preferences::CUSTOMIZABLE_SHORTCUTS
+                        .iter()
+                        .any(|s| s.default_win == chord)
+                {
+                    continue;
+                }
+                let action = key.action().name().rsplit("::").next().unwrap_or_default();
+                reserved.insert(chord, action.to_owned());
+            }
+        }
+        reserved
+    });
+    let parsed = Keystroke::parse(intern_shortcut(binding.trim())?).ok()?;
+    keys.get(&keystroke_to_binding(&parsed)?)
+        .map(String::as_str)
 }
 
 fn intern_shortcut(raw: &str) -> Option<&'static str> {
@@ -431,98 +457,61 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn app_and_canvas_shortcuts_have_zero_duplicates_or_shadows() {
-        let app_keys = [
-            "ctrl-n",
-            "ctrl-o",
-            "ctrl-shift-o",
-            "ctrl-s",
-            "ctrl-shift-s",
-            "ctrl-alt-s",
-            "ctrl-w",
-            "ctrl-tab",
-            "ctrl-shift-tab",
-            "alt-1",
-            "alt-2",
-            "alt-3",
-            "alt-4",
-            "alt-5",
-            "alt-6",
-            "alt-7",
-            "alt-8",
-            "alt-9",
-            "ctrl-\\",
-            "ctrl-shift-l",
-            "ctrl-shift-r",
-            "ctrl-f",
-            "ctrl-h",
-            "ctrl-shift-m",
-            "f8",
-            "f9",
-            "ctrl-p",
-            "ctrl-/",
-            "ctrl-,",
-            "ctrl-shift-e",
-            "ctrl-shift-p",
-            "escape",
-            "ctrl-q",
-        ];
-        let canvas_keys = [
-            "left",
-            "right",
-            "up",
-            "down",
-            "shift-left",
-            "shift-right",
-            "shift-up",
-            "shift-down",
-            "ctrl-left",
-            "ctrl-right",
-            "ctrl-shift-left",
-            "ctrl-shift-right",
-            "home",
-            "end",
-            "shift-home",
-            "shift-end",
-            "ctrl-home",
-            "ctrl-end",
-            "ctrl-shift-home",
-            "ctrl-shift-end",
-            "backspace",
-            "delete",
-            "ctrl-backspace",
-            "ctrl-delete",
-            "enter",
-            "tab",
-            "shift-tab",
-            "ctrl-a",
-            "ctrl-c",
-            "ctrl-x",
-            "ctrl-v",
-            "ctrl-z",
-            "ctrl-shift-z",
-            "ctrl-y",
-            "ctrl-b",
-            "ctrl-i",
-            "ctrl-e",
-            "ctrl-shift-x",
-            "ctrl-shift-h",
-            "escape",
-        ];
+    fn launch_resolves_files_and_folders_before_forwarding_or_restore() {
+        let cwd = std::env::current_dir().unwrap();
+        let full_path = cwd.join("existing.md");
+        let launch = super::parse_launch_args([
+            "--new-window".into(),
+            "notes".into(),
+            "报告 1.md".into(),
+            full_path.clone().into_os_string(),
+            "--".into(),
+            "-draft.md".into(),
+        ]);
+        assert!(launch.new_window);
+        assert_eq!(
+            launch.paths,
+            [
+                cwd.join("notes"),
+                cwd.join("报告 1.md"),
+                full_path,
+                cwd.join("-draft.md")
+            ]
+        );
+    }
 
-        let mut app_set = HashSet::new();
-        for k in app_keys {
-            assert!(app_set.insert(k), "Duplicate app binding: {k}");
+    #[test]
+    fn app_and_canvas_shortcuts_have_zero_duplicates_or_shadows() {
+        let mut keys = HashSet::new();
+        for spec in crate::preferences::CUSTOMIZABLE_SHORTCUTS {
+            assert!(keys.insert(spec.default_win));
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(
+                super::reserved_shortcut(spec.default_win),
+                None,
+                "{}",
+                spec.id
+            );
         }
-        let mut canvas_set = HashSet::new();
-        for k in canvas_keys {
-            assert!(canvas_set.insert(k), "Duplicate canvas binding: {k}");
-            if k != "escape" {
-                assert!(
-                    !app_set.contains(k),
-                    "Canvas binding shadows MarkType app binding: {k}"
-                );
-            }
+        for key in [
+            "ctrl-tab",
+            "ctrl-alt-s",
+            "ctrl-shift-l",
+            "alt-9",
+            "alt-shift-up",
+        ] {
+            assert!(super::reserved_shortcut(key).is_some(), "{key}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        for key in [
+            "ctrl-shift-backspace",
+            "ctrl-u",
+            "ctrl-1",
+            "ctrl-k",
+            "ctrl-enter",
+            "ctrl-shift-v",
+        ] {
+            assert!(super::reserved_shortcut(key).is_some(), "{key}");
         }
     }
 

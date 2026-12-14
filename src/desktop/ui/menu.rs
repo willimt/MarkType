@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -13,6 +13,7 @@ pub(crate) struct UiMenu {
     id: ElementId,
     width: f32,
     max_height: Option<f32>,
+    scroll: Option<ScrollHandle>,
     palette: Palette,
     rows: Vec<AnyElement>,
 }
@@ -23,6 +24,7 @@ impl UiMenu {
             id: id.into(),
             width: 230.0,
             max_height: None,
+            scroll: None,
             palette,
             rows: Vec::new(),
         }
@@ -35,6 +37,11 @@ impl UiMenu {
 
     pub fn max_height(mut self, max_h: f32) -> Self {
         self.max_height = Some(max_h);
+        self
+    }
+
+    pub fn track_scroll(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
         self
     }
 
@@ -64,6 +71,7 @@ impl RenderOnce for UiMenu {
             .occlude()
             .w(px(self.width))
             .when_some(self.max_height, |d, mh| d.max_h(px(mh)).overflow_y_scroll())
+            .when_some(self.scroll.as_ref(), |d, handle| d.track_scroll(handle))
             .rounded(px(12.0))
             .bg(Palette::hsla(pal.paper))
             .border_1()
@@ -141,6 +149,7 @@ impl RenderOnce for UiMenuRow {
         let cb = self.on_click;
         let mut row = div()
             .id(self.id)
+            .flex_shrink_0()
             .px(px(10.0))
             .py(px(7.0))
             .rounded(px(7.0))
@@ -156,7 +165,7 @@ impl RenderOnce for UiMenuRow {
             row = row.on_click(move |_, w, cx| cb(w, cx));
         }
 
-        let mut left = div().flex().items_center().gap(px(8.0));
+        let mut left = div().min_w_0().flex().items_center().gap(px(8.0));
         if let Some(ic) = self.icon {
             left = left.child(ui_icon(ic, 14.5, pal.muted));
         } else if self.reserve_icon {
@@ -164,6 +173,7 @@ impl RenderOnce for UiMenuRow {
         }
         left = left.child(
             div()
+                .truncate()
                 .text_size(px(13.5))
                 .font_weight(if self.active {
                     FontWeight::MEDIUM

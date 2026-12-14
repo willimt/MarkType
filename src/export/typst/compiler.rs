@@ -2,11 +2,13 @@
 //! local asset copying, and Mermaid SVG embedding.
 
 use super::frontmatter::strip_frontmatter;
-use crate::export::MermaidHook;
+use crate::export::raw_html::{InlineTags, Target, coalesce_html};
+use crate::export::{ExportImage, Footnotes, MermaidHook};
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
 };
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -43,27 +45,15 @@ pub fn escape_typst_text(s: &str) -> String {
 /// Escape normal Typst text while translating balanced `==highlight==` spans to `#highlight[...]`.
 fn escape_typst_text_with_highlights(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
-    let mut rest = s;
-    while let Some(open) = rest.find("==") {
-        let (before, after_open) = rest.split_at(open);
-        out.push_str(&escape_typst_text(before));
-        let inner_start = &after_open[2..];
-        if let Some(close) = inner_start.find("==")
-            && close > 0
-            && !inner_start[..close].starts_with(char::is_whitespace)
-            && !inner_start[..close].ends_with(char::is_whitespace)
-            && !inner_start[..close].contains('\n')
-        {
+    crate::export::highlight_runs(s, |text, highlighted| {
+        if highlighted {
             out.push_str("#highlight[");
-            out.push_str(&escape_typst_text(&inner_start[..close]));
-            out.push(']');
-            rest = &inner_start[close + 2..];
-        } else {
-            out.push_str("\\=\\=");
-            rest = inner_start;
         }
-    }
-    out.push_str(&escape_typst_text(rest));
+        out.push_str(&escape_typst_text(text));
+        if highlighted {
+            out.push(']');
+        }
+    });
     out
 }
 
@@ -85,7 +75,9 @@ pub fn escape_typst_string(s: &str) -> String {
 /// Convert common LaTeX math syntax into clean Typst math syntax.
 pub fn latex_to_typst_math(latex: &str) -> String {
     let chars: Vec<char> = latex.trim().chars().collect();
-    convert_math_tokens(&chars, 0, chars.len())
+    let mut expr = convert_math_tokens(&chars, 0, chars.len());
+    expr.truncate(expr.trim_end().len());
+    expr
 }
 
 fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
@@ -99,6 +91,10 @@ fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
                 i += 1;
             }
             let cmd: String = chars[start..i].iter().collect();
+            // A LaTeX backslash ends the previous identifier. Typst needs a separator.
+            if !cmd.is_empty() && out.ends_with(char::is_alphanumeric) {
+                out.push(' ');
+            }
             match cmd.as_str() {
                 "frac" | "dfrac" | "tfrac" => {
                     let (num, ni) = read_math_group(chars, i, end);
@@ -107,9 +103,15 @@ fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
                     out.push_str(&format!("(({num}) / ({den}))"));
                 }
                 "sqrt" => {
+                    let degree = crate::export::root_degree(&chars[..end], &mut i);
                     let (arg, ni) = read_math_group(chars, i, end);
                     i = ni;
-                    out.push_str(&format!("sqrt({arg})"));
+                    if let Some(index) = degree {
+                        let index = convert_math_tokens(index, 0, index.len());
+                        out.push_str(&format!("root({index},{arg})"));
+                    } else {
+                        out.push_str(&format!("sqrt({arg})"));
+                    }
                 }
                 "text" | "mathrm" | "mathbf" => {
                     let (arg, ni) = read_raw_math_group(chars, i, end);
@@ -357,11 +359,10 @@ pub fn compile_markdown_to_typst(
 
     let mut list_stack: Vec<ListFrame> = Vec::new();
     let mut in_code: Option<(String, String)> = None;
-    let mut in_image: Option<(String, String)> = None;
+    let mut in_image: Option<ExportImage> = None;
     let mut in_quote_callout: Vec<Option<BlockQuoteKind>> = Vec::new();
     let mut table_buf: Option<TableBuf> = None;
-    let mut mermaid_seq = 0usize;
-    let mut image_seq = 0usize;
+    let mut footnotes = Footnotes::default();
 
     // Detect minimum heading level if shift_headings is enabled
     let min_heading = if shift_headings {
@@ -376,7 +377,9 @@ pub fn compile_markdown_to_typst(
         1
     };
 
-    for event in Parser::new_ext(body_md, md_opts) {
+    let mut tags = InlineTags::default();
+    let mut html_block = 0;
+    for event in coalesce_html(Parser::new_ext(body_md, md_opts)) {
         if let Some((lang, mut code)) = in_code.take() {
             match event {
                 Event::Text(t) | Event::Code(t) => {
@@ -389,15 +392,16 @@ pub fn compile_markdown_to_typst(
                         && let Some(render) = render_mermaid
                         && let Some(svg) = render(&code)
                     {
-                        mermaid_seq += 1;
-                        let fname = format!("mermaid-{mermaid_seq}.svg");
-                        let dest = assets_out_dir.join(&fname);
-                        if fs::write(&dest, svg.as_bytes()).is_ok() {
-                            out.push_str(&format!(
-                                "#align(center)[#image(\"{}\", width: 92%)]\n\n",
-                                escape_typst_string(&fname)
-                            ));
-                            continue;
+                        match write_asset(assets_out_dir, "mermaid", "svg", svg.as_bytes()) {
+                            Ok(fname) => {
+                                out.push_str(&format!(
+                                    "#align(center)[#image(\"{fname}\", width: 92%)]\n\n"
+                                ));
+                                continue;
+                            }
+                            Err(err) => {
+                                warnings.push(format!("Could not export Mermaid SVG: {err}"))
+                            }
                         }
                     }
                     let lang_arg = if lang.trim().is_empty() {
@@ -418,45 +422,26 @@ pub fn compile_markdown_to_typst(
             }
         }
 
-        if let Some((url, mut alt)) = in_image.take() {
+        if let Some(image) = &mut in_image {
             match event {
                 Event::Text(t) | Event::Code(t) => {
-                    alt.push_str(&t);
-                    in_image = Some((url, alt));
-                    continue;
+                    image.alt.push_str(&t);
                 }
                 Event::End(TagEnd::Image) => {
-                    if let Some(asset_name) =
-                        copy_image_for_typst(&url, source_dir, assets_out_dir, &mut image_seq)
-                    {
-                        let snippet = format!(
-                            "#align(center)[#image(\"{}\", width: 88%)]\n",
-                            escape_typst_string(&asset_name)
-                        );
-                        if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
-                            tb.cur_cell.push_str(&snippet);
-                        } else {
-                            out.push_str(&snippet);
-                            out.push('\n');
-                        }
-                    } else {
-                        warnings.push(format!("Skipped unresolvable image in Typst build: {url}"));
-                        let fallback = format!("[图片: {}]", escape_typst_text(&alt));
-                        if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
-                            tb.cur_cell.push_str(&fallback);
-                        } else {
-                            out.push_str(&fallback);
-                        }
-                    }
-                    continue;
+                    let snippet = render_image(image, source_dir, assets_out_dir, &mut warnings);
+                    push_cell_or_out(&mut table_buf, &mut out, &snippet);
+                    in_image = None;
                 }
-                _ => {
-                    in_image = Some((url, alt));
-                    continue;
-                }
+                _ => {}
             }
+            continue;
         }
 
+        if let Event::End(end) = event
+            && tags.end_of_run(end)
+        {
+            push_cell_or_out(&mut table_buf, &mut out, &tags.finish());
+        }
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 let raw_lvl = level as usize;
@@ -634,7 +619,48 @@ pub fn compile_markdown_to_typst(
             }
             Event::End(TagEnd::Link) => push_cell_or_out(&mut table_buf, &mut out, "]"),
             Event::Start(Tag::Image { dest_url, .. }) => {
-                in_image = Some((dest_url.to_string(), String::new()));
+                in_image = Some(ExportImage {
+                    src: dest_url.to_string(),
+                    ..Default::default()
+                });
+            }
+            Event::Html(html) => {
+                html_block += 1;
+                let (snippet, partial) = Target::Typst.block(&html, |image| {
+                    render_image(image, source_dir, assets_out_dir, &mut warnings)
+                });
+                if partial {
+                    warnings.push(format!("HTML block {html_block} contains unsupported media or excessive nesting. Check the exported content."));
+                }
+                push_cell_or_out(&mut table_buf, &mut out, &snippet);
+            }
+            Event::InlineHtml(html) => {
+                if let Some(image) = ExportImage::from_html(&html) {
+                    let snippet = render_image(&image, source_dir, assets_out_dir, &mut warnings);
+                    push_cell_or_out(&mut table_buf, &mut out, &snippet);
+                } else if html.to_ascii_lowercase().contains("<img") {
+                    warnings
+                        .push("Skipped unsupported HTML image markup in Typst build".to_owned());
+                } else {
+                    let snippet = tags.render(&html, Target::Typst);
+                    push_cell_or_out(&mut table_buf, &mut out, &snippet);
+                }
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => footnotes.begin(&label, out.len()),
+            Event::End(TagEnd::FootnoteDefinition) => footnotes.finish(&mut out),
+            Event::FootnoteReference(label) => {
+                let reference = if footnotes.definitions.is_empty() {
+                    let (n, occurrence) = footnotes.reference(&label);
+                    if occurrence == 1 {
+                        format!("#footnote(mt-note-{n})<mt-note-{n}>")
+                    } else {
+                        format!("#footnote(<mt-note-{n}>)")
+                    }
+                } else {
+                    // Nested notes can be cyclic. Preserve their Markdown text.
+                    escape_typst_text(&format!("[^{label}]"))
+                };
+                push_cell_or_out(&mut table_buf, &mut out, &reference);
             }
             Event::Text(text) => {
                 let esc = escape_typst_text_with_highlights(&text);
@@ -660,6 +686,20 @@ pub fn compile_markdown_to_typst(
         }
     }
 
+    if !footnotes.notes.is_empty() {
+        // Bind definitions first, even when they follow their references in Markdown.
+        let mut definitions = String::new();
+        for (i, note) in footnotes.notes.iter().enumerate() {
+            if note.references == 0 {
+                out.push_str(&escape_typst_text(&format!("\n\n[^{}]: ", note.label)));
+                out.push_str(&note.body);
+            } else {
+                let n = i + 1;
+                definitions.push_str(&format!("#let mt-note-{n} = [{}]\n", note.body.trim()));
+            }
+        }
+        out.insert_str(0, &definitions);
+    }
     CompiledTypst {
         body: out,
         warnings,
@@ -674,11 +714,40 @@ fn push_cell_or_out(table_buf: &mut Option<TableBuf>, out: &mut String, s: &str)
     }
 }
 
+fn render_image(
+    image: &ExportImage,
+    source_dir: Option<&Path>,
+    assets_out_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> String {
+    let Some(name) = copy_image_for_typst(&image.src, source_dir, assets_out_dir) else {
+        warnings.push(format!(
+            "Skipped unresolvable image in Typst build: {}",
+            image.src
+        ));
+        return escape_typst_text(&format!("[图片: {}]", image.alt));
+    };
+    let align = match image.align.as_deref() {
+        Some("left") => "left",
+        Some("right") => "right",
+        _ => "center",
+    };
+    let alt = escape_typst_string(&image.alt);
+    if let Some(width) = image.width {
+        // Convert CSS pixels at 96 dpi to points and fit narrow page/table columns.
+        let points = width as f64 * 0.75;
+        format!(
+            "#layout(size => [#align({align})[#image(\"{name}\", width: calc.min({points}pt, size.width), alt: \"{alt}\")]])\n\n"
+        )
+    } else {
+        format!("#align({align})[#image(\"{name}\", width: 88%, alt: \"{alt}\")]\n\n")
+    }
+}
+
 fn copy_image_for_typst(
     raw_url: &str,
     source_dir: Option<&Path>,
     assets_out_dir: &Path,
-    seq: &mut usize,
 ) -> Option<String> {
     const MAX_TYPST_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
     let candidate = crate::export::resolve_confined_local_image(raw_url, source_dir)?;
@@ -696,8 +765,75 @@ fn copy_image_for_typst(
     ) {
         return None;
     }
-    *seq += 1;
-    let target_name = format!("asset-{}.{ext}", *seq);
-    fs::copy(&candidate, assets_out_dir.join(&target_name)).ok()?;
-    Some(target_name)
+    let bytes = fs::read(candidate).ok()?;
+    write_asset(assets_out_dir, "asset", &ext, &bytes).ok()
+}
+
+/// Multiple exported .typ documents can share a directory. Only ever create
+/// new files or reuse identical regular files. Never truncate a neighbor.
+fn write_asset(dir: &Path, kind: &str, ext: &str, bytes: &[u8]) -> io::Result<String> {
+    let digest = crate::storage::sha256_hex(bytes);
+    let stem = format!("marktype-{kind}-{}", &digest[..32]);
+    let mut name = format!("{stem}.{ext}");
+    for suffix in 1..=64 {
+        let path = dir.join(&name);
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = fs::remove_file(path);
+                    return Err(err);
+                }
+                return Ok(name);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+                    && fs::read(&path).is_ok_and(|existing| existing == bytes)
+                {
+                    return Ok(name);
+                }
+                name = format!("{stem}-{suffix}.{ext}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_width_and_alignment_work_independently_and_missing_images_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("figure.svg"), "<svg/>").unwrap();
+        let md = r#"<img src="figure.svg" width="120" />
+
+<p align="right"><img src="figure.svg" /></p>
+
+<img src="missing.svg" alt="Missing" />"#;
+        let result = compile_markdown_to_typst(md, Some(dir.path()), dir.path(), false, None);
+        assert!(result.body.contains("#align(left)"));
+        assert!(result.body.contains("calc.min(90pt, size.width)"));
+        assert!(result.body.contains("#align(right)"));
+        assert!(result.body.contains("Missing"));
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("missing.svg"));
+    }
+
+    #[test]
+    fn asset_creation_preserves_conflicting_contents_even_with_a_matching_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = || write_asset(dir.path(), "asset", "png", b"new").unwrap();
+        let original_name = write();
+        let existing = dir.path().join(&original_name);
+        fs::write(&existing, b"old").unwrap();
+        let alternate_name = write();
+        assert_ne!(original_name, alternate_name);
+        assert_eq!(alternate_name, write());
+        assert_eq!(fs::read(existing).unwrap(), b"old");
+        assert_eq!(fs::read(dir.path().join(alternate_name)).unwrap(), b"new");
+    }
 }

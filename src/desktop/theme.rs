@@ -400,7 +400,7 @@ pub struct ThemeFamily {
 pub const THEME_FAMILIES: &[ThemeFamily] = &[
     ThemeFamily {
         id: "paper",
-        name_zh: "素白",
+        name_zh: "原纸",
         name_en: "Paper",
         light: Palette {
             id: "paper-light",
@@ -439,8 +439,8 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
     },
     ThemeFamily {
         id: "warm",
-        name_zh: "暖纸",
-        name_en: "Warm Paper",
+        name_zh: "羊皮纸",
+        name_en: "Parchment",
         light: Palette {
             id: "warm-light",
             dark: false,
@@ -478,7 +478,7 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
     },
     ThemeFamily {
         id: "sakura",
-        name_zh: "樱雾",
+        name_zh: "樱粉",
         name_en: "Sakura",
         light: Palette {
             id: "sakura-light",
@@ -517,8 +517,8 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
     },
     ThemeFamily {
         id: "slate",
-        name_zh: "黛青",
-        name_en: "Slate",
+        name_zh: "青瓷",
+        name_en: "Celadon",
         light: Palette {
             id: "slate-light",
             dark: false,
@@ -556,7 +556,7 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
     },
     ThemeFamily {
         id: "forest",
-        name_zh: "松烟",
+        name_zh: "松林",
         name_en: "Forest",
         light: Palette {
             id: "forest-light",
@@ -595,8 +595,8 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
     },
     ThemeFamily {
         id: "graphite",
-        name_zh: "玄石",
-        name_en: "Graphite",
+        name_zh: "钴蓝",
+        name_en: "Cobalt",
         light: Palette {
             id: "graphite-light",
             dark: false,

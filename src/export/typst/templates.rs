@@ -89,6 +89,16 @@ const BUILTINS: [BuiltinSpec; 3] = [
     },
 ];
 
+/// Accept both packaged templates (template.json + entry file in a subfolder)
+/// and standalone .typ files with a body insertion point. For example, a
+/// standalone memo.typ in the user's templates folder could contain
+///
+/// ```typst
+/// #set page(margin: 20mm)
+/// #let title = "{{DOC_TITLE}}"
+/// #align(center)[#strong[#title]]
+/// {{BODY}}
+/// ```
 pub fn list_templates(custom_dir: Option<&Path>) -> Vec<TemplateConfig> {
     let mut out = Vec::new();
     for b in BUILTINS {
@@ -119,7 +129,39 @@ pub fn list_templates(custom_dir: Option<&Path>) -> Vec<TemplateConfig> {
     {
         for entry in entries.flatten() {
             let p = entry.path();
-            if !p.is_dir() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file()
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+                && let Some(name) = p.file_stem().and_then(|stem| stem.to_str())
+            {
+                // A normal exported .typ file is not a template. Never use
+                // arbitrary sources that would discard the document body.
+                let id = format!("file:{name}");
+                if !out.iter().any(|t| t.id == id)
+                    && let Ok(entry_source) = fs::read_to_string(&p)
+                    && entry_source.contains("{{BODY}}")
+                {
+                    out.push(TemplateConfig {
+                        id,
+                        name: name.to_owned(),
+                        name_en: String::new(),
+                        description: "单文件 Typst 模板".into(),
+                        description_en: "Single-file Typst template".into(),
+                        version: String::new(),
+                        author: String::new(),
+                        tags: Vec::new(),
+                        tags_en: Vec::new(),
+                        builtin: false,
+                        entry_source,
+                        defaults: TemplateDefaults::default(),
+                    });
+                }
+                continue;
+            }
+            if !kind.is_dir() {
                 continue;
             }
             let manifest_path = p.join("template.json");
@@ -146,10 +188,14 @@ pub fn list_templates(custom_dir: Option<&Path>) -> Vec<TemplateConfig> {
             let Ok(entry_source) = fs::read_to_string(&canon_entry) else {
                 continue;
             };
-            if !m.id.is_empty() && !out.iter().any(|t| t.id == m.id) {
+            if !m.id.trim().is_empty() && !out.iter().any(|t| t.id == m.id) {
                 out.push(TemplateConfig {
+                    name: if m.name.trim().is_empty() {
+                        m.id.clone()
+                    } else {
+                        m.name
+                    },
                     id: m.id,
-                    name: m.name,
                     name_en: m.name_en,
                     description: m.description,
                     description_en: m.description_en,

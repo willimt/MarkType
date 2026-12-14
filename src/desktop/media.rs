@@ -191,6 +191,7 @@ impl RemoteImageCache {
 
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(std::time::Duration::from_secs(20)))
+            .https_only(true)
             .http_status_as_error(false)
             .build()
             .into();

@@ -6,9 +6,10 @@ use crate::desktop::controls::IconButton;
 use crate::desktop::theme::Palette;
 use crate::desktop::writer::{Changed, Writer};
 use gpui_kit::{
+    assets::IconName,
     base::motion::{Presence, Transition},
     component::{
-        Selectable, Sizable,
+        Icon, Selectable, Sizable,
         button::{Button, ButtonVariants},
         color_picker::ColorPicker,
     },
@@ -615,6 +616,174 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     ),
             )
             .children(color_popover)
+            .into_any_element(),
+    )
+}
+
+fn truncate_link_preview(href: &str, max_chars: usize) -> String {
+    let mut chars = href.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Floating link preview & quick-action popover shown when the caret rests on a link
+/// in Live Preview editing mode (Open / Copy / Edit / Remove).
+pub(in crate::desktop) fn render_prose_link_popover(
+    writer: &Writer,
+    viewport: Bounds<Pixels>,
+    _window: &mut Window,
+    cx: &mut Context<Writer>,
+) -> Option<AnyElement> {
+    if !writer.is_prose_mode() || writer.read_only || !writer.caret_placed {
+        return None;
+    }
+    let sel = writer.prose.selection();
+    if !sel.empty()
+        || writer.dragging
+        || writer.slash.is_some()
+        || writer.selected_image.is_some()
+        || writer.prose.preedit().is_some()
+        || writer.link_popover_dismissed_at == Some(sel.from())
+    {
+        return None;
+    }
+    let (href, from, to) = writer.prose.active_link_span()?;
+    if !((sel.from() >= from && sel.from() < to) || writer.link_clicked_at == Some(sel.from())) {
+        return None;
+    }
+    let rects = writer.prose_layout.borrow().selection_rects(from, to);
+    let first = rects.first()?;
+    let last = rects.last()?;
+
+    let bp = floating_palette(writer.palette);
+    let t = crate::desktop::editor_i18n::current();
+    let pop_h = px(34.);
+    let pop_max_w = px(396.);
+    let left = (first.left() - viewport.left())
+        .max(px(12.))
+        .min((viewport.size.width - pop_max_w - px(12.)).max(px(12.)));
+    let below = last.bottom() - viewport.top() + px(8.);
+    let top = if below + pop_h <= viewport.size.height - px(8.) {
+        below
+    } else {
+        (first.top() - viewport.top() - pop_h - px(8.)).max(px(8.))
+    };
+
+    let recently_copied = writer.copied_link.as_ref().is_some_and(|(copied_url, at)| {
+        copied_url == &href && at.elapsed() < Duration::from_millis(1500)
+    });
+    let url_display = truncate_link_preview(&href, 34);
+    let url_tip = format!("{href}\n{}", t.link_open_hint);
+    let href_url = href.clone();
+    let href_open = href.clone();
+    let href_copy = href.clone();
+
+    Some(
+        div()
+            .id("prose-link-popover")
+            .role(Role::Toolbar)
+            .aria_label(t.link_popover_aria)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .absolute()
+            .left(left)
+            .top(top)
+            .h(pop_h)
+            .max_w(pop_max_w)
+            .px(px(6.))
+            .rounded(px(9.))
+            .bg(rgb(bp.paper))
+            .border_1()
+            .border_color(rgb(bp.edge()))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                Button::new("link-pop-url")
+                    .ghost()
+                    .h(px(26.))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(rgb(bp.accent))
+                    .tooltip(url_tip)
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .child(icon("link").with_size(px(13.)))
+                            .child(div().truncate().child(url_display)),
+                    )
+                    .on_click(cx.listener(move |_, _, _, c| {
+                        c.emit(Changed::OpenTarget(href_url.clone()));
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(rgb(bp.edge())))
+            .child(
+                Button::new("link-pop-open")
+                    .ghost()
+                    .size(px(28.))
+                    .p(px(0.))
+                    .rounded(px(7.))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_color(rgb(bp.ink))
+                    .accessibility_label(t.link_open_hint)
+                    .tooltip(t.link_open_hint)
+                    .child(
+                        Icon::default()
+                            .path(IconName::ExternalLink.path())
+                            .with_size(px(14.)),
+                    )
+                    .on_click(cx.listener(move |_, _, _, c| {
+                        c.emit(Changed::OpenTarget(href_open.clone()));
+                    })),
+            )
+            .child(
+                IconButton::new(
+                    "link-pop-copy",
+                    if recently_copied { "check" } else { "copy" },
+                    if recently_copied {
+                        t.copied
+                    } else {
+                        t.link_copy
+                    },
+                    bp,
+                )
+                .compact()
+                .active(recently_copied)
+                .on_click(cx.listener(move |s, _, _, c| {
+                    c.write_to_clipboard(ClipboardItem::new_string(href_copy.clone()));
+                    s.copied_link = Some((href_copy.clone(), std::time::Instant::now()));
+                    c.notify();
+                })),
+            )
+            .child(
+                IconButton::new(
+                    "link-pop-edit",
+                    "edit",
+                    crate::desktop::platform::labeled_shortcut(t.fmt_edit_link, "K"),
+                    bp,
+                )
+                .compact()
+                .on_click(cx.listener(|_, _, _, c| c.emit(Changed::Link))),
+            )
+            .child(
+                IconButton::new("link-pop-unlink", "close", t.link_unlink, bp)
+                    .compact()
+                    .on_click(cx.listener(|s, _, w, c| {
+                        s.apply_link_href("", w, c);
+                    })),
+            )
             .into_any_element(),
     )
 }

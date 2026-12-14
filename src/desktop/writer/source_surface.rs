@@ -1,6 +1,6 @@
 //! Virtualized GPUI `Element` (`Surface`) and Markdown syntax highlighter for Source Mode.
 
-use super::{Row, SOURCE_VIRTUALIZE_THRESHOLD, Writer};
+use super::{Row, SOURCE_HEIGHT_GROUP, SOURCE_VIRTUALIZE_THRESHOLD, Writer};
 use crate::desktop::theme::Palette;
 use crate::mv_core::markdown::Block;
 use gpui_kit::{component::ActiveTheme, prelude::*, *};
@@ -39,9 +39,8 @@ impl Element for Surface {
                 })
                 .max(px(80.));
             let view = writer.read(cx);
-            let text = view.editor.text();
+            let text = view.editor.display_text();
             let source_mode = view.editor.source_mode();
-            let projection = view.editor.projection();
             let sel_head = view.editor.selection().head;
             let doc_head = view.editor.document.selection().head;
             let active_table = if source_mode {
@@ -63,12 +62,31 @@ impl Element for Surface {
                 None
             };
             let mut top = px(0.);
-            let mut start = 0;
             let mut prev_code = false;
             let mut prev_table: Option<usize> = None;
             let mut shaped = vec![];
-            let source_lines: Vec<&str> = text.split('\n').collect();
-            let total_source_lines = source_lines.len();
+            // Committed source uses the document's incremental line index.
+            // Only preedit and projected text can have different line breaks.
+            let starts: std::borrow::Cow<'_, [usize]> =
+                if source_mode && view.editor.marked_range().is_none() {
+                    std::borrow::Cow::Borrowed(view.editor.document.line_starts())
+                } else {
+                    std::borrow::Cow::Owned(
+                        std::iter::once(0)
+                            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                            .collect(),
+                    )
+                };
+            let total_source_lines = starts.len();
+            let line_at = |i: usize| {
+                let end = starts.get(i + 1).map_or(text.len(), |&s| {
+                    crate::mv_core::editing::line_content_end(&text, s - 1)
+                });
+                &text[starts[i]..end]
+            };
+            let caret_line = starts
+                .partition_point(|&start| start <= sel_head)
+                .saturating_sub(1);
             let source_virt = source_mode && total_source_lines > SOURCE_VIRTUALIZE_THRESHOLD;
             let (sv_win_top, sv_win_bot) = if source_virt {
                 let font_px = view.code_size.clamp(12., 18.);
@@ -77,15 +95,12 @@ impl Element for Surface {
                 let chars_per_line = (line_w_px / (font_px * 0.58)).max(12.0);
                 let metrics = (font_px, f32::from(width).round());
                 let mut sv = view.source_virtual.borrow_mut();
-                sv.reconcile(metrics, total_source_lines);
-                for (i, line) in source_lines.iter().enumerate() {
-                    if sv.line_heights[i] <= 0.0 {
-                        let wraps = ((line.chars().count().max(1) as f32) / chars_per_line)
-                            .ceil()
-                            .max(1.0);
-                        sv.line_heights[i] = wraps * line_h_px;
-                    }
-                }
+                sv.reconcile(metrics, total_source_lines, |i| {
+                    let wraps = (line_at(i).chars().count() as f32 / chars_per_line)
+                        .ceil()
+                        .max(1.0);
+                    wraps * line_h_px
+                });
                 let view_h = f32::from(view.scroll.bounds().size.height).max(900.0);
                 let mut scroll_y = f32::from(-view.scroll.offset().y).max(0.0);
                 let overscan = (view_h * 1.25).max(1000.0);
@@ -93,16 +108,7 @@ impl Element for Surface {
                 // (e.g. Ctrl+Home / Ctrl+End / PageUp / PageDown), jump scroll immediately
                 // before shaping so the destination lines render on this frame.
                 if view.reveal {
-                    let mut byte_acc = 0usize;
-                    let mut caret_line = total_source_lines.saturating_sub(1);
-                    for (idx, line) in source_lines.iter().enumerate() {
-                        if sel_head <= byte_acc + line.len() {
-                            caret_line = idx;
-                            break;
-                        }
-                        byte_acc += line.len() + 1;
-                    }
-                    let target_y: f32 = sv.line_heights[..caret_line].iter().sum();
+                    let target_y = sv.line_y(caret_line);
                     if target_y < (scroll_y - overscan * 0.5).max(0.0)
                         || target_y > scroll_y + view_h + overscan * 0.5
                     {
@@ -117,45 +123,63 @@ impl Element for Surface {
                 sv.total_lines = if source_mode { total_source_lines } else { 0 };
                 (0.0_f32, f32::MAX)
             };
-            for (line_idx, line) in source_lines.into_iter().enumerate() {
+            let mut next_line = 0;
+            while next_line < total_source_lines {
+                let line_idx = next_line;
+                next_line += 1;
                 if source_virt {
-                    let est_h = view.source_virtual.borrow().line_heights[line_idx];
+                    let sv = view.source_virtual.borrow();
                     let top_f = f32::from(top);
-                    let contains_caret = sel_head >= start && sel_head <= start + line.len();
+                    // Skip entire offscreen groups, retaining the caret even
+                    // if it lies well outside the overscan region.
+                    if line_idx.is_multiple_of(SOURCE_HEIGHT_GROUP) {
+                        let group_end = (line_idx + SOURCE_HEIGHT_GROUP).min(total_source_lines);
+                        let height = sv.group_heights[line_idx / SOURCE_HEIGHT_GROUP] as f32;
+                        if !(line_idx..group_end).contains(&caret_line)
+                            && (top_f + height < sv_win_top || top_f > sv_win_bot)
+                        {
+                            top += px(height);
+                            next_line = group_end;
+                            continue;
+                        }
+                    }
+                    let est_h = sv.line_heights[line_idx];
+                    let contains_caret = line_idx == caret_line;
                     if !contains_caret && (top_f + est_h < sv_win_top || top_f > sv_win_bot) {
                         top += px(est_h);
-                        start += line.len() + 1;
                         continue;
                     }
                 }
+                let start = starts[line_idx];
+                let line = line_at(line_idx);
                 let heading = view.editor.heading_at(start);
                 let block = view.editor.block_at(start);
                 let code = matches!(block, Block::Code { .. });
-                let src_start = projection.source_offset(start).unwrap_or(usize::MAX);
-                let table_index = if !source_mode {
-                    projection
+                let (src_start, table_index, image_index) = if source_mode {
+                    (start, None, None)
+                } else {
+                    let projection = view.editor.projection();
+                    let src_start = projection.source_offset(start).unwrap_or(usize::MAX);
+                    let table_index = projection
                         .syntax
                         .tables
                         .iter()
-                        .position(|t| t.full.start <= src_start && src_start < t.full.end)
-                } else {
-                    None
-                };
-                let image_index = if !source_mode
-                    && table_index.is_none()
-                    && matches!(block, Block::Paragraph)
-                    && heading == 0
-                {
-                    let src_end = projection
-                        .source_offset(start + line.len())
-                        .unwrap_or(src_start);
-                    projection
-                        .syntax
-                        .images
-                        .iter()
-                        .position(|img| img.full.start == src_start && img.full.end == src_end)
-                } else {
-                    None
+                        .position(|t| t.full.start <= src_start && src_start < t.full.end);
+                    let image_index =
+                        if table_index.is_none()
+                            && matches!(block, Block::Paragraph)
+                            && heading == 0
+                        {
+                            let src_end = projection
+                                .source_offset(start + line.len())
+                                .unwrap_or(src_start);
+                            projection.syntax.images.iter().position(|img| {
+                                img.full.start == src_start && img.full.end == src_end
+                            })
+                        } else {
+                            None
+                        };
+                    (src_start, table_index, image_index)
                 };
                 if prev_code && !code {
                     top += px(14.);
@@ -221,7 +245,7 @@ impl Element for Surface {
                 let line_height = if source_mode {
                     font_size * 1.62
                 } else if let (Some(ti), true) = (table_index, table_visual) {
-                    let t = &projection.syntax.tables[ti];
+                    let t = &view.editor.projection().syntax.tables[ti];
                     if t.head.start <= src_start && src_start < t.head.end {
                         px(40.)
                     } else if t.delimiter.start <= src_start && src_start < t.delimiter.end {
@@ -495,15 +519,13 @@ impl Element for Surface {
                         top += height;
                     }
                     if source_virt && line_total_h > 0.0 {
-                        let mut sv = view.source_virtual.borrow_mut();
-                        if line_idx < sv.line_heights.len() {
-                            sv.line_heights[line_idx] = line_total_h;
-                        }
+                        view.source_virtual
+                            .borrow_mut()
+                            .measure(line_idx, line_total_h);
                     }
                 }
                 prev_code = code;
                 prev_table = table_index;
-                start += line.len() + 1;
             }
             if prev_code || prev_table.is_some() {
                 top += px(14.);
@@ -604,7 +626,6 @@ impl Element for Surface {
             writer.caret_placed && writer.blink_on && !writer.read_only && focus.is_focused(window);
         let read_only = writer.read_only;
         let source_mode = writer.editor.source_mode();
-        let search_highlights = writer.search_highlights.clone();
         let active_search_match = writer.active_search_match.clone();
         let active_table = if source_mode {
             None
@@ -801,9 +822,20 @@ impl Element for Surface {
                 cx,
             );
         }
-        for hl in &search_highlights {
-            for rect in selection_rects(rows, hl.clone()) {
-                window.paint_quad(fill(rect, p.highlight_bg_alpha(false)));
+        // Search ranges are sorted and disjoint. Virtualization can leave an
+        // isolated caret row far from the viewport, so clip to each shaped row.
+        let highlights = &self.writer.read(cx).search_highlights;
+        if !highlights.is_empty() {
+            for row in rows.iter() {
+                let first = highlights.partition_point(|r| r.end <= row.range.start);
+                for hl in highlights[first..]
+                    .iter()
+                    .take_while(|r| r.start <= row.range.end)
+                {
+                    for rect in selection_rects(std::slice::from_ref(row), hl.clone()) {
+                        window.paint_quad(fill(rect, p.highlight_bg_alpha(false)));
+                    }
+                }
             }
         }
         if let Some(active) = &active_search_match {

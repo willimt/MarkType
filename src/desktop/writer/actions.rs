@@ -48,6 +48,7 @@ actions!(
         Redo,
         Bold,
         Italic,
+        EditLink,
         Underline,
         InlineCode,
         Strike,
@@ -69,8 +70,12 @@ actions!(
 );
 
 pub fn bind(cx: &mut App) {
+    cx.bind_keys(editor_key_bindings());
+}
+
+pub(crate) fn editor_key_bindings() -> Vec<KeyBinding> {
     // Common cross-platform navigation, editing, and block shortcuts.
-    cx.bind_keys([
+    let mut bindings = vec![
         KeyBinding::new("left", Left, Some("MarkTypeWriter")),
         KeyBinding::new("right", Right, Some("MarkTypeWriter")),
         KeyBinding::new("up", Up, Some("MarkTypeWriter")),
@@ -97,10 +102,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-down", MoveBlockDown, Some("MarkTypeWriter")),
         KeyBinding::new("shift-alt-up", DuplicateBlockUp, Some("MarkTypeWriter")),
         KeyBinding::new("shift-alt-down", DuplicateBlockDown, Some("MarkTypeWriter")),
-    ]);
+    ];
 
     #[cfg(target_os = "macos")]
-    cx.bind_keys([
+    bindings.extend([
         // macOS native line & document navigation / selection
         KeyBinding::new("cmd-left", Home, Some("MarkTypeWriter")),
         KeyBinding::new("cmd-right", End, Some("MarkTypeWriter")),
@@ -141,6 +146,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-shift-z", Redo, Some("MarkTypeWriter")),
         KeyBinding::new("cmd-b", Bold, Some("MarkTypeWriter")),
         KeyBinding::new("cmd-i", Italic, Some("MarkTypeWriter")),
+        KeyBinding::new("cmd-k", EditLink, Some("MarkTypeWriter")),
         KeyBinding::new("cmd-u", Underline, Some("MarkTypeWriter")),
         KeyBinding::new("cmd-e", InlineCode, Some("MarkTypeWriter")),
         KeyBinding::new("cmd-shift-x", Strike, Some("MarkTypeWriter")),
@@ -156,7 +162,7 @@ pub fn bind(cx: &mut App) {
     ]);
 
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([
+    bindings.extend([
         // Windows/Linux document & word navigation / selection
         KeyBinding::new("ctrl-home", DocumentHome, Some("MarkTypeWriter")),
         KeyBinding::new("ctrl-end", DocumentEnd, Some("MarkTypeWriter")),
@@ -185,6 +191,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-y", Redo, Some("MarkTypeWriter")),
         KeyBinding::new("ctrl-b", Bold, Some("MarkTypeWriter")),
         KeyBinding::new("ctrl-i", Italic, Some("MarkTypeWriter")),
+        KeyBinding::new("ctrl-k", EditLink, Some("MarkTypeWriter")),
         KeyBinding::new("ctrl-u", Underline, Some("MarkTypeWriter")),
         KeyBinding::new("ctrl-e", InlineCode, Some("MarkTypeWriter")),
         KeyBinding::new("ctrl-shift-x", Strike, Some("MarkTypeWriter")),
@@ -198,4 +205,5 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-5", HeadingFive, Some("MarkTypeWriter")),
         KeyBinding::new("ctrl-6", HeadingSix, Some("MarkTypeWriter")),
     ]);
+    bindings
 }

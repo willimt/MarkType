@@ -191,7 +191,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &WordLeft, w, c| {
                 s.caret_placed = true;
-                if s.is_prose_mode() {
+                if s.uses_prose_canvas() {
                     s.prose.word_move(false, false);
                     s.prose_overlay_dirty = true;
                     s.changed(w, c);
@@ -202,7 +202,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &WordRight, w, c| {
                 s.caret_placed = true;
-                if s.is_prose_mode() {
+                if s.uses_prose_canvas() {
                     s.prose.word_move(true, false);
                     s.prose_overlay_dirty = true;
                     s.changed(w, c);
@@ -213,7 +213,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &SelectWordLeft, w, c| {
                 s.caret_placed = true;
-                if s.is_prose_mode() {
+                if s.uses_prose_canvas() {
                     s.prose.word_move(false, true);
                     s.prose_overlay_dirty = true;
                     s.changed(w, c);
@@ -224,7 +224,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &SelectWordRight, w, c| {
                 s.caret_placed = true;
-                if s.is_prose_mode() {
+                if s.uses_prose_canvas() {
                     s.prose.word_move(true, true);
                     s.prose_overlay_dirty = true;
                     s.changed(w, c);
@@ -281,7 +281,7 @@ impl Render for Writer {
                     }
                     s.caret_placed = true;
                     if !s.editor.table_tab(false) {
-                        s.editor.indent(false);
+                        s.editor.indent(false, s.tab_size);
                     }
                     s.changed(w, c);
                 }
@@ -298,7 +298,7 @@ impl Render for Writer {
                     }
                     s.caret_placed = true;
                     if !s.editor.table_tab(true) {
-                        s.editor.indent(true);
+                        s.editor.indent(true, s.tab_size);
                     }
                     s.changed(w, c);
                 }
@@ -323,7 +323,20 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Escape, w, c| {
                 let had_table_picker = std::mem::take(&mut s.table_picker);
+                let dismissed_link_pop = if !s.read_only
+                    && s.is_prose_mode()
+                    && s.caret_placed
+                    && s.prose.selection().empty()
+                    && s.link_popover_dismissed_at != Some(s.prose.selection().from())
+                    && s.prose.active_link_span().is_some()
+                {
+                    s.link_popover_dismissed_at = Some(s.prose.selection().from());
+                    true
+                } else {
+                    false
+                };
                 let had_transient = had_table_picker
+                    | dismissed_link_pop
                     | s.slash.take().is_some()
                     | s.block_drag.take().is_some()
                     | s.selected_image.take().is_some()
@@ -348,6 +361,11 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Redo, w, c| s.history(true, w, c)))
             .on_action(cx.listener(|s, _: &Bold, w, c| s.format("**", w, c)))
             .on_action(cx.listener(|s, _: &Italic, w, c| s.format("*", w, c)))
+            .on_action(cx.listener(|s, _: &EditLink, _, c| {
+                if !s.read_only && !s.input_blocked {
+                    c.emit(Changed::Link);
+                }
+            }))
             .on_action(cx.listener(|s, _: &Underline, w, c| s.format("<u>", w, c)))
             .on_action(cx.listener(|s, _: &Strike, w, c| s.format("~~", w, c)))
             .on_action(cx.listener(|s, _: &Highlight, w, c| s.format("==", w, c)))
@@ -511,7 +529,10 @@ impl Render for Writer {
                                             d.cursor_grabbing()
                                         }
                                     })
-                                    .when(self.block_drag.is_none(), |d| d.cursor_text())
+                                    .when(self.block_drag.is_none(), |d| {
+                                        d.when(self.hovered_link, |d| d.cursor_pointer())
+                                            .when(!self.hovered_link, |d| d.cursor_text())
+                                    })
                                     .child(canvas_body)
                                     .when(
                                         canvas_empty && !self.read_only && self.slash.is_none(),
@@ -603,6 +624,11 @@ impl Render for Writer {
                 crate::desktop::prose_view::render_prose_bubble_menu(self, viewport, window, cx)
             {
                 root = root.child(bubble);
+            }
+            if let Some(link_pop) =
+                crate::desktop::prose_view::render_prose_link_popover(self, viewport, window, cx)
+            {
+                root = root.child(link_pop);
             }
             if is_prose
                 && let Some(ghost) =

@@ -1,4 +1,8 @@
-use std::{fmt, ops::Range, sync::Arc};
+use std::{
+    fmt,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 /// Most undoable changes a document retains.
 pub const MAX_UNDO_ENTRIES: usize = 2_000;
@@ -10,20 +14,41 @@ pub const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
 /// replacing `old[start..old_end]` with `new[start..new_end]` turns `old`
 /// into `new`. Offsets lie on UTF-8 boundaries of both strings.
 pub fn changed_span(old: &str, new: &str) -> (usize, usize, usize) {
-    let mut start = old
-        .bytes()
-        .zip(new.bytes())
+    // Compare the unchanged bulk in slices (memcmp), then find the exact
+    // byte only inside the first differing chunk. A local edit in a multi-MB
+    // document otherwise compares almost every byte in a scalar loop.
+    const CHUNK: usize = 256;
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let mut start = a
+        .as_chunks::<CHUNK>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<CHUNK>().0)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * CHUNK;
+    start += a[start..]
+        .iter()
+        .zip(&b[start..])
         .take_while(|(a, b)| a == b)
         .count();
     while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
         start -= 1;
     }
-    let max_suffix = old.len().min(new.len()) - start;
-    let mut suffix = old
-        .bytes()
+    let (a, b) = (&a[start..], &b[start..]);
+    let mut suffix = a
+        .as_rchunks::<CHUNK>()
+        .1
+        .iter()
         .rev()
-        .zip(new.bytes().rev())
-        .take(max_suffix)
+        .zip(b.as_rchunks::<CHUNK>().1.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        * CHUNK;
+    suffix += a[..a.len() - suffix]
+        .iter()
+        .rev()
+        .zip(b[..b.len() - suffix].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
     while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
@@ -98,6 +123,7 @@ pub struct Composition {
 #[derive(Debug)]
 pub struct Document {
     source: String,
+    line_starts: OnceLock<Vec<usize>>,
     selection: Selection,
     revision: u64,
     undo: Vec<Change>,
@@ -109,6 +135,7 @@ impl Document {
     pub fn new(source: impl Into<String>) -> Self {
         Self {
             source: source.into(),
+            line_starts: OnceLock::new(),
             selection: Selection::default(),
             revision: 0,
             undo: Vec::new(),
@@ -215,13 +242,42 @@ impl Document {
             before: self.selection,
             after,
         };
-        self.source.replace_range(range, text);
+        self.apply_change(range, text);
         self.selection = after;
         self.revision += 1;
         self.undo.push(change);
         self.redo.clear();
         self.trim_history();
         Ok(true)
+    }
+
+    /// Source view and its status bar share the same byte offsets. Keep the
+    /// index lazy for tabs that only use the visual editor.
+    pub fn line_starts(&self) -> &[usize] {
+        self.line_starts.get_or_init(|| {
+            std::iter::once(0)
+                .chain(self.source.match_indices('\n').map(|(i, _)| i + 1))
+                .collect()
+        })
+    }
+
+    fn apply_change(&mut self, range: Range<usize>, text: &str) {
+        if let Some(starts) = self.line_starts.get_mut() {
+            // Each nonzero offset belongs to the newline immediately before
+            // it, so the affected starts are in (range.start, range.end].
+            let first = starts.partition_point(|&at| at <= range.start);
+            let end = starts.partition_point(|&at| at <= range.end);
+            if text.len() != range.len() {
+                for offset in &mut starts[end..] {
+                    *offset = *offset - range.len() + text.len();
+                }
+            }
+            if first != end || text.contains('\n') {
+                let inserted = text.match_indices('\n').map(|(i, _)| range.start + i + 1);
+                starts.splice(first..end, inserted);
+            }
+        }
+        self.source.replace_range(range, text);
     }
 
     fn trim_history(&mut self) {
@@ -252,7 +308,7 @@ impl Document {
         let Some(change) = self.undo.pop() else {
             return false;
         };
-        self.source.replace_range(
+        self.apply_change(
             change.start..change.start + change.inserted.len(),
             &change.removed,
         );
@@ -269,7 +325,7 @@ impl Document {
         let Some(change) = self.redo.pop() else {
             return false;
         };
-        self.source.replace_range(
+        self.apply_change(
             change.start..change.start + change.removed.len(),
             &change.inserted,
         );
@@ -445,6 +501,60 @@ pub fn format_cjk_latin_display_spacing(text: &str) -> String {
 #[cfg(test)]
 mod stats_tests {
     use super::*;
+
+    #[test]
+    fn indexed_lines_follow_newline_edits_and_history() {
+        let mut doc = Document::new("中\r\nab\n\n🙂\n");
+        let check = |doc: &Document| {
+            let mut expected = vec![0];
+            for (i, b) in doc.source().bytes().enumerate() {
+                if b == b'\n' {
+                    expected.push(i + 1);
+                }
+            }
+            assert_eq!(doc.line_starts(), expected);
+        };
+        check(&doc);
+        for (range, text) in [(5..5, "\n好"), (3..9, "\r\n"), (0..5, "Z\n\n"), (1..3, "")] {
+            doc.replace(range, text).unwrap();
+            check(&doc);
+        }
+        while doc.undo() {
+            check(&doc);
+        }
+        while doc.redo() {
+            check(&doc);
+        }
+    }
+
+    #[test]
+    fn changed_span_matches_byte_reference_at_chunk_and_utf8_edges() {
+        for n in [0, 1, 254, 255, 256, 257, 511, 512, 8192] {
+            let prefix = "x".repeat(n);
+            let suffix = "y".repeat(n + 1);
+            for (a, b) in [
+                ("中", "文"),
+                ("🙂", "🙃"),
+                ("abc", "ab"),
+                ("", "z"),
+                ("", ""),
+            ] {
+                let old = format!("{prefix}{a}{suffix}");
+                let new = format!("{prefix}{b}{suffix}");
+                let (start, end_old, end_new) = changed_span(&old, &new);
+                let mut rebuilt = old.clone();
+                rebuilt.replace_range(start..end_old, &new[start..end_new]);
+                assert_eq!(rebuilt, new);
+                if a == b {
+                    assert_eq!((start, end_old, end_new), (old.len(), old.len(), old.len()));
+                } else {
+                    assert_eq!(start, n + if a == "abc" { 2 } else { 0 });
+                    assert_eq!(end_old, n + a.len());
+                    assert_eq!(end_new, n + b.len());
+                }
+            }
+        }
+    }
 
     #[test]
     fn cjk_latin_display_spacing_inserts_hair_space_only_at_boundaries() {

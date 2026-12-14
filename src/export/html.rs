@@ -1,11 +1,15 @@
 //! Offline standalone HTML5 exporter with MathML, callouts, TOC, and optional asset inlining.
 
-use super::{ExportPalette, HighlightHook, MermaidHook, hex_color};
+use super::raw_html::{InlineTags, Target, coalesce_html};
+use super::{ExportImage, ExportPalette, Footnotes, HighlightHook, MermaidHook, hex_color};
+use crate::mv_core::markdown::github_heading_slug;
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
 };
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub struct HtmlExportOptions<'a> {
     pub title: &'a str,
@@ -48,10 +52,14 @@ pub fn latex_to_mathml(latex: &str, display: bool) -> String {
     }
 }
 
-fn sanitize_href(raw: &str) -> String {
+pub(super) fn sanitize_href(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "#".to_owned();
+    }
+    if let Some(fragment) = trimmed.strip_prefix('#') {
+        let slug = github_heading_slug(&super::percent_decode_path(fragment));
+        return format!("#{slug}");
     }
     // Strip ASCII whitespace & control chars when inspecting any explicit scheme
     let compact: String = trimmed
@@ -121,12 +129,16 @@ fn convert_latex_tokens(input: &str) -> String {
                     )
                 }
                 "sqrt" => {
+                    let degree = super::root_degree(&chars, &mut i);
                     let (body, ni) = read_braced(&chars, i);
                     i = ni;
-                    format!(
-                        "<msqrt><mrow>{}</mrow></msqrt>",
-                        convert_latex_tokens(&body)
-                    )
+                    let body = convert_latex_tokens(&body);
+                    if let Some(index) = degree {
+                        let index = convert_latex_tokens(&index.iter().collect::<String>());
+                        format!("<mroot><mrow>{body}</mrow><mrow>{index}</mrow></mroot>")
+                    } else {
+                        format!("<msqrt><mrow>{body}</mrow></msqrt>")
+                    }
                 }
                 "sum" => "<mo>&sum;</mo>".to_owned(),
                 "prod" => "<mo>&prod;</mo>".to_owned(),
@@ -229,6 +241,17 @@ fn read_braced(chars: &[char], mut i: usize) -> (String, usize) {
     if i >= chars.len() {
         return (String::new(), i);
     }
+    if chars[i] == '\\' {
+        let start = i;
+        i += 1;
+        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == start + 1 && i < chars.len() {
+            i += 1;
+        }
+        return (chars[start..i].iter().collect(), i);
+    }
     if chars[i] != '{' {
         return (chars[i].to_string(), i + 1);
     }
@@ -307,24 +330,127 @@ fn sanitize_img_src(raw: &str) -> String {
     }
 }
 
-fn resolve_image_src(raw_url: &str, base_dir: Option<&Path>, inline: bool) -> String {
-    let safe_url = sanitize_img_src(raw_url);
-    if safe_url.is_empty() || !inline {
-        return safe_url;
+/// Convert path components separately. A file named "a#b%20.png" must not
+/// become a fragment or point to a different file after URL decoding.
+fn relative_url(from_dir: &Path, target: &Path) -> Option<String> {
+    use std::fmt::Write;
+    let common = from_dir
+        .components()
+        .zip(target.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 || !target.is_absolute() || !from_dir.is_absolute() {
+        return None;
     }
-    let Some(candidate) = crate::export::resolve_confined_local_image(&safe_url, base_dir) else {
-        return safe_url;
-    };
-    let Ok(bytes) = fs::read(&candidate) else {
-        return safe_url;
-    };
-    if bytes.len() > 8 * 1024 * 1024 {
-        return safe_url;
+    let mut url = "../".repeat(from_dir.components().count() - common);
+    for part in target.components().skip(common) {
+        let std::path::Component::Normal(part) = part else {
+            return None;
+        };
+        if !url.is_empty() && !url.ends_with('/') {
+            url.push('/');
+        }
+        for b in part.to_str()?.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                url.push(b as char);
+            } else {
+                write!(url, "%{b:02X}").ok()?;
+            }
+        }
     }
-    let ext = candidate
+    Some(url)
+}
+
+struct ImageResolver<'a> {
+    base_dir: Option<&'a Path>,
+    output_dir: Option<PathBuf>,
+    inline: bool,
+    english: bool,
+    warnings: Vec<String>,
+}
+
+impl<'a> ImageResolver<'a> {
+    fn new(opts: &HtmlExportOptions<'a>, output_dir: Option<&Path>) -> Self {
+        Self {
+            base_dir: opts.base_dir,
+            output_dir: output_dir.and_then(|dir| {
+                let dir = if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir
+                };
+                fs::canonicalize(dir).ok()
+            }),
+            inline: opts.inline_local_images,
+            english: opts.english,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn warn(&mut self, src: &str, en: &str, zh: &str) {
+        self.warnings.push(if self.english {
+            format!("Image not embedded ({en}): {src}")
+        } else {
+            format!("图片未嵌入（{zh}）：{src}")
+        });
+    }
+
+    fn resolve(&mut self, raw_url: &str) -> String {
+        let safe_url = sanitize_img_src(raw_url);
+        if safe_url.is_empty() {
+            self.warn(raw_url, "invalid source", "来源无效");
+            return safe_url;
+        }
+        let lower = safe_url.to_ascii_lowercase();
+        if lower.starts_with("data:image/") {
+            return safe_url;
+        }
+        if lower.starts_with("https:") || lower.starts_with("http:") || lower.starts_with("//") {
+            if self.inline {
+                self.warn(&safe_url, "requires a network connection", "需要联网加载");
+            }
+            return safe_url;
+        }
+        if !self.inline && self.output_dir.is_none() {
+            return safe_url;
+        }
+        let Some(candidate) = super::resolve_confined_local_image(&safe_url, self.base_dir) else {
+            self.warn(
+                &safe_url,
+                "missing or outside the document folder",
+                "文件不存在或超出文档目录",
+            );
+            return safe_url;
+        };
+        if self.inline {
+            match embed_image(&candidate) {
+                Ok(uri) => return uri,
+                Err((en, zh)) => self.warn(&safe_url, en, zh),
+            }
+        }
+        if let Some(dir) = &self.output_dir {
+            if let Some(mut url) = relative_url(dir, &candidate) {
+                if let Some(i) = safe_url.find(['?', '#']) {
+                    url.push_str(&safe_url[i..]);
+                }
+                return url;
+            }
+            self.warn(
+                &safe_url,
+                "cannot rebase the link to the output directory",
+                "无法按目标目录重算链接",
+            );
+        }
+        safe_url
+    }
+}
+
+fn embed_image(path: &Path) -> Result<String, (&'static str, &'static str)> {
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("")
+        .unwrap_or_default()
         .to_ascii_lowercase();
     let mime = match ext.as_str() {
         "png" => "image/png",
@@ -332,19 +458,94 @@ fn resolve_image_src(raw_url: &str, base_dir: Option<&Path>, inline: bool) -> St
         "webp" => "image/webp",
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
-        _ => return safe_url,
+        _ => return Err(("unsupported image format", "不支持的图片格式")),
     };
-    format!("data:{mime};base64,{}", base64_encode(&bytes))
+    let read_error = ("read failed", "读取失败");
+    let too_large = ("over 8 MiB", "超过 8 MiB");
+    let file = fs::File::open(path).map_err(|_| read_error)?;
+    if file.metadata().map_err(|_| read_error)?.len() > MAX_BYTES {
+        return Err(too_large);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| read_error)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(too_large);
+    }
+    Ok(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
+fn render_image(image: &ExportImage, resolver: &mut ImageResolver<'_>) -> String {
+    let url = resolver.resolve(&image.src);
+    let mut img = format!(
+        "<img src=\"{}\" alt=\"{}\"",
+        escape_html(&url),
+        escape_html(&image.alt)
+    );
+    if let Some(title) = &image.title {
+        img.push_str(&format!(" title=\"{}\"", escape_html(title)));
+    }
+    if let Some(width) = image.width {
+        img.push_str(&format!(" width=\"{width}\""));
+    }
+    img.push_str(" loading=\"lazy\" />");
+    match image.align.as_deref() {
+        Some(align @ ("center" | "right")) => {
+            format!("<span style=\"display:block;text-align:{align}\">{img}</span>")
+        }
+        _ => img,
+    }
+}
+
+fn heading_id(plain: &str, used: &mut HashMap<String, usize>) -> String {
+    let mut base = github_heading_slug(plain);
+    if base.is_empty() {
+        base = format!("sec-{}", used.len() + 1);
+    }
+    let mut id = base.clone();
+    let mut suffix = used.get(&base).copied().unwrap_or(0);
+    while used.contains_key(&id) {
+        suffix += 1;
+        id = format!("{base}-{suffix}");
+    }
+    used.insert(base, suffix);
+    used.entry(id.clone()).or_default();
+    id
 }
 
 pub fn export_to_html(source: &str, opts: HtmlExportOptions<'_>) -> String {
+    export_html(source, opts, None).html
+}
+
+pub struct HtmlExportResult {
+    pub html: String,
+    pub warnings: Vec<String>,
+}
+
+/// Export for a known destination so that any images that cannot be embedded
+/// can still be referenced relative to the HTML file, not the original note.
+pub fn export_to_html_with_report(
+    source: &str,
+    opts: HtmlExportOptions<'_>,
+    output_path: &Path,
+) -> HtmlExportResult {
+    export_html(source, opts, output_path.parent())
+}
+
+fn export_html(
+    source: &str,
+    opts: HtmlExportOptions<'_>,
+    output_dir: Option<&Path>,
+) -> HtmlExportResult {
+    let mut images = ImageResolver::new(&opts, output_dir);
     let palette = if opts.light_print {
         ExportPalette::default()
     } else {
         opts.palette
     };
 
-    let mut md_opts = Options::ENABLE_TABLES
+    let md_opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
@@ -361,10 +562,13 @@ pub fn export_to_html(source: &str, opts: HtmlExportOptions<'_>) -> String {
     let mut in_table_head = false;
     let mut table_aligns: Vec<Alignment> = Vec::new();
     let mut table_col = 0usize;
-    let mut in_image: Option<(String, String)> = None;
-    let mut heading_seq = 0usize;
+    let mut in_image: Option<ExportImage> = None;
+    let mut heading_ids = HashMap::new();
+    let mut footnotes = Footnotes::default();
 
-    let parser = Parser::new_ext(source, md_opts);
+    let mut tags = InlineTags::default();
+    let mut html_block = 0;
+    let parser = coalesce_html(Parser::new_ext(source, md_opts));
     for event in parser {
         if in_metadata {
             if matches!(event, Event::End(TagEnd::MetadataBlock(_))) {
@@ -412,29 +616,30 @@ pub fn export_to_html(source: &str, opts: HtmlExportOptions<'_>) -> String {
             }
         }
 
-        if let Some((url, mut alt)) = in_image.take() {
+        if let Some(image) = &mut in_image {
             match event {
                 Event::Text(t) | Event::Code(t) => {
-                    alt.push_str(&t);
-                    in_image = Some((url, alt));
-                    continue;
+                    image.alt.push_str(&t);
                 }
                 Event::End(TagEnd::Image) => {
-                    let resolved = resolve_image_src(&url, opts.base_dir, opts.inline_local_images);
-                    body.push_str("<img src=\"");
-                    body.push_str(&escape_html(&resolved));
-                    body.push_str("\" alt=\"");
-                    body.push_str(&escape_html(&alt));
-                    body.push_str("\" loading=\"lazy\" />");
-                    continue;
+                    push_target(
+                        &mut in_heading,
+                        &mut body,
+                        &render_image(image, &mut images),
+                        &image.alt,
+                    );
+                    in_image = None;
                 }
-                _ => {
-                    in_image = Some((url, alt));
-                    continue;
-                }
+                _ => {}
             }
+            continue;
         }
 
+        if let Event::End(end) = event
+            && tags.end_of_run(end)
+        {
+            push_target(&mut in_heading, &mut body, &tags.finish(), "");
+        }
         match event {
             Event::Start(Tag::MetadataBlock(_)) => in_metadata = true,
             Event::Start(Tag::Heading { level, .. }) => {
@@ -450,8 +655,7 @@ pub fn export_to_html(source: &str, opts: HtmlExportOptions<'_>) -> String {
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((lvl, html_inner, plain)) = in_heading.take() {
-                    heading_seq += 1;
-                    let id = format!("sec-{heading_seq}");
+                    let id = heading_id(&plain, &mut heading_ids);
                     toc.push((lvl, id.clone(), plain));
                     body.push_str(&format!("<h{lvl} id=\"{id}\">{html_inner}</h{lvl}>\n"));
                 }
@@ -559,16 +763,57 @@ pub fn export_to_html(source: &str, opts: HtmlExportOptions<'_>) -> String {
                 push_target(&mut in_heading, &mut body, &tag, "");
             }
             Event::End(TagEnd::Link) => push_target(&mut in_heading, &mut body, "</a>", ""),
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                in_image = Some((dest_url.to_string(), String::new()));
+            Event::Start(Tag::Image {
+                dest_url, title, ..
+            }) => {
+                in_image = Some(ExportImage {
+                    src: dest_url.to_string(),
+                    title: (!title.is_empty()).then(|| title.to_string()),
+                    ..Default::default()
+                });
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => footnotes.begin(&label, body.len()),
+            Event::End(TagEnd::FootnoteDefinition) => footnotes.finish(&mut body),
+            Event::FootnoteReference(label) => {
+                let (n, occurrence) = footnotes.reference(&label);
+                let reference =
+                    format!("<sup id=\"fnref:{n}:{occurrence}\"><a href=\"#fn:{n}\">{n}</a></sup>");
+                push_target(&mut in_heading, &mut body, &reference, "");
             }
             Event::Text(text) => {
-                let esc = escape_html(&text);
-                push_target(&mut in_heading, &mut body, &esc, &text);
+                super::highlight_runs(&text, |run, highlighted| {
+                    let mut esc = escape_html(run);
+                    if highlighted {
+                        esc = format!("<mark>{esc}</mark>");
+                    }
+                    push_target(&mut in_heading, &mut body, &esc, run);
+                });
             }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                let esc = escape_html(&html);
-                push_target(&mut in_heading, &mut body, &esc, &html);
+            Event::Html(html) => {
+                html_block += 1;
+                let (fragment, partial) =
+                    Target::Html.block(&html, |image| render_image(image, &mut images));
+                if partial {
+                    images.warnings.push(if opts.english {
+                        format!("HTML block {html_block} contains unsupported media or excessive nesting. Check the exported content.")
+                    } else {
+                        format!("第 {html_block} 个 HTML 块含不支持的媒体或嵌套过深，请检查导出结果。")
+                    });
+                }
+                body.push_str(&fragment);
+            }
+            Event::InlineHtml(html) => {
+                if let Some(image) = ExportImage::from_html(&html) {
+                    push_target(
+                        &mut in_heading,
+                        &mut body,
+                        &render_image(&image, &mut images),
+                        &image.alt,
+                    );
+                } else {
+                    let tag = tags.render(&html, Target::Html);
+                    push_target(&mut in_heading, &mut body, &tag, "");
+                }
             }
             Event::Code(code) => {
                 let html = format!("<code>{}</code>", escape_html(&code));
@@ -590,7 +835,19 @@ pub fn export_to_html(source: &str, opts: HtmlExportOptions<'_>) -> String {
         }
     }
 
-    let _ = &mut md_opts;
+    if !footnotes.notes.is_empty() {
+        body.push_str("<section class=\"footnotes\"><hr /><ol>\n");
+        for (i, note) in footnotes.notes.iter().enumerate() {
+            let n = i + 1;
+            body.push_str(&format!("<li id=\"fn:{n}\">"));
+            body.push_str(&note.body);
+            for occurrence in 1..=note.references {
+                body.push_str(&format!(" <a href=\"#fnref:{n}:{occurrence}\">↩</a>"));
+            }
+            body.push_str("</li>\n");
+        }
+        body.push_str("</ol></section>\n");
+    }
     let toc_html = if toc.is_empty() {
         String::new()
     } else {
@@ -620,7 +877,7 @@ pub fn export_to_html(source: &str, opts: HtmlExportOptions<'_>) -> String {
     let html_lang = if opts.english { "en" } else { "zh-CN" };
     let favicon = app_favicon_data_uri();
 
-    format!(
+    let html = format!(
         r#"<!DOCTYPE html>
 <html lang="{html_lang}">
 <head>
@@ -676,7 +933,11 @@ hr {{ border: none; border-top: 1px solid var(--border); margin: 24px 0; }}
 </html>
 "#,
         title = escape_html(opts.title),
-    )
+    );
+    HtmlExportResult {
+        html,
+        warnings: images.warnings,
+    }
 }
 
 fn push_target(
@@ -696,6 +957,61 @@ fn push_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn simple_export(md: &str) -> String {
+        export_to_html(
+            md,
+            HtmlExportOptions {
+                title: "Test",
+                palette: ExportPalette::default(),
+                light_print: false,
+                english: false,
+                base_dir: None,
+                inline_local_images: false,
+                highlight_code: None,
+                render_mermaid: None,
+            },
+        )
+    }
+
+    #[test]
+    fn repeated_notes_keep_formatted_content_and_distinct_backlinks() {
+        let html = simple_export("One[^ref] two[^ref].\n\n[^ref]: **See** $x^\\alpha$.");
+        assert_eq!(html.matches("href=\"#fn:1\"").count(), 2);
+        assert_eq!(html.matches("id=\"fn:1\"").count(), 1);
+        for i in 1..=2 {
+            assert!(html.contains(&format!("id=\"fnref:1:{i}\"")));
+            assert!(html.contains(&format!("href=\"#fnref:1:{i}\"")));
+        }
+        assert_eq!(html.matches("<strong>See</strong>").count(), 1);
+        assert!(html.contains("<msup><mi>x</mi><mrow><mi>&alpha;</mi></mrow></msup>"));
+    }
+
+    #[test]
+    fn fragments_use_distinct_unicode_heading_ids_even_with_suffix_collisions() {
+        let html = simple_export(
+            "[Jump](#%E4%B8%AD%E6%96%87-A-1)\n\n# 中文 **A**\n\n# 中文 A\n\n# 中文 A-1\n\n# 中文 A",
+        );
+        for id in ["中文-a", "中文-a-1", "中文-a-1-1", "中文-a-2"] {
+            assert_eq!(html.matches(&format!("id=\"{id}\"")).count(), 1);
+            assert!(html.contains(&format!("href=\"#{id}\"")));
+        }
+        assert!(html.contains("href=\"#中文-a-1\">Jump</a>"));
+    }
+
+    #[test]
+    fn styled_images_keep_only_allowed_attributes_and_schemes() {
+        let html = simple_export(
+            r#"<p align="right"><img src="photo.png" width="480" alt="a &amp; b" title="&quot;ok&quot;" onerror="alert(1)" /></p>
+
+<img src="javascript:alert(1)" onload="alert(1)" />"#,
+        );
+        assert!(html.contains("text-align:right"));
+        assert!(html.contains(
+            r#"<img src="photo.png" alt="a &amp; b" title="&quot;ok&quot;" width="480""#
+        ));
+        assert!(!html.contains("alert(1)"));
+    }
 
     #[test]
     fn html_export_renders_toc_mathml_and_escapes_scripts() {

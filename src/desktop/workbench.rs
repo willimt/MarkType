@@ -25,10 +25,14 @@ use crate::desktop::theme::{
 };
 use crate::desktop::ui::{
     ButtonTone, FeedbackTone, UiButton, UiCb, UiDialog, UiInlineNotice, UiKbd, UiMenu, UiMenuRow,
-    UiTextField, UiToast,
+    UiTextField, UiToast, ui_icon,
+};
+use crate::desktop::updater::{
+    DownloadProgress, UpdateError, UpdateState, check_latest_release, cleanup_old_updates,
+    default_updates_dir, download_and_stage_update, format_bytes, launch_staged_update,
 };
 use crate::desktop::writer::{Changed, LightboxContent, Writer};
-use crate::export::html::{HtmlExportOptions, export_to_html};
+use crate::export::html::{HtmlExportOptions, export_to_html_with_report};
 use crate::export::typst::{
     TypstExportRequest, default_metadata_for_doc,
     frontmatter::parse_frontmatter,
@@ -38,16 +42,20 @@ use crate::export::typst::{
 use crate::i18n::{tr, tr_count, tr_name};
 use crate::mv_core::document::DocumentStats;
 use crate::preferences::{
-    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, LineEndingPref, Preferences, format_shortcut_display,
-    load_preferences, save_preferences,
+    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, DEFAULT_TOC_WIDTH, LineEndingPref, MAX_TOC_WIDTH,
+    MIN_TOC_WIDTH, Preferences, TocPosition, format_shortcut_display, load_preferences,
+    save_preferences,
 };
 use crate::projection::ViewMode;
-use crate::search::{compile_pattern, find_matches, next_match_index};
-use crate::session::{RecoveryDoc, RecoveryJournal, default_app_data_dir, load_recovery_journal};
+use crate::search::{compile_pattern, find_matches};
+use crate::session::{RecoveryDoc, RecoveryJournal, default_app_data_dir};
 use crate::storage::{
-    FileSnapshot, FolderEntry, StorageError, display_path, read_markdown_file, save_as_new_file,
-    save_image_asset, save_markdown_guarded, scan_workspace_folder, unsaved_assets_base_dir,
-    write_atomic_file,
+    FileSnapshot, FolderEntry, StorageError, display_path, read_markdown_file,
+    save_image_with_extension, save_markdown_guarded, scan_workspace_folder,
+    unsaved_assets_base_dir, write_atomic_file,
+};
+use crate::updater::{
+    CURRENT_VERSION, GITHUB_REPO, InstallKind, RELEASES_PAGE_URL, ReleaseInfo, should_auto_check,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -58,14 +66,14 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle,
     Focusable, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Pixels, Point, Render,
-    ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    Window, div, point, px, rgb, transparent_black,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Window, div, point, px, rgb, transparent_black,
 };
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const WELCOME_SAMPLE: &str = r#"---
@@ -79,7 +87,7 @@ author: "MarkType"
 **MarkType** 是一款面向长文写作与技术出版的本地优先原生 Markdown 编辑器。默认采用 **Live Preview（即时渲染）**：光标离开时呈现精致排版，光标所在行自动展开源码标记，按 `Ctrl+Shift+M` 可随时切换纯源码视图。
 
 > [!TIP]
-> 在空行输入 `/` 可唤起双栏斜杠菜单；选中文字后可点击浮动格式条或输入 `*`、`~`、`` ` ``、`=` 一键包裹；按 `Ctrl+Shift+P` 或点击右上角导出按钮即可生成 Typst 出版级 PDF。
+> 在空行输入 `/` 可唤起双栏斜杠菜单。选中文字后可使用浮动格式条。按 `Ctrl+Shift+P` 或点击左上角主菜单中的“导出 Typst PDF”即可生成 PDF。
 
 ## 核心特性概览
 
@@ -120,6 +128,37 @@ fn main() {
 
 const MAX_OPEN_TABS: usize = 100;
 
+fn menu_origin(anchor: f32, viewport: f32, size: f32) -> f32 {
+    let limit = (viewport - size - 8.0).max(8.0);
+    let position = if anchor > limit {
+        anchor - size
+    } else {
+        anchor
+    };
+    position.clamp(8.0, limit)
+}
+
+fn local_link_target(link: &str) -> (PathBuf, Option<&str>) {
+    // Split first so a literal %23 in a filename remains part of its name.
+    let (path, fragment) = link
+        .split_once('#')
+        .map_or((link, None), |(path, frag)| (path, Some(frag)));
+    let path = path.split('?').next().unwrap_or(path);
+    (
+        crate::export::percent_decode_path(path).into(),
+        fragment.filter(|s| !s.is_empty()),
+    )
+}
+
+fn draft_title<'a>(prefix: &str, titles: impl IntoIterator<Item = &'a str>) -> String {
+    let used: std::collections::HashSet<_> = titles.into_iter().collect();
+    let mut n = 1;
+    while used.contains(format!("{prefix} {n}").as_str()) {
+        n += 1;
+    }
+    format!("{prefix} {n}")
+}
+
 /// Compute disambiguated display labels for open tabs: unique filenames stay
 /// concise, while duplicate filenames append ` — <parent_dir>`.
 pub(crate) fn compute_tab_display_labels(items: &[(String, Option<&Path>)]) -> Vec<String> {
@@ -128,7 +167,7 @@ pub(crate) fn compute_tab_display_labels(items: &[(String, Option<&Path>)]) -> V
     for (title, _) in items {
         *counts.entry(title.to_ascii_lowercase()).or_insert(0) += 1;
     }
-    items
+    let mut labels: Vec<_> = items
         .iter()
         .map(|(title, path)| {
             if counts
@@ -147,7 +186,31 @@ pub(crate) fn compute_tab_display_labels(items: &[(String, Option<&Path>)]) -> V
                 title.clone()
             }
         })
-        .collect()
+        .collect();
+    // Two files can share both their filename and their immediate parent name.
+    counts.clear();
+    for label in &labels {
+        *counts.entry(label.to_ascii_lowercase()).or_default() += 1;
+    }
+    for (label, (title, path)) in labels.iter_mut().zip(items) {
+        if counts[&label.to_ascii_lowercase()] > 1
+            && let Some(parent) = path.and_then(Path::parent)
+        {
+            *label = format!("{title} — {}", parent.display());
+        }
+    }
+    labels
+}
+
+/// Clamp docked outline width against fixed bounds and available canvas space
+/// so the editor always retains at least 480px.
+pub(crate) fn clamp_toc_width(raw_width: f32, canvas_w: f32) -> f32 {
+    let max_for_canvas = (canvas_w - 480.0).clamp(MIN_TOC_WIDTH, MAX_TOC_WIDTH);
+    if raw_width.is_finite() {
+        raw_width.clamp(MIN_TOC_WIDTH, max_for_canvas)
+    } else {
+        DEFAULT_TOC_WIDTH.min(max_for_canvas)
+    }
 }
 
 /// Compute the active heading index in `headings` for byte/UTF-16 position `pos`.
@@ -155,7 +218,9 @@ pub(crate) fn resolve_active_toc_heading(
     headings: &[(usize, u8, String)],
     pos: usize,
 ) -> Option<usize> {
-    headings.iter().rposition(|(h_pos, _, _)| *h_pos <= pos)
+    headings
+        .partition_point(|(h_pos, _, _)| *h_pos <= pos)
+        .checked_sub(1)
 }
 
 /// Dismiss the innermost active overlay / popover on Escape; returns `true` if handled.
@@ -194,9 +259,35 @@ pub(crate) struct NewTabArgs {
     pub recovered: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingClose {
-    Tab(usize),
+mod save;
+use save::{AfterSave, SaveQueue};
+
+/// A save or reload can change the baseline without changing the editor
+/// revision. Keep the comparison cache tied to the baseline it describes.
+struct SavedText {
+    text: String,
+    comparison: Cell<Option<(u64, bool)>>,
+}
+
+impl SavedText {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            comparison: Cell::new(None),
+        }
+    }
+
+    fn differs_from(&self, doc: &crate::mv_core::document::Document) -> bool {
+        let revision = doc.revision();
+        if let Some((cached, dirty)) = self.comparison.get()
+            && cached == revision
+        {
+            return dirty;
+        }
+        let dirty = self.text != doc.source();
+        self.comparison.set(Some((revision, dirty)));
+        dirty
+    }
 }
 
 pub(crate) struct TabState {
@@ -204,17 +295,92 @@ pub(crate) struct TabState {
     pub title: String,
     pub path: Option<PathBuf>,
     pub file: Option<FileSnapshot>,
-    pub saved: Arc<str>,
+    saved: SavedText,
     pub conflict: bool,
     pub recovered: bool,
     pub is_initial_welcome: bool,
+    draft_assets: Vec<String>,
     pub writer: Entity<Writer>,
     _sub: Subscription,
 }
 
+fn selected_or_next_match(
+    matches: &[std::ops::Range<usize>],
+    selected: std::ops::Range<usize>,
+    head: usize,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    // Results are ordered and disjoint. A forward selection ends immediately
+    // after the selected match; a reverse selection starts at the match.
+    let next = matches.partition_point(|r| r.start < head);
+    if next > 0 && matches[next - 1] == selected {
+        return Some(next - 1);
+    }
+    Some(if next == matches.len() { 0 } else { next })
+}
+
 impl TabState {
+    fn document_identity(&self, cx: &App) -> String {
+        if let Some(path) = self.path.as_deref() {
+            return display_path(path);
+        }
+        if self.is_initial_welcome && !self.is_dirty(cx) {
+            return self.title.clone();
+        }
+        let source = self.writer.read(cx).markdown_source();
+        let head = &source[..source.floor_char_boundary(256)];
+        match head.lines().map(str::trim).find(|line| !line.is_empty()) {
+            Some(line) => format!(
+                "{} — {}",
+                self.title,
+                line.chars().take(42).collect::<String>()
+            ),
+            None => self.title.clone(),
+        }
+    }
+
+    fn search_extent(&self, cx: &App) -> usize {
+        let writer = self.writer.read(cx);
+        if writer.uses_prose_canvas() {
+            writer.prose.doc().content().size()
+        } else {
+            writer.markdown_source().len()
+        }
+    }
+
+    fn search_version(&self, cx: &App) -> (usize, bool, u64) {
+        let v = self.writer.read(cx);
+        let prose = v.uses_prose_canvas();
+        let revision = if prose {
+            v.prose.revision()
+        } else {
+            v.editor.document.revision()
+        };
+        (self.id, prose, revision)
+    }
+
+    fn mark_saved(&mut self, snap: FileSnapshot, content: String, cx: &mut App) {
+        self.writer.update(cx, |v, cx| {
+            if v.accept_saved_markdown(&content) {
+                cx.emit(Changed::Text);
+                cx.notify();
+            }
+        });
+        self.file = Some(snap);
+        self.saved = SavedText::new(content);
+        self.conflict = false;
+        self.recovered = false;
+        self.is_initial_welcome = false;
+        self.draft_assets.clear();
+    }
+
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.recovered || self.writer.read(cx).markdown_source() != self.saved.as_ref()
+        self.recovered
+            || self
+                .saved
+                .differs_from(&self.writer.read(cx).editor.document)
     }
 }
 
@@ -235,12 +401,21 @@ pub(crate) enum OverlayKind {
     LinkDialog,
     Lightbox(LightboxContent),
     CloseConfirm {
-        tab_idx: usize,
+        tab_id: usize,
     },
     ExitConfirm,
     ConflictDialog {
-        tab_idx: usize,
+        tab_id: usize,
+        pending: SaveQueue,
     },
+    UpdateDialog,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TocResizeDrag {
+    start_x: f32,
+    start_width: f32,
+    on_right: bool,
 }
 
 pub struct Workbench {
@@ -258,6 +433,8 @@ pub struct Workbench {
     toc_pinned: bool,
     toc_narrow_open: bool,
     toc_hover: bool,
+    toc_resizing: Option<TocResizeDrag>,
+    toc_resize_hover: bool,
     toc_collapsed: HashSet<usize>,
     folder_root: Option<PathBuf>,
     folder_entries: Vec<FolderEntry>,
@@ -270,7 +447,7 @@ pub struct Workbench {
     cached_custom_themes: Vec<(String, String, Palette)>,
     cached_custom_themes_dark: Option<bool>,
     force_quit_confirmed: bool,
-    close_after_save: Option<PendingClose>,
+    save_prompt_open: bool,
     export_inputs_dirty: bool,
     last_theme: Option<(String, bool, u8, String, String)>,
     cmd_palette_selected: usize,
@@ -284,8 +461,11 @@ pub struct Workbench {
     open_font_picker: Option<usize>,
     dirty_since: Option<Instant>,
     last_checkpoint_at: Instant,
-    recovery: Arc<RecoveryCoordinator>,
+    recovery: Option<RecoveryCoordinator>,
     image_cache: RemoteImageCache,
+    install_kind: InstallKind,
+    update_state: UpdateState,
+    update_scroll: ScrollHandle,
     // Inputs & scroll handles
     sidebar_filter_input: Entity<InputState>,
     find_query_input: Entity<InputState>,
@@ -302,6 +482,8 @@ pub struct Workbench {
     sidebar_scroll: ScrollHandle,
     toc_scroll: ScrollHandle,
     tab_scroll: ScrollHandle,
+    tab_menu_scroll: ScrollHandle,
+    last_tab_bar_width: f32,
     settings_scroll: ScrollHandle,
     font_picker_scroll: ScrollHandle,
     localized_subs: Vec<Subscription>,
@@ -316,7 +498,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let app_data_dir = default_app_data_dir();
-        let prefs = if preview {
+        let mut prefs = if preview {
             Preferences::default()
         } else {
             load_preferences(&app_data_dir)
@@ -335,10 +517,28 @@ impl Workbench {
             &prefs.code_font,
             cx,
         );
+        prefs.shortcuts.retain(|_, key| {
+            super::valid_gpui_shortcut(key) && super::reserved_shortcut(key).is_none()
+        });
         super::apply_custom_shortcuts(&prefs.shortcuts, cx);
 
-        let recovery = Arc::new(RecoveryCoordinator::start(app_data_dir.clone(), preview));
-        let image_cache = RemoteImageCache::new(prefs.allow_remote_images);
+        let mut recovery_warnings = Vec::new();
+        let (recovery, previous_session) = if preview {
+            (None, None)
+        } else {
+            match RecoveryCoordinator::start(app_data_dir.clone(), &mut recovery_warnings) {
+                Ok((coordinator, journal)) => (Some(coordinator), journal),
+                Err(err) => {
+                    recovery_warnings.push(err);
+                    (None, None)
+                }
+            }
+        };
+        let image_cache = RemoteImageCache::new(preview);
+        let install_kind = std::env::current_exe()
+            .ok()
+            .map(|p| InstallKind::detect_install_kind(&p))
+            .unwrap_or(InstallKind::Portable);
 
         let sidebar_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -434,6 +634,8 @@ impl Workbench {
             toc_pinned: toc_auto_open,
             toc_narrow_open: false,
             toc_hover: false,
+            toc_resizing: None,
+            toc_resize_hover: false,
             toc_collapsed: HashSet::new(),
             folder_root: None,
             folder_entries: Vec::new(),
@@ -446,7 +648,7 @@ impl Workbench {
             cached_custom_themes: Vec::new(),
             cached_custom_themes_dark: None,
             force_quit_confirmed: false,
-            close_after_save: None,
+            save_prompt_open: false,
             export_inputs_dirty: false,
             last_theme: Some(initial_theme_key),
             cmd_palette_selected: 0,
@@ -462,6 +664,9 @@ impl Workbench {
             last_checkpoint_at: Instant::now(),
             recovery,
             image_cache,
+            install_kind,
+            update_state: UpdateState::Idle,
+            update_scroll: ScrollHandle::new(),
             sidebar_filter_input,
             find_query_input,
             find_replace_input,
@@ -477,6 +682,8 @@ impl Workbench {
             sidebar_scroll: ScrollHandle::new(),
             toc_scroll: ScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
+            tab_menu_scroll: ScrollHandle::new(),
+            last_tab_bar_width: 0.0,
             settings_scroll: ScrollHandle::new(),
             font_picker_scroll: ScrollHandle::new(),
             localized_subs: Vec::new(),
@@ -487,7 +694,7 @@ impl Workbench {
         // Restore recovery journal if not in preview mode
         let mut restored_dirty = false;
         let mut missing_clean_files = 0usize;
-        if !preview && let Ok(Some(journal)) = load_recovery_journal(&app_data_dir) {
+        if let Some(journal) = previous_session {
             wb.recent_paths = journal.recent_paths;
             if let Some(folder) = journal.folder_root
                 && folder.is_dir()
@@ -495,55 +702,60 @@ impl Workbench {
                 wb.folder_entries = scan_workspace_folder(&folder);
                 wb.folder_root = Some(folder);
             }
-            for rdoc in journal.docs {
-                if let Some(p) = &rdoc.path
-                    && !rdoc.dirty
-                {
-                    if p.is_file() {
-                        if wb.open_file_sync(p, false, window, cx).is_ok()
-                            && let Some(last) = wb.tabs.last()
-                        {
-                            Workbench::restore_tab_viewport(
-                                last,
-                                rdoc.cursor_byte,
-                                rdoc.scroll_y_bits,
-                                cx,
-                            );
-                        }
-                    } else {
-                        missing_clean_files += 1;
-                    }
-                    continue;
-                }
+            let mut active = 0;
+            for (index, rdoc) in journal.docs.into_iter().enumerate() {
+                // Restore the actual saved view before interpreting its cursor position.
                 let mode = match rdoc.view_mode.as_str() {
                     "source" => ViewMode::Source,
                     "reading" => ViewMode::Reading,
                     _ => ViewMode::LivePreview,
                 };
-                wb.push_tab_with_content(
-                    NewTabArgs {
-                        title: rdoc.title,
-                        path: rdoc.path,
-                        file: None,
-                        saved_sha256: rdoc.saved_sha256,
-                        force_crlf: rdoc.line_ending_crlf,
-                        content: rdoc.content,
-                        mode,
-                        recovered: rdoc.dirty,
-                    },
-                    window,
-                    cx,
-                );
-                if let Some(last) = wb.tabs.last() {
-                    Workbench::restore_tab_viewport(last, rdoc.cursor_byte, rdoc.scroll_y_bits, cx);
+                let mut args = NewTabArgs {
+                    title: rdoc.title,
+                    path: rdoc.path,
+                    file: None,
+                    saved_sha256: rdoc.saved_sha256,
+                    force_crlf: rdoc.line_ending_crlf,
+                    content: rdoc.content,
+                    mode,
+                    recovered: rdoc.dirty,
+                };
+                if let Some(path) = args.path.as_deref()
+                    && !args.recovered
+                {
+                    let Ok(loaded) = read_markdown_file(path) else {
+                        missing_clean_files += 1;
+                        continue;
+                    };
+                    args.file = Some(loaded.snapshot);
+                    args.content = loaded.text;
+                    args.force_crlf = false;
                 }
-                if rdoc.dirty {
-                    restored_dirty = true;
+                if index <= journal.active_tab {
+                    active = wb.tabs.len();
                 }
+                wb.push_tab_with_content(args, window, cx);
+                if let Some(tab) = wb.tabs.last_mut() {
+                    if tab.recovered
+                        && let Some(recovery) = &mut wb.recovery
+                    {
+                        recovery
+                            .note_restored(tab.id, tab.writer.read(cx).editor.document.revision());
+                    }
+                    tab.draft_assets = rdoc.draft_assets;
+                    tab.writer.update(cx, |v, cx| {
+                        let cursor = if v.uses_prose_canvas() {
+                            rdoc.cursor_prose.unwrap_or(rdoc.cursor_byte)
+                        } else {
+                            rdoc.cursor_byte
+                        };
+                        v.restore_viewport_cx(cursor, rdoc.scroll_y_bits, cx);
+                    });
+                }
+                restored_dirty |= rdoc.dirty;
             }
-            if !wb.tabs.is_empty() {
-                wb.active_tab = journal.active_tab.min(wb.tabs.len() - 1);
-            }
+            wb.active_tab = active;
+            wb.tab_scroll.scroll_to_item(active);
         }
 
         if !initial_paths.is_empty() {
@@ -552,25 +764,30 @@ impl Workbench {
         if wb.tabs.is_empty() {
             wb.push_tab_with_content(
                 NewTabArgs {
-                    title: tr(wb.prefs.language, "app.untitled"),
+                    title: tr(wb.prefs.language, "app.welcome"),
                     path: None,
                     file: None,
                     saved_sha256: None,
                     force_crlf: false,
-                    content: WELCOME_SAMPLE.to_owned(),
+                    content: wb.welcome_content(),
                     mode: ViewMode::LivePreview,
                     recovered: false,
                 },
                 window,
                 cx,
             );
-            // Set welcome sample as baseline so initial launch isn't falsely dirty
             if let Some(tab) = wb.tabs.first_mut() {
-                tab.saved = Arc::from(tab.writer.read(cx).markdown_source());
                 tab.is_initial_welcome = true;
             }
         }
-        if restored_dirty {
+        if !recovery_warnings.is_empty() {
+            let msg = tr_name(
+                wb.prefs.language,
+                "dialogs.recovery_warning",
+                &recovery_warnings.join("\n"),
+            );
+            wb.show_toast(FeedbackTone::Warning, msg, cx);
+        } else if restored_dirty {
             let msg = if wb.prefs.language.is_english() {
                 "Restored previous session & unsaved drafts"
             } else {
@@ -612,6 +829,30 @@ impl Workbench {
         })
         .detach();
 
+        if !preview {
+            let auto_check = wb.prefs.auto_check_updates;
+            let last_check = wb.prefs.last_update_check_epoch;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        cleanup_old_updates(&default_updates_dir());
+                    })
+                    .await;
+                if !should_auto_check(auto_check, last_check, now_epoch_secs()) {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                cx.update(|cx| {
+                    if let Some(entity) = this.upgrade() {
+                        entity.update(cx, |wb, cx| {
+                            wb.start_update_check(false, false, cx);
+                        });
+                    }
+                });
+            })
+            .detach();
+        }
+
         wb
     }
 
@@ -626,6 +867,7 @@ impl Workbench {
                 if matches!(ev, InputEvent::Change) {
                     this.find.query = inp.read(cx).value().to_string();
                     this.refresh_find_matches(cx);
+                    this.reveal_find_match(cx);
                 } else if matches!(ev, InputEvent::PressEnter { shift, .. } if !shift) {
                     this.step_find_match(true, cx);
                 } else if matches!(ev, InputEvent::PressEnter { shift: true, .. }) {
@@ -700,6 +942,31 @@ impl Workbench {
         self.localized_subs = self.subscribe_localized_inputs(cx);
     }
 
+    fn welcome_content(&self) -> String {
+        let mut out = String::with_capacity(WELCOME_SAMPLE.len());
+        for (i, part) in WELCOME_SAMPLE.split('`').enumerate() {
+            if i > 0 {
+                out.push('`');
+            }
+            let id = match part {
+                "Ctrl+Shift+P" => "export_typst",
+                "Ctrl+Shift+M" => "toggle_source",
+                "Ctrl+P" => "command_palette",
+                "Ctrl+\\" => "toggle_sidebar",
+                "Ctrl+F" => "find_replace",
+                "Ctrl+H" => "open_replace",
+                "F8" => "paragraph_focus",
+                "F9" => "typewriter",
+                _ => {
+                    out.push_str(part);
+                    continue;
+                }
+            };
+            out.push_str(&self.format_shortcut_hint(id));
+        }
+        out
+    }
+
     fn format_shortcut_hint(&self, id: &str) -> String {
         let raw = self.prefs.effective_shortcut(id).unwrap_or("");
         if raw.is_empty() {
@@ -717,7 +984,9 @@ impl Workbench {
 
     fn on_active_tab_changed(&mut self, cx: &mut Context<Self>) {
         self.toc_collapsed.clear();
-        self.find.scope = None;
+        if self.find.scope.take().is_some() {
+            self.find.open = false;
+        }
         if self.find.open {
             self.refresh_find_matches(cx);
         } else {
@@ -735,9 +1004,11 @@ impl Workbench {
         if idx >= self.tabs.len() {
             return;
         }
-        self.active_tab = idx;
+        if self.active_tab != idx {
+            self.active_tab = idx;
+            self.on_active_tab_changed(cx);
+        }
         self.tab_scroll.scroll_to_item(idx);
-        self.on_active_tab_changed(cx);
         if !Self::is_blocking_overlay(&self.overlay) {
             self.focus_tab(idx, window, cx);
         }
@@ -757,19 +1028,13 @@ impl Workbench {
         let labels = self.tab_display_labels();
         self.tabs
             .iter()
+            .zip(labels)
             .enumerate()
-            .map(|(idx, tab)| {
-                let tooltip = tab
-                    .path
-                    .as_deref()
-                    .map(display_path)
-                    .unwrap_or_else(|| tab.title.clone());
+            .map(|(idx, (tab, label))| {
+                let tooltip = tab.document_identity(cx);
                 OpenTabSummary {
                     id: tab.id,
-                    label: labels
-                        .get(idx)
-                        .cloned()
-                        .unwrap_or_else(|| tab.title.clone()),
+                    label,
                     tooltip,
                     active: idx == self.active_tab,
                     dirty: tab.is_dirty(cx),
@@ -822,7 +1087,12 @@ impl Workbench {
     fn sync_export_templates(&mut self) {
         let custom = (!self.preview).then(|| user_templates_dir(&self.app_data_dir));
         self.export.templates = list_templates(custom.as_deref());
-        self.export.template_id = self.prefs.default_typst_template.clone();
+        if let Some(template) = crate::export::typst::find_template(
+            &self.export.templates,
+            &self.prefs.default_typst_template,
+        ) {
+            self.export.template_id.clone_from(&template.id);
+        }
     }
 
     fn persist_prefs(&self) {
@@ -889,6 +1159,17 @@ impl Workbench {
             mode,
             recovered,
         } = args;
+        let title = if path.is_none()
+            && (title == tr(self.prefs.language, "app.untitled")
+                || self.tabs.iter().any(|tab| tab.title == title))
+        {
+            draft_title(
+                &tr(self.prefs.language, "app.untitled"),
+                self.tabs.iter().map(|tab| tab.title.as_str()),
+            )
+        } else {
+            title
+        };
         let file = file.or_else(|| {
             let p = path.as_ref()?;
             let sha = saved_sha256?;
@@ -908,11 +1189,11 @@ impl Workbench {
         } else {
             content
         };
-        let saved: Arc<str> = if recovered {
-            Arc::from("")
+        let saved = SavedText::new(if recovered {
+            String::new()
         } else {
-            Arc::from(initial_content.as_str())
-        };
+            initial_content.clone()
+        });
         let input_blocked = Self::is_blocking_overlay(&self.overlay);
         let prose_font = resolve_prose_font(&self.prefs.prose_font, cx);
         let code_font = resolve_code_font(&self.prefs.code_font, cx);
@@ -922,7 +1203,8 @@ impl Workbench {
         let base_dir = path
             .as_deref()
             .and_then(|p| p.parent())
-            .map(Path::to_path_buf);
+            .map(Path::to_path_buf)
+            .or_else(|| Some(unsaved_assets_base_dir()));
         let img_cache = self.image_cache.clone();
         let writer = cx.new(|cx| {
             let mut v = Writer::new(initial_content, pal, cx);
@@ -958,8 +1240,10 @@ impl Workbench {
             move |this, _, ev: &Changed, window, cx| match ev {
                 Changed::Text => {
                     this.dirty_since.get_or_insert_with(Instant::now);
-                    if this.find.open {
-                        this.refresh_find_matches(cx);
+                    // Navigation also emits Text. Reuse the existing search
+                    // results unless the document, tab or canvas changed.
+                    if this.find.open && this.matches_are_current(cx) {
+                        this.refresh_find_selection(false, cx);
                     }
                     cx.notify();
                 }
@@ -1031,6 +1315,7 @@ impl Workbench {
             conflict: false,
             recovered,
             is_initial_welcome: false,
+            draft_assets: Vec::new(),
             writer,
             _sub: sub,
         });
@@ -1045,33 +1330,9 @@ impl Workbench {
         bytes: &[u8],
         format: MediaFormat,
     ) -> Result<String, StorageError> {
-        if format == MediaFormat::Png {
-            let (_, rel) = save_image_asset(doc_path, &self.prefs.assets_subdir, bytes)?;
-            return Ok(rel);
-        }
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static EXTRA_IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-        let base_dir = doc_path
-            .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(unsaved_assets_base_dir);
-        let folder_name = {
-            let cleaned = self.prefs.assets_subdir.trim().trim_matches('/');
-            if cleaned.is_empty() {
-                "assets".to_owned()
-            } else {
-                cleaned.to_owned()
-            }
-        };
-        let target_dir = base_dir.join(&folder_name);
-        std::fs::create_dir_all(&target_dir)?;
-        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
-        let seq = EXTRA_IMAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = format!("img-{ts}-{seq}.{}", format.ext());
-        let abs_path = target_dir.join(&file_name);
-        write_atomic_file(&abs_path, bytes)?;
-        Ok(format!("{folder_name}/{file_name}"))
+        let (_, rel) =
+            save_image_with_extension(doc_path, &self.prefs.assets_subdir, bytes, format.ext())?;
+        Ok(rel)
     }
 
     fn handle_paste_image_payload(
@@ -1091,6 +1352,10 @@ impl Workbench {
         let doc_path = self.tabs[pos].path.clone();
         match self.save_image_payload_for_tab(doc_path.as_deref(), &payload.bytes, payload.format) {
             Ok(rel) => {
+                if doc_path.is_none() {
+                    self.tabs[pos].draft_assets.push(rel.clone());
+                }
+                let url = rel.replace(' ', "%20");
                 let alt = if payload.alt.is_empty() {
                     "image"
                 } else {
@@ -1098,7 +1363,7 @@ impl Workbench {
                 };
                 self.tabs[pos]
                     .writer
-                    .update(cx, |v, cx| v.insert_image_markdown(alt, &rel, window, cx));
+                    .update(cx, |v, cx| v.insert_image_markdown(alt, &url, window, cx));
             }
             Err(err) => self.show_toast(FeedbackTone::Error, err.to_string(), cx),
         }
@@ -1129,10 +1394,14 @@ impl Workbench {
             };
             match self.save_image_payload_for_tab(doc_path.as_deref(), &bytes, fmt) {
                 Ok(rel) => {
+                    if doc_path.is_none() {
+                        self.tabs[pos].draft_assets.push(rel.clone());
+                    }
+                    let url = rel.replace(' ', "%20");
                     let alt = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
                     self.tabs[pos]
                         .writer
-                        .update(cx, |v, cx| v.insert_image_markdown(alt, &rel, window, cx));
+                        .update(cx, |v, cx| v.insert_image_markdown(alt, &url, window, cx));
                 }
                 Err(err) => self.show_toast(FeedbackTone::Error, err.to_string(), cx),
             }
@@ -1183,9 +1452,20 @@ impl Workbench {
         if trimmed.is_empty() {
             return;
         }
+        let compact_lower: String = trimmed
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact_lower.starts_with("javascript:")
+            || compact_lower.starts_with("vbscript:")
+            || compact_lower.starts_with("data:")
+        {
+            return;
+        }
         if let Some(frag) = trimmed.strip_prefix('#') {
             if let Some(tab) = self.tabs.iter().find(|t| t.writer.entity_id() == writer_id) {
-                let headings = tab.writer.read(cx).outline_headings();
+                let headings = tab.writer.read(cx).cached_headings();
                 if let Some(pos) = crate::mv_core::markdown::resolve_heading_anchor(&headings, frag)
                 {
                     tab.writer
@@ -1194,7 +1474,19 @@ impl Workbench {
             }
             return;
         }
-        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        if let Some(fn_id) = trimmed.strip_prefix('^') {
+            if let Some(tab) = self.tabs.iter().find(|t| t.writer.entity_id() == writer_id)
+                && let Some(pos) = tab.writer.read(cx).prose.find_footnote_definition(fn_id)
+            {
+                tab.writer
+                    .update(cx, |v, cx| v.jump_to_outline_pos(pos, window, cx));
+            }
+            return;
+        }
+        if compact_lower.starts_with("https://")
+            || compact_lower.starts_with("http://")
+            || compact_lower.starts_with("mailto:")
+        {
             cx.open_url(trimmed);
             return;
         }
@@ -1205,27 +1497,50 @@ impl Workbench {
             .and_then(|t| t.path.as_deref())
             .and_then(|p| p.parent())
             .map(Path::to_path_buf);
-        let rel_path = Path::new(trimmed);
-        let candidate = if rel_path.is_absolute() {
-            rel_path.to_path_buf()
-        } else if let Some(dir) = base_dir {
-            dir.join(rel_path)
+        let (rel_path, fragment) = local_link_target(trimmed);
+        let candidate = base_dir.unwrap_or_default().join(rel_path);
+        let resolved = if candidate.is_file() {
+            Some(candidate)
+        } else if candidate.extension().is_none() && candidate.with_extension("md").is_file() {
+            Some(candidate.with_extension("md"))
         } else {
-            rel_path.to_path_buf()
+            None
         };
-        if candidate.is_file() {
-            let ext = candidate
+        if let Some(file_path) = resolved {
+            let ext = file_path
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if matches!(ext.as_str(), "md" | "markdown" | "txt") {
-                if let Err(err) = self.open_file_sync(&candidate, false, window, cx) {
+                if let Err(err) = self.open_file_sync(&file_path, false, window, cx) {
                     self.show_toast(FeedbackTone::Error, err, cx);
+                } else if let Some(frag) = fragment {
+                    let writer = &self.tabs[self.active_tab].writer;
+                    let headings = writer.read(cx).cached_headings();
+                    if let Some(pos) =
+                        crate::mv_core::markdown::resolve_heading_anchor(&headings, frag)
+                    {
+                        writer.update(cx, |v, cx| v.jump_to_outline_pos(pos, window, cx));
+                    } else {
+                        let msg = if self.prefs.language.is_english() {
+                            format!("Heading not found: {frag}")
+                        } else {
+                            format!("未找到标题“{frag}”")
+                        };
+                        self.show_toast(FeedbackTone::Warning, msg, cx);
+                    }
                 }
             } else {
-                cx.open_url(&encode_file_url(&candidate));
+                cx.open_url(&encode_file_url(&file_path));
             }
+        } else {
+            let msg = if self.prefs.language.is_english() {
+                format!("Link target not found: {trimmed}")
+            } else {
+                format!("未找到链接目标：{trimmed}")
+            };
+            self.show_toast(FeedbackTone::Warning, msg, cx);
         }
     }
 
@@ -1268,6 +1583,10 @@ impl Workbench {
         self.dirty_since = Some(Instant::now());
     }
 
+    pub(super) fn can_open_external_paths(&self) -> bool {
+        !self.save_prompt_open && !Self::is_blocking_overlay(&self.overlay)
+    }
+
     pub fn open_external_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -1276,11 +1595,19 @@ impl Workbench {
     ) {
         let mut opened = 0usize;
         let mut first_err: Option<String> = None;
+        // A batch requested by Explorer should never repeatedly replace the same tab.
+        let batch = paths.len() > 1;
         for p in paths {
             if p.is_dir() {
                 self.open_workspace_folder(p);
             } else if p.is_file() {
-                match self.open_file_sync(&p, self.prefs.external_open_readonly, window, cx) {
+                match self.open_file_in_batch(
+                    &p,
+                    self.prefs.external_open_readonly,
+                    batch,
+                    window,
+                    cx,
+                ) {
                     Ok(()) => opened += 1,
                     Err(err) => {
                         if first_err.is_none() {
@@ -1310,6 +1637,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.open_file_in_batch(path, external_readonly, false, window, cx)
+    }
+
+    fn open_file_in_batch(
+        &mut self,
+        path: &Path,
+        external_readonly: bool,
+        batch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if let Some(existing) = self.tabs.iter().position(|t| {
             t.path
                 .as_deref()
@@ -1324,7 +1662,8 @@ impl Workbench {
             && !self.tabs[0].is_dirty(cx)
             && (self.tabs[0].is_initial_welcome
                 || self.tabs[0].writer.read(cx).markdown_source().is_empty());
-        let replace_single = !self.prefs.multi_tab
+        let replace_single = !batch
+            && !self.prefs.multi_tab
             && !self.tabs.is_empty()
             && self
                 .tabs
@@ -1382,6 +1721,14 @@ impl Workbench {
     }
 
     fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prefs.multi_tab
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|t| !t.is_dirty(cx))
+        {
+            self.tabs.remove(self.active_tab);
+        }
         if self.tabs.len() >= MAX_OPEN_TABS {
             let msg = if self.prefs.language.is_english() {
                 format!("Maximum {MAX_OPEN_TABS} open tabs reached")
@@ -1418,7 +1765,7 @@ impl Workbench {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: true,
+            multiple: self.prefs.multi_tab,
             prompt: Some(prompt.into()),
         });
         let ent = cx.entity();
@@ -1492,163 +1839,29 @@ impl Workbench {
         self.save_tab_at(self.active_tab, false, window, cx);
     }
 
-    fn format_content_for_save(&self, source: &str) -> String {
+    fn format_content_for_save(&self, source: String) -> String {
         match self.prefs.line_ending {
-            LineEndingPref::Preserve => source.to_owned(),
+            LineEndingPref::Preserve => source,
+            LineEndingPref::Lf if !source.contains("\r\n") => source,
             LineEndingPref::Lf => source.replace("\r\n", "\n"),
             LineEndingPref::Crlf => {
-                let lf = source.replace("\r\n", "\n");
-                crate::document::apply_line_ending(&lf, crate::document::LineEnding::Crlf)
+                crate::document::apply_line_ending(&source, crate::document::LineEnding::Crlf)
             }
         }
     }
 
-    fn save_tab_at(
-        &mut self,
-        idx: usize,
-        force_save_as: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.tabs.get(idx) else {
-            return;
-        };
-        if !force_save_as && let Some(path) = tab.path.clone() {
-            let expected = tab.file.clone();
-            let raw_source = tab.writer.update(cx, |v, _| v.snapshot_markdown());
-            let text = self.format_content_for_save(&raw_source);
-            let target_crlf = text.contains("\r\n");
-            let norm_saved: Arc<str> = Arc::from(text.as_str());
-            match save_markdown_guarded(&path, &text, expected.as_ref()) {
-                Ok(snap) => {
-                    if let Some(t) = self.tabs.get_mut(idx) {
-                        t.writer.update(cx, |v, _| v.set_crlf_silent(target_crlf));
-                        t.file = Some(snap);
-                        t.saved = norm_saved;
-                        t.conflict = false;
-                        t.recovered = false;
-                        t.is_initial_welcome = false;
-                    }
-                    let msg = if self.prefs.language.is_english() {
-                        format!("Saved {}", display_path(&path))
-                    } else {
-                        format!("已保存 {}", display_path(&path))
-                    };
-                    self.show_toast(FeedbackTone::Success, msg, cx);
-                    self.dirty_since = Some(Instant::now());
-                }
-                Err(StorageError::ExternalConflict(_)) => {
-                    if let Some(t) = self.tabs.get_mut(idx) {
-                        t.conflict = true;
-                    }
-                    self.overlay = OverlayKind::ConflictDialog { tab_idx: idx };
-                }
-                Err(err) => {
-                    self.show_toast(FeedbackTone::Error, err.to_string(), cx);
-                }
-            }
-            cx.notify();
-            return;
-        }
-
-        // Save As flow
-        let start_dir = tab
-            .path
-            .as_deref()
-            .and_then(|p| p.parent())
-            .or(self.folder_root.as_deref())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(default_user_dir);
-        let suggested = tab
-            .path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("untitled.md")
-            .to_owned();
-
-        let rx = cx.prompt_for_new_path(&start_dir, Some(&suggested));
-        let ent = cx.entity();
-        let tab_id = tab.id;
-        cx.spawn_in(window, async move |_, cx| {
-            let saved_dest = match rx.await {
-                Ok(Ok(Some(dest))) => dest,
-                _ => {
-                    let _ = cx.update(|_, cx| {
-                        ent.update(cx, |wb, _| {
-                            if wb.close_after_save == Some(PendingClose::Tab(tab_id)) {
-                                wb.close_after_save = None;
-                            }
-                        });
-                    });
-                    return;
-                }
-            };
-            let _ = cx.update(|window, cx| {
-                ent.update(cx, |wb, cx| {
-                    let Some(pos) = wb.tabs.iter().position(|t| t.id == tab_id) else {
-                        return;
-                    };
-                    let raw_source = wb.tabs[pos].writer.update(cx, |v, _| v.snapshot_markdown());
-                    let content = wb.format_content_for_save(&raw_source);
-                    let norm_saved: Arc<str> = Arc::from(raw_source.as_str());
-                    // Platform file prompt already asked confirmation if overwriting
-                    match save_as_new_file(&saved_dest, &content, true) {
-                        Ok(snap) => {
-                            let title = saved_dest
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Document")
-                                .to_owned();
-                            let t = &mut wb.tabs[pos];
-                            t.path = Some(saved_dest.clone());
-                            t.title = title;
-                            t.file = Some(snap);
-                            t.saved = norm_saved;
-                            t.conflict = false;
-                            t.recovered = false;
-                            t.is_initial_welcome = false;
-                            t.writer.update(cx, |c, cx| {
-                                c.base_dir = saved_dest.parent().map(Path::to_path_buf);
-                                cx.notify();
-                            });
-                            wb.record_recent(&saved_dest, cx);
-                            let saved_msg = if wb.prefs.language.is_english() {
-                                format!("Saved as {}", display_path(&saved_dest))
-                            } else {
-                                format!("已另存为 {}", display_path(&saved_dest))
-                            };
-                            wb.show_toast(FeedbackTone::Success, saved_msg, cx);
-                            if wb.close_after_save == Some(PendingClose::Tab(tab_id)) {
-                                wb.close_after_save = None;
-                                wb.force_close_tab(pos, window, cx);
-                            }
-                            cx.notify();
-                        }
-                        Err(err) => {
-                            wb.close_after_save = None;
-                            wb.show_toast(FeedbackTone::Error, err.to_string(), cx);
-                        }
-                    }
-                });
-            });
-        })
-        .detach();
-    }
-
-    fn reload_tab_from_disk(&mut self, idx: usize, cx: &mut Context<Self>) {
+    fn reload_tab_from_disk(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
         let Some(path) = self.tabs.get(idx).and_then(|t| t.path.clone()) else {
-            return;
+            return false;
         };
         match read_markdown_file(&path) {
             Ok(loaded) => {
-                let norm: Arc<str> = Arc::from(loaded.text.as_str());
                 if let Some(t) = self.tabs.get_mut(idx) {
                     t.writer.update(cx, |v, cx| {
                         v.replace_document_markdown_cx(&loaded.text, cx);
                     });
                     t.file = Some(loaded.snapshot);
-                    t.saved = norm;
+                    t.saved = SavedText::new(loaded.text);
                     t.conflict = false;
                     t.recovered = false;
                     t.is_initial_welcome = false;
@@ -1664,96 +1877,13 @@ impl Workbench {
                 };
                 self.show_toast(FeedbackTone::Success, msg, cx);
                 cx.notify();
+                true
             }
-            Err(err) => self.show_toast(FeedbackTone::Error, err.to_string(), cx),
-        }
-    }
-
-    fn save_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut saved_count = 0usize;
-        let mut first_untitled_dirty: Option<usize> = None;
-        let mut has_conflict = false;
-
-        for idx in 0..self.tabs.len() {
-            if !self.tabs[idx].is_dirty(cx) {
-                continue;
-            }
-            let Some(path) = self.tabs[idx].path.clone() else {
-                if first_untitled_dirty.is_none() {
-                    first_untitled_dirty = Some(idx);
-                }
-                continue;
-            };
-            let expected = self.tabs[idx].file.clone();
-            let raw_source = self.tabs[idx]
-                .writer
-                .update(cx, |v, _| v.snapshot_markdown());
-            let text = self.format_content_for_save(&raw_source);
-            let target_crlf = text.contains("\r\n");
-            let norm_saved: Arc<str> = Arc::from(text.as_str());
-            match save_markdown_guarded(&path, &text, expected.as_ref()) {
-                Ok(snap) => {
-                    if let Some(t) = self.tabs.get_mut(idx) {
-                        t.writer.update(cx, |v, _| v.set_crlf_silent(target_crlf));
-                        t.file = Some(snap);
-                        t.saved = norm_saved;
-                        t.conflict = false;
-                        t.recovered = false;
-                        t.is_initial_welcome = false;
-                    }
-                    saved_count += 1;
-                }
-                Err(StorageError::ExternalConflict(_)) => {
-                    if let Some(t) = self.tabs.get_mut(idx) {
-                        t.conflict = true;
-                    }
-                    has_conflict = true;
-                }
-                Err(err) => {
-                    self.show_toast(FeedbackTone::Error, err.to_string(), cx);
-                    cx.notify();
-                    return;
-                }
+            Err(err) => {
+                self.show_toast(FeedbackTone::Error, err.to_string(), cx);
+                false
             }
         }
-
-        if saved_count > 0 {
-            self.dirty_since = Some(Instant::now());
-        }
-        if has_conflict {
-            let msg = if self.prefs.language.is_english() {
-                "Some documents have external disk conflicts"
-            } else {
-                "部分文档与磁盘发生冲突，需单独处理"
-            };
-            self.show_toast(FeedbackTone::Warning, msg, cx);
-        } else if let Some(untitled_idx) = first_untitled_dirty {
-            if saved_count == 0 {
-                self.save_tab_at(untitled_idx, true, window, cx);
-            } else {
-                let msg = if self.prefs.language.is_english() {
-                    format!("Saved {saved_count} file(s); untitled tabs must be saved manually")
-                } else {
-                    format!("已保存 {saved_count} 篇文档；未命名文档需手动另存为")
-                };
-                self.show_toast(FeedbackTone::Warning, msg, cx);
-            }
-        } else if saved_count > 0 {
-            let msg = if self.prefs.language.is_english() {
-                format!("Saved {saved_count} document(s)")
-            } else {
-                format!("已保存 {saved_count} 篇文档")
-            };
-            self.show_toast(FeedbackTone::Success, msg, cx);
-        } else {
-            let msg = if self.prefs.language.is_english() {
-                "All open documents are already saved"
-            } else {
-                "所有已打开文档均已保存"
-            };
-            self.show_toast(FeedbackTone::Info, msg, cx);
-        }
-        cx.notify();
     }
 
     fn close_tab_request(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1761,7 +1891,7 @@ impl Workbench {
             return;
         };
         if tab.is_dirty(cx) {
-            self.overlay = OverlayKind::CloseConfirm { tab_idx: idx };
+            self.overlay = OverlayKind::CloseConfirm { tab_id: tab.id };
             cx.notify();
             return;
         }
@@ -1797,6 +1927,7 @@ impl Workbench {
                 self.on_active_tab_changed(cx);
             }
         }
+        self.tab_scroll.scroll_to_item(self.active_tab);
         self.overlay = OverlayKind::None;
         self.dirty_since = Some(Instant::now());
         self.focus_tab(self.active_tab, window, cx);
@@ -1927,7 +2058,9 @@ impl Workbench {
                     saved_sha256: tab.file.as_ref().map(|f| f.sha256_hex.clone()),
                     dirty,
                     line_ending_crlf: c.is_crlf(),
-                    cursor_byte: c.active_outline_pos(),
+                    cursor_byte: c.editor.document.selection().head,
+                    cursor_prose: c.uses_prose_canvas().then(|| c.prose.selection().head()),
+                    draft_assets: tab.draft_assets.clone(),
                     scroll_y_bits: c.scroll_offset_y().to_bits(),
                     view_mode: mode.into(),
                 }
@@ -1944,9 +2077,23 @@ impl Workbench {
         }
     }
 
-    fn maybe_flush_checkpoint(&mut self, cx: &App) {
-        if self.preview {
+    fn recovery_error(&mut self, err: &str, cx: &mut Context<Self>) {
+        let msg = tr_name(self.prefs.language, "dialogs.recovery_failed", err);
+        self.show_toast(FeedbackTone::Error, msg, cx);
+    }
+
+    fn maybe_flush_checkpoint(&mut self, cx: &mut Context<Self>) {
+        if self.force_quit_confirmed {
             return;
+        }
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        if let Some(result) = recovery.poll() {
+            if let Err(err) = result {
+                self.recovery_error(&err, cx);
+            }
+            cx.notify();
         }
         let Some(since) = self.dirty_since else {
             return;
@@ -1955,10 +2102,66 @@ impl Workbench {
         let idle_ready = now.duration_since(since) >= Duration::from_millis(750);
         let max_interval = now.duration_since(self.last_checkpoint_at) >= Duration::from_secs(5);
         if idle_ready || max_interval {
-            self.dirty_since = None;
-            self.last_checkpoint_at = now;
-            let journal = self.build_recovery_journal(cx);
-            self.recovery.enqueue(journal);
+            self.enqueue_checkpoint(cx);
+        }
+    }
+
+    fn enqueue_checkpoint(&mut self, cx: &mut Context<Self>) {
+        self.dirty_since = None;
+        self.last_checkpoint_at = Instant::now();
+        let journal = self.build_recovery_journal(cx);
+        let revisions = self
+            .tabs
+            .iter()
+            .zip(&journal.docs)
+            .filter(|(_, doc)| doc.dirty)
+            .map(|(tab, _)| (tab.id, tab.writer.read(cx).editor.document.revision()))
+            .collect();
+        if let Some(recovery) = &mut self.recovery
+            && let Err(err) = recovery.enqueue(journal, revisions)
+        {
+            self.recovery_error(&err, cx);
+        }
+    }
+
+    fn checkpoint_before_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.recovery.is_none() {
+            return !self.tabs.iter().any(|tab| tab.is_dirty(cx));
+        }
+        let journal = self.build_recovery_journal(cx);
+        if let Some(recovery) = &mut self.recovery
+            && let Err(err) = recovery.flush_sync(journal)
+        {
+            if self.overlay != OverlayKind::UpdateDialog
+                && !self.tabs.iter().any(|tab| tab.is_dirty(cx))
+            {
+                self.overlay = OverlayKind::ExitConfirm;
+            }
+            self.recovery_error(&err, cx);
+            return false;
+        }
+        true
+    }
+
+    fn discard_and_quit(&mut self, cx: &mut Context<Self>) {
+        if self.recovery.is_some() {
+            let mut journal = self.build_recovery_journal(cx);
+            journal.discard_edits();
+            if let Some(recovery) = &mut self.recovery
+                && let Err(err) = recovery.flush_sync(journal)
+            {
+                self.recovery_error(&err, cx);
+                return;
+            }
+        }
+        self.force_quit_confirmed = true;
+        cx.quit();
+    }
+
+    fn quit_with_session(&mut self, cx: &mut Context<Self>) {
+        if self.checkpoint_before_exit(cx) {
+            self.force_quit_confirmed = true;
+            cx.quit();
         }
     }
 
@@ -1975,10 +2178,12 @@ impl Workbench {
         if self.force_quit_confirmed {
             return true;
         }
+        if self.save_prompt_open {
+            return false;
+        }
         let dirty_count = self.tabs.iter().filter(|t| t.is_dirty(cx)).count();
         if dirty_count == 0 {
-            self.recovery.flush_sync(self.build_recovery_journal(cx));
-            true
+            self.checkpoint_before_exit(cx)
         } else {
             self.overlay = OverlayKind::ExitConfirm;
             cx.notify();
@@ -1987,11 +2192,12 @@ impl Workbench {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.save_prompt_open {
+            return;
+        }
         let dirty_count = self.tabs.iter().filter(|t| t.is_dirty(cx)).count();
         if dirty_count == 0 {
-            self.force_quit_confirmed = true;
-            self.recovery.flush_sync(self.build_recovery_journal(cx));
-            cx.quit();
+            self.quit_with_session(cx);
         } else {
             self.overlay = OverlayKind::ExitConfirm;
             cx.notify();
@@ -2018,19 +2224,780 @@ impl Workbench {
         cx.notify();
     }
 
+    // ---- Online Updates ----
+
+    fn start_update_check(&mut self, manual: bool, force_recheck: bool, cx: &mut Context<Self>) {
+        if !manual
+            && (!self.prefs.auto_check_updates || !matches!(self.update_state, UpdateState::Idle))
+        {
+            return;
+        }
+        if self.update_state.join_check(manual)
+            || matches!(self.update_state, UpdateState::Downloading { .. })
+        {
+            if manual {
+                self.overlay = OverlayKind::UpdateDialog;
+                cx.notify();
+            }
+            return;
+        }
+        if !force_recheck
+            && manual
+            && matches!(
+                self.update_state,
+                UpdateState::Available(_) | UpdateState::ReadyToInstall(_)
+            )
+        {
+            self.overlay = OverlayKind::UpdateDialog;
+            cx.notify();
+            return;
+        }
+
+        self.update_state = UpdateState::Checking { manual };
+        if manual {
+            self.update_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.overlay = OverlayKind::UpdateDialog;
+        }
+        cx.notify();
+
+        let install_kind = self.install_kind;
+        let ent = cx.entity();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_latest_release(install_kind) })
+                .await;
+            cx.update(|cx| {
+                ent.update(cx, |wb, cx| {
+                    let record_epoch = matches!(res, Ok(_) | Err(UpdateError::NoReleaseYet));
+                    if record_epoch && !wb.preview {
+                        wb.prefs.last_update_check_epoch = now_epoch_secs();
+                        wb.persist_prefs();
+                    }
+
+                    if let Some(version) = wb.update_state.finish_check(
+                        res,
+                        wb.prefs.skipped_update_version.as_deref(),
+                        wb.prefs.language,
+                    ) {
+                        wb.show_toast(
+                            FeedbackTone::Info,
+                            tr_name(wb.prefs.language, "update.toast_available", &version),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_download(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Downloading { .. }) {
+            return;
+        }
+        let total_hint = release.package_asset.as_ref().map_or(0, |a| a.size);
+        let progress = DownloadProgress::new(total_hint);
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+            progress: progress.clone(),
+        };
+        cx.notify();
+
+        let ent_tick = cx.entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let keep_going = cx.update(|cx| {
+                    ent_tick.update(cx, |wb, cx| {
+                        if matches!(wb.update_state, UpdateState::Downloading { .. }) {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                });
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let ent = cx.entity();
+        cx.spawn(async move |_, cx| {
+            let release_bg = release.clone();
+            let progress_bg = progress.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { download_and_stage_update(&release_bg, &progress_bg) })
+                .await;
+            cx.update(|cx| {
+                ent.update(cx, |wb, cx| {
+                    match res {
+                        Ok(staged) => {
+                            let ver_str = staged.release.version.to_string();
+                            wb.update_state = UpdateState::ReadyToInstall(staged);
+                            if !matches!(wb.overlay, OverlayKind::UpdateDialog) {
+                                wb.show_toast(
+                                    FeedbackTone::Success,
+                                    tr_name(wb.prefs.language, "update.toast_ready", &ver_str),
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(UpdateError::Cancelled) => {
+                            wb.update_state = UpdateState::Available(release);
+                        }
+                        Err(err) => {
+                            wb.update_state = UpdateState::Error {
+                                message: err.localized(wb.prefs.language),
+                                release: Some(release),
+                            };
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn apply_staged_update(
+        &mut self,
+        save_dirty_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let UpdateState::ReadyToInstall(staged) = self.update_state.clone() else {
+            return;
+        };
+        if save_dirty_first {
+            self.save_dirty_tabs(AfterSave::Update, window, cx);
+            return;
+        }
+
+        let b = window.bounds();
+        self.prefs.window_width = f32::from(b.size.width).clamp(800.0, 2400.0);
+        self.prefs.window_height = f32::from(b.size.height).clamp(560.0, 1600.0);
+        self.persist_prefs();
+        if !self.checkpoint_before_exit(cx) {
+            return;
+        }
+
+        match launch_staged_update(&staged) {
+            Ok(()) => {
+                self.force_quit_confirmed = true;
+                cx.quit();
+            }
+            Err(err) => {
+                let msg = err.localized(self.prefs.language);
+                self.update_state = UpdateState::Error {
+                    message: msg.clone(),
+                    release: Some(staged.release),
+                };
+                self.show_toast(FeedbackTone::Error, msg, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_update_dialog(
+        &self,
+        pal: Palette,
+        vp_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.prefs.language;
+        let ent = cx.entity();
+        let dirty_count = self.tabs.iter().filter(|t| t.is_dirty(cx)).count();
+        let mode_lbl = match self.install_kind {
+            InstallKind::Installer => tr(lang, "settings.install_mode_installer"),
+            InstallKind::Portable => tr(lang, "settings.install_mode_portable"),
+        };
+
+        let target_release: Option<&ReleaseInfo> = match &self.update_state {
+            UpdateState::Available(r) | UpdateState::Downloading { release: r, .. } => Some(r),
+            UpdateState::ReadyToInstall(s) => Some(&s.release),
+            UpdateState::Error { release, .. } => release.as_ref(),
+            _ => None,
+        };
+
+        let mut header_card = div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(10.0))
+            .bg(Palette::hsla(pal.surface))
+            .border_1()
+            .border_color(Palette::hsla_alpha(pal.border, 0.7))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::hsla(pal.ink))
+                            .child(format!("MarkType v{CURRENT_VERSION}")),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(Palette::hsla_alpha(pal.border, 0.55))
+                            .text_size(px(11.5))
+                            .text_color(Palette::hsla(pal.muted))
+                            .child(mode_lbl),
+                    ),
+            );
+
+        if let Some(rel) = target_release {
+            let mut right_meta = div().flex().items_center().gap(px(6.0)).child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .bg(Palette::hsla_alpha(pal.accent, 0.14))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Palette::hsla(pal.accent))
+                    .child(format!("→ v{}", rel.version)),
+            );
+            if let Some(date) = &rel.published_at {
+                right_meta = right_meta.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(Palette::hsla(pal.muted))
+                        .child(date.clone()),
+                );
+            }
+            header_card = header_card.child(right_meta);
+        }
+
+        let mut dlg = UiDialog::new("update-dlg", tr(lang, "update.dialog_title"), pal)
+            .width(540.0)
+            .on_dismiss({
+                let ent = ent.clone();
+                move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        cx.notify();
+                    });
+                }
+            })
+            .child(header_card);
+
+        let notes_max_h = (vp_h - 330.0).clamp(110.0, 210.0);
+        let render_notes_box = |rel: &ReleaseInfo| {
+            let notes_text = if rel.notes.is_empty() {
+                tr(lang, "update.no_notes")
+            } else {
+                rel.notes.clone()
+            };
+            let list = div()
+                .id("update-notes-scroll")
+                .w_full()
+                .max_h(px(notes_max_h))
+                .overflow_y_scroll()
+                .track_scroll(&self.update_scroll)
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .bg(Palette::hsla(pal.surface))
+                .border_1()
+                .border_color(Palette::hsla_alpha(pal.border, 0.6))
+                .text_size(px(13.0))
+                .line_height(px(19.5))
+                .text_color(Palette::hsla(pal.ink))
+                .child(notes_text);
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Palette::hsla(pal.muted))
+                        .child(tr(lang, "update.release_notes")),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(list)
+                        .vertical_scrollbar(&self.update_scroll),
+                )
+        };
+
+        match &self.update_state {
+            UpdateState::Idle | UpdateState::Checking { .. } => {
+                if matches!(self.update_state, UpdateState::Checking { .. }) {
+                    dlg = dlg.child(UiInlineNotice::new(
+                        FeedbackTone::Info,
+                        tr(lang, "update.checking"),
+                        pal,
+                    ));
+                }
+                dlg = dlg.footer_action(
+                    UiButton::new("upd-close", tr(lang, "dialogs.close"), pal)
+                        .tone(ButtonTone::Secondary)
+                        .on_click({
+                            let ent = ent.clone();
+                            move |_, _, cx| {
+                                ent.update(cx, |wb, cx| {
+                                    wb.overlay = OverlayKind::None;
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+            }
+            UpdateState::UpToDate { checked_at } => {
+                dlg = dlg
+                    .child(UiInlineNotice::new(
+                        FeedbackTone::Success,
+                        tr(lang, "update.up_to_date"),
+                        pal,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(Palette::hsla(pal.muted))
+                            .child(format!(
+                                "{}  ·  {}",
+                                tr_name(lang, "update.up_to_date_detail", CURRENT_VERSION),
+                                tr_name(lang, "update.checked_at", checked_at)
+                            )),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-open-rel", tr(lang, "update.open_release_page"), pal)
+                            .tone(ButtonTone::Ghost)
+                            .icon(IconName::ExternalLink)
+                            .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL)),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-recheck", tr(lang, "update.recheck_btn"), pal)
+                            .tone(ButtonTone::Secondary)
+                            .editor_icon("refresh")
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, _, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.start_update_check(true, true, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-done", tr(lang, "dialogs.close"), pal)
+                            .tone(ButtonTone::Primary)
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, _, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.overlay = OverlayKind::None;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+            }
+            UpdateState::NoReleaseYet => {
+                dlg = dlg
+                    .child(UiInlineNotice::new(
+                        FeedbackTone::Info,
+                        tr(lang, "update.no_release"),
+                        pal,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(Palette::hsla(pal.muted))
+                            .child(tr_name(lang, "update.no_release_detail", GITHUB_REPO)),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-open-rel", tr(lang, "update.open_release_page"), pal)
+                            .tone(ButtonTone::Ghost)
+                            .icon(IconName::ExternalLink)
+                            .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL)),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-recheck", tr(lang, "update.recheck_btn"), pal)
+                            .tone(ButtonTone::Secondary)
+                            .editor_icon("refresh")
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, _, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.start_update_check(true, true, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-done", tr(lang, "dialogs.close"), pal)
+                            .tone(ButtonTone::Primary)
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, _, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.overlay = OverlayKind::None;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+            }
+            UpdateState::Available(release) => {
+                let ver_str = release.version.to_string();
+                let auto_install_ok = cfg!(target_os = "windows")
+                    && release.package_asset.is_some()
+                    && release.sha256_asset.is_some();
+                let pkg_size_str = release
+                    .package_asset
+                    .as_ref()
+                    .filter(|a| a.size > 0)
+                    .map(|a| format!(" ({})", format_bytes(a.size)))
+                    .unwrap_or_default();
+
+                dlg = dlg
+                    .child(
+                        div().flex().items_center().justify_between().child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::hsla(pal.ink))
+                                .child(format!(
+                                    "{}{}",
+                                    tr_name(lang, "update.available_title", &ver_str),
+                                    pkg_size_str
+                                )),
+                        ),
+                    )
+                    .child(render_notes_box(release));
+
+                if !auto_install_ok {
+                    dlg = dlg.child(UiInlineNotice::new(
+                        FeedbackTone::Warning,
+                        tr(lang, "update.package_missing_manual"),
+                        pal,
+                    ));
+                }
+
+                let skip_ver = ver_str.clone();
+                let rel_url = release.html_url.clone();
+                let rel_dl = release.clone();
+                dlg = dlg.footer_action(
+                    UiButton::new("upd-skip", tr(lang, "update.skip_version"), pal)
+                        .tone(ButtonTone::Ghost)
+                        .on_click({
+                            let ent = ent.clone();
+                            move |_, _, cx| {
+                                ent.update(cx, |wb, cx| {
+                                    wb.prefs.skipped_update_version = Some(skip_ver.clone());
+                                    wb.persist_prefs();
+                                    wb.update_state = UpdateState::Idle;
+                                    wb.overlay = OverlayKind::None;
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+                if auto_install_ok {
+                    let open_url = rel_url.clone();
+                    dlg = dlg
+                        .footer_action(
+                            UiButton::new(
+                                "upd-open-rel",
+                                tr(lang, "update.open_release_page"),
+                                pal,
+                            )
+                            .tone(ButtonTone::Secondary)
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                        )
+                        .footer_action(
+                            UiButton::new("upd-dl", tr(lang, "update.download_btn"), pal)
+                                .tone(ButtonTone::Primary)
+                                .icon(IconName::ArrowDown)
+                                .on_click({
+                                    let ent = ent.clone();
+                                    move |_, _, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.start_update_download(rel_dl.clone(), cx);
+                                        });
+                                    }
+                                }),
+                        );
+                } else {
+                    dlg = dlg.footer_action(
+                        UiButton::new(
+                            "upd-open-rel-primary",
+                            tr(lang, "update.open_release_page"),
+                            pal,
+                        )
+                        .tone(ButtonTone::Primary)
+                        .icon(IconName::ExternalLink)
+                        .on_click(move |_, _, cx| cx.open_url(&rel_url)),
+                    );
+                }
+            }
+            UpdateState::Downloading { release, progress } => {
+                let (downloaded, total) = progress.snapshot();
+                let frac = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pct = (frac * 100.0).round() as u32;
+                let bytes_lbl = if total > 0 {
+                    format!(
+                        "{} / {} ({pct}%)",
+                        format_bytes(downloaded),
+                        format_bytes(total)
+                    )
+                } else {
+                    format_bytes(downloaded)
+                };
+
+                let progress_block = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(13.0))
+                            .child(
+                                div()
+                                    .text_color(Palette::hsla(pal.ink))
+                                    .child(tr(lang, "update.downloading")),
+                            )
+                            .child(div().text_color(Palette::hsla(pal.muted)).child(bytes_lbl)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(Palette::hsla_alpha(pal.border, 0.5))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(frac))
+                                    .rounded(px(999.0))
+                                    .bg(Palette::hsla(pal.accent)),
+                            ),
+                    );
+
+                let prog_cancel = progress.clone();
+                dlg = dlg
+                    .child(progress_block)
+                    .child(render_notes_box(release))
+                    .footer_action(
+                        UiButton::new("upd-cancel", tr(lang, "update.cancel_download"), pal)
+                            .tone(ButtonTone::Ghost)
+                            .on_click(move |_, _, _| {
+                                prog_cancel.request_cancel();
+                            }),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-bg", tr(lang, "update.background_btn"), pal)
+                            .tone(ButtonTone::Primary)
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, _, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.overlay = OverlayKind::None;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+            }
+            UpdateState::ReadyToInstall(staged) => {
+                let desc_key = match staged.install_kind {
+                    InstallKind::Installer => "update.ready_desc_installer",
+                    InstallKind::Portable => "update.ready_desc_portable",
+                };
+                dlg = dlg
+                    .child(UiInlineNotice::new(
+                        FeedbackTone::Success,
+                        tr(lang, "update.ready_title"),
+                        pal,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
+                            .text_color(Palette::hsla(pal.muted))
+                            .child(tr(lang, desc_key)),
+                    )
+                    .child(render_notes_box(&staged.release));
+
+                if dirty_count > 0 {
+                    dlg = dlg.child(UiInlineNotice::new(
+                        FeedbackTone::Warning,
+                        tr_count(
+                            lang,
+                            if self.recovery.is_some() {
+                                "update.dirty_warning"
+                            } else {
+                                "dialogs.no_recovery"
+                            },
+                            dirty_count,
+                        ),
+                        pal,
+                    ));
+                }
+
+                dlg = dlg.footer_action(
+                    UiButton::new("upd-later", tr(lang, "update.install_later"), pal)
+                        .tone(ButtonTone::Ghost)
+                        .on_click({
+                            let ent = ent.clone();
+                            move |_, _, cx| {
+                                ent.update(cx, |wb, cx| {
+                                    wb.overlay = OverlayKind::None;
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+                if dirty_count > 0 {
+                    if self.recovery.is_some() {
+                        dlg = dlg.footer_action(
+                            UiButton::new(
+                                "upd-keep-drafts",
+                                tr(lang, "update.keep_drafts_update"),
+                                pal,
+                            )
+                            .tone(ButtonTone::Secondary)
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, w, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.apply_staged_update(false, w, cx);
+                                    });
+                                }
+                            }),
+                        );
+                    }
+                    dlg = dlg.footer_action(
+                        UiButton::new("upd-save-all", tr(lang, "update.save_all_update"), pal)
+                            .tone(ButtonTone::Primary)
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, w, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.apply_staged_update(true, w, cx);
+                                    });
+                                }
+                            }),
+                    );
+                } else {
+                    dlg = dlg.footer_action(
+                        UiButton::new("upd-restart", tr(lang, "update.restart_install"), pal)
+                            .tone(ButtonTone::Primary)
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, w, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.apply_staged_update(false, w, cx);
+                                    });
+                                }
+                            }),
+                    );
+                }
+            }
+            UpdateState::Error { message, release } => {
+                let rel_url = release
+                    .as_ref()
+                    .map(|r| r.html_url.clone())
+                    .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
+                let retry_rel = release.clone();
+                dlg = dlg
+                    .child(UiInlineNotice::new(
+                        FeedbackTone::Error,
+                        message.clone(),
+                        pal,
+                    ))
+                    .footer_action(
+                        UiButton::new("upd-open-rel", tr(lang, "update.open_release_page"), pal)
+                            .tone(ButtonTone::Ghost)
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, cx| cx.open_url(&rel_url)),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-close", tr(lang, "dialogs.close"), pal)
+                            .tone(ButtonTone::Secondary)
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, _, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.overlay = OverlayKind::None;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .footer_action(
+                        UiButton::new("upd-retry", tr(lang, "update.retry_btn"), pal)
+                            .tone(ButtonTone::Primary)
+                            .editor_icon("refresh")
+                            .on_click({
+                                let ent = ent.clone();
+                                move |_, _, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        if let Some(rel) = retry_rel.clone() {
+                                            wb.start_update_download(rel, cx);
+                                        } else {
+                                            wb.start_update_check(true, true, cx);
+                                        }
+                                    });
+                                }
+                            }),
+                    );
+            }
+        }
+
+        dlg
+    }
+
     // ---- Find & Replace ----
 
     fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.open {
+            self.find.scope = None;
+        }
         self.find.open = true;
         self.find.show_replace = with_replace;
         if let Some(tab) = self.tabs.get(self.active_tab) {
             let w = tab.writer.read(cx);
             let selected = w.selected_plain_text();
-            if !selected.is_empty() && !selected.contains('\n') {
+            if self.find.scope.is_none() && !selected.is_empty() && !selected.contains('\n') {
                 self.find.query = selected.clone();
                 self.find_query_input
                     .update(cx, |inp, cx| inp.set_value(selected, window, cx));
-            } else if !selected.is_empty() {
+            } else if selected.contains('\n') && self.find.scope.is_none() {
                 if w.uses_prose_canvas() {
                     let s = w.prose.selection();
                     self.find.scope = Some((w.prose.revision(), true, s.from()..s.to()));
@@ -2041,6 +3008,7 @@ impl Workbench {
             }
         }
         self.refresh_find_matches(cx);
+        self.reveal_find_match(cx);
         Self::focus_input(&self.find_query_input, window, cx);
         cx.notify();
     }
@@ -2055,19 +3023,19 @@ impl Workbench {
             return;
         };
         let writer_ref = tab.writer.read(cx);
-        let is_prose = writer_ref.uses_prose_canvas();
-        if let Some((rev, was_prose, ref r)) = self.find.scope {
-            let cur_rev = if is_prose {
-                writer_ref.prose.revision()
-            } else {
-                writer_ref.editor.document.revision()
-            };
-            if was_prose != is_prose
-                || cur_rev != rev
-                || (!is_prose && r.end > writer_ref.markdown_source().len())
-            {
-                self.find.scope = None;
-            }
+        let version = tab.search_version(cx);
+        self.find.match_version = Some(version);
+        let (_, is_prose, cur_rev) = version;
+        if self
+            .find
+            .stale_scope(is_prose, cur_rev, tab.search_extent(cx))
+        {
+            self.find.matches.clear();
+            self.find.active_match = None;
+            self.find.regex_error = Some(tr(self.prefs.language, "find.stale_scope"));
+            tab.writer.update(cx, |v, cx| v.clear_search_highlights(cx));
+            cx.notify();
+            return;
         }
         if is_prose {
             let scope_range = self.find.scope.as_ref().map(|(_, _, r)| r.clone());
@@ -2079,8 +3047,6 @@ impl Workbench {
             ) {
                 Ok(matches) => {
                     self.find.regex_error = None;
-                    let head = writer_ref.prose.selection().head();
-                    self.find.active_match = next_match_index(&matches, head, true);
                     self.find.matches = matches;
                 }
                 Err(err) => {
@@ -2092,7 +3058,6 @@ impl Workbench {
         } else {
             let scope_r = self.find.scope.as_ref().map(|(_, _, r)| r.clone());
             let src = writer_ref.markdown_source();
-            let head = writer_ref.editor.selection().head;
             let res = find_matches(
                 src,
                 &self.find.query,
@@ -2101,24 +3066,51 @@ impl Workbench {
             );
             self.find.regex_error = res.error;
             self.find.matches = res.matches;
-            self.find.active_match = next_match_index(&self.find.matches, head, true);
-            let active_r = self
-                .find
-                .active_match
-                .and_then(|i| self.find.matches.get(i).cloned());
-            let all_m = self.find.matches.clone();
-            tab.writer.update(cx, |v, cx| {
-                v.search_highlights = all_m;
-                v.active_search_match = active_r;
+        }
+        self.refresh_find_selection(true, cx);
+        cx.notify();
+    }
+
+    fn refresh_find_selection(&mut self, ranges_changed: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let writer = tab.writer.read(cx);
+        let matches = &self.find.matches;
+        if writer.uses_prose_canvas() {
+            let sel = writer.prose.selection();
+            self.find.active_match =
+                selected_or_next_match(matches, sel.from()..sel.to(), sel.head());
+            return;
+        }
+        let sel = writer.editor.selection();
+        self.find.active_match = selected_or_next_match(matches, sel.range(), sel.head);
+        let active = self.find.active_match.map(|i| matches[i].clone());
+        if ranges_changed || active != writer.active_search_match {
+            tab.writer.update(cx, |writer, cx| {
+                if ranges_changed {
+                    writer.search_highlights.clone_from(matches);
+                }
+                writer.active_search_match = active;
                 cx.notify();
             });
         }
     }
 
+    fn matches_are_current(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(tab) = self.tabs.get(self.active_tab)
+            && self.find.match_version == Some(tab.search_version(cx))
+        {
+            return true;
+        }
+        self.refresh_find_matches(cx);
+        false
+    }
+
     fn step_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        if !self.matches_are_current(cx) {
             return;
-        };
+        }
         if self.find.matches.is_empty() {
             return;
         }
@@ -2131,131 +3123,118 @@ impl Workbench {
             cur - 1
         };
         self.find.active_match = Some(next);
-        let target = self.find.matches[next].clone();
-        let all_m = self.find.matches.clone();
+        self.reveal_find_match(cx);
+    }
+
+    fn reveal_find_match(&self, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(target) = self
+            .find
+            .active_match
+            .and_then(|index| self.find.matches.get(index))
+            .cloned()
+        else {
+            return;
+        };
         tab.writer.update(cx, |v, cx| {
             if v.uses_prose_canvas() {
                 v.select_visual_match_cx(target, cx);
             } else {
-                v.select_source_match_cx(all_m, Some(target), cx);
+                v.select_source_highlight(Some(target), cx);
             }
         });
         cx.notify();
     }
 
     fn replace_current_match(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.find.active_match else {
+        if !self.matches_are_current(cx) {
+            return;
+        }
+        let Some(m) = self
+            .find
+            .active_match
+            .and_then(|i| self.find.matches.get(i))
+            .cloned()
+        else {
             return;
         };
-        let Some(m) = self.find.matches.get(idx).cloned() else {
+        let Ok(re) = compile_pattern(&self.find.query, self.find.options.clone()) else {
             return;
         };
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let query = self.find.query.clone();
-        let rep = self.find.replacement.clone();
-        let opts = self.find.options.clone();
+        let rep = &self.find.replacement;
+        let regex = self.find.options.regex;
+        let scope = self.find.scope.as_ref().map(|(_, _, r)| r);
+        let tab = &self.tabs[self.active_tab];
+        let before = tab.search_extent(cx);
         tab.writer.update(cx, |v, cx| {
             if v.read_only {
                 return;
             }
             if v.uses_prose_canvas() {
-                let expanded = if opts.regex
-                    && let Ok(re) = compile_pattern(&query, opts.clone())
-                {
-                    let matched = v.prose.doc().text_between(m.start, m.end, Some("\n"), None);
-                    re.replace(&matched, rep.as_str()).into_owned()
-                } else {
-                    rep
-                };
-                v.replace_visual_ranges_cx(&[m], &expanded, cx);
-            } else {
-                let src = v.markdown_source().to_owned();
-                if let Ok(re) = compile_pattern(&query, opts.clone())
-                    && let Some(caps) = re.captures_at(&src, m.start).filter(|c| {
-                        c.get(0)
-                            .is_some_and(|x| x.start() == m.start && x.end() == m.end)
-                    })
-                {
-                    let expanded = if opts.regex {
-                        let mut out = String::new();
-                        caps.expand(&rep, &mut out);
-                        out
-                    } else {
-                        rep
+                let ranges = std::slice::from_ref(&m);
+                if regex {
+                    if let Some(expanded) = v.prose.expand_visual_matches(&re, ranges, rep) {
+                        v.replace_visual_ranges_cx(ranges, &expanded[0], cx);
                     }
-                    .replace("\r\n", "\n");
-                    v.replace_source_range_cx(m, &expanded, cx);
+                } else {
+                    v.replace_visual_ranges_cx(ranges, rep, cx);
                 }
+            } else if let Some(expanded) =
+                crate::search::expand_scoped_match(&re, v.markdown_source(), scope, &m, rep, regex)
+            {
+                v.replace_source_range_cx(m, &expanded, cx);
             }
         });
+        self.find
+            .after_replace(before, tab.search_extent(cx), tab.search_version(cx).2);
         self.refresh_find_matches(cx);
+        self.reveal_find_match(cx);
     }
 
     fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let query = self.find.query.clone();
-        let rep = self.find.replacement.clone();
-        let opts = self.find.options.clone();
-        let matches = self.find.matches.clone();
-        if matches.is_empty() {
+        if !self.matches_are_current(cx) || self.find.matches.is_empty() {
             return;
         }
+        let Ok(re) = compile_pattern(&self.find.query, self.find.options.clone()) else {
+            return;
+        };
+        let rep = &self.find.replacement;
+        let regex = self.find.options.regex;
+        let matches = &self.find.matches;
+        let scope = self.find.scope.as_ref().map(|(_, _, r)| r);
         let mut replaced_n = 0usize;
+        let tab = &self.tabs[self.active_tab];
+        let before = tab.search_extent(cx);
         tab.writer.update(cx, |v, cx| {
             if v.read_only {
                 return;
             }
             if v.uses_prose_canvas() {
-                if opts.regex {
-                    if let Ok(re) = compile_pattern(&query, opts.clone()) {
-                        for m in matches.iter().rev() {
-                            let matched =
-                                v.prose.doc().text_between(m.start, m.end, Some("\n"), None);
-                            let expanded = re.replace(&matched, rep.as_str()).into_owned();
-                            if v.prose
-                                .replace_visual_matches(std::slice::from_ref(m), &expanded)
-                            {
-                                replaced_n += 1;
-                            }
-                        }
-                        if replaced_n > 0 {
-                            v.finish_visual_replace_cx(cx);
-                            v.sync_line_endings_from_source();
-                        }
+                if regex {
+                    if let Some(expanded) = v.prose.expand_visual_matches(&re, matches, rep)
+                        && v.prose.replace_visual_matches_expanded(matches, &expanded)
+                    {
+                        replaced_n = matches.len();
+                        v.finish_visual_replace_cx(cx);
                     }
-                } else if v.replace_visual_ranges_cx(&matches, &rep, cx) {
+                } else if v.replace_visual_ranges_cx(matches, rep, cx) {
                     replaced_n = matches.len();
                 }
-            } else if let Ok(re) = compile_pattern(&query, opts.clone()) {
-                let source = v.markdown_source().to_owned();
-                let mut out = String::with_capacity(source.len());
-                let mut last = 0usize;
-                for m in &matches {
-                    if m.start >= last && m.end <= source.len() {
-                        out.push_str(&source[last..m.start]);
-                        if opts.regex {
-                            if let Some(caps) = re.captures_at(&source, m.start) {
-                                caps.expand(&rep, &mut out);
-                            } else {
-                                out.push_str(&rep);
-                            }
-                        } else {
-                            out.push_str(&rep);
-                        }
-                        replaced_n += 1;
-                        last = m.end;
-                    }
-                }
-                out.push_str(&source[last..]);
-                if replaced_n > 0 {
-                    v.replace_source_all_with_baseline_cx(&source, &out, cx);
-                }
+            } else if let Some((out, _, count)) =
+                crate::search::replace_scoped_text(v.markdown_source(), &re, rep, regex, scope)
+            {
+                let source = v.editor.snapshot();
+                v.replace_source_all_with_baseline_cx(&source.source, &out, cx);
+                replaced_n = count;
             }
         });
+        self.find
+            .after_replace(before, tab.search_extent(cx), tab.search_version(cx).2);
         self.refresh_find_matches(cx);
         if replaced_n > 0 {
             let msg = if self.prefs.language.is_english() {
@@ -2270,13 +3249,23 @@ impl Workbench {
     // ---- Export ----
 
     fn open_export_dialog(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
+        if self.export.running {
+            self.overlay = OverlayKind::Export;
+            cx.notify();
+            return;
+        }
         self.sync_export_templates();
         self.export.format = fmt;
-        self.export.error = None;
-        self.export.logs.clear();
-        self.export.last_output = None;
+        self.export.source_id = None;
+        if self.export.previous_source.is_none()
+            && (self.export.last_output.is_some() || self.export.error.is_some())
+        {
+            self.export.previous_source = Some(self.export.source_label.clone());
+        }
         self.export.typst_status = crate::export::typst::runner::detect_typst();
         if let Some(tab) = self.tabs.get(self.active_tab) {
+            self.export.source_id = Some(tab.id);
+            self.export.source_label = tab.document_identity(cx);
             let md = tab.writer.update(cx, |v, _| v.snapshot_markdown());
             let fm = parse_frontmatter(&md);
             let mut meta = default_metadata_for_doc(&md, &tab.title);
@@ -2306,7 +3295,16 @@ impl Workbench {
     }
 
     fn run_export(&mut self, typ_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        if self.export.running {
+            return;
+        }
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| Some(tab.id) == self.export.source_id)
+        else {
+            self.export.error = Some(tr(self.prefs.language, "export.source_closed"));
+            cx.notify();
             return;
         };
         self.export.metadata.title = self.exp_title_input.read(cx).value().to_string();
@@ -2335,11 +3333,7 @@ impl Workbench {
 
         let rx = cx.prompt_for_new_path(&start_dir, Some(&suggested));
         let md_source = tab.writer.update(cx, |v, _| v.snapshot_markdown());
-        let doc_dir = tab
-            .path
-            .as_deref()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf);
+        let doc_dir = tab.writer.read(cx).base_dir.clone();
         let fmt = self.export.format;
         let meta = self.export.metadata.clone();
         let template_id = self.export.template_id.clone();
@@ -2357,7 +3351,10 @@ impl Workbench {
             let _ = cx.update(|_, cx| {
                 ent.update(cx, |wb, cx| {
                     wb.export.running = true;
+                    wb.export.previous_source = None;
                     wb.export.error = None;
+                    wb.export.warning = None;
+                    wb.export.last_output = None;
                     let start_msg = if wb.prefs.language.is_english() {
                         format!("Exporting to {} ...", dest.display())
                     } else {
@@ -2389,7 +3386,7 @@ impl Workbench {
                                     if light_print { false } else { palette.dark },
                                 )
                             };
-                            let html = export_to_html(
+                            let report = export_to_html_with_report(
                                 &md_source,
                                 HtmlExportOptions {
                                     title: &meta.title,
@@ -2401,15 +3398,13 @@ impl Workbench {
                                     highlight_code: Some(&hl_cb),
                                     render_mermaid: Some(&mermaid_cb),
                                 },
+                                &dest_bg,
                             );
-                            let done_log = if english_export {
-                                format!("Generated standalone HTML: {}", dest_bg.display())
-                            } else {
-                                format!("已生成独立 HTML：{}", dest_bg.display())
-                            };
-                            write_atomic_file(&dest_bg, html.as_bytes())
-                                .map(|_| vec![done_log])
-                                .map_err(|e| e.to_string())
+                            write_atomic_file(&dest_bg, report.html.as_bytes()).map_err(|e| e.to_string())?;
+                            let count = report.warnings.len();
+                            let mut logs = report.warnings;
+                            logs.push(dest_bg.display().to_string());
+                            Ok((logs, count))
                         }
                         ExportFormat::TypstPdf => run_typst_export(TypstExportRequest {
                             markdown: &md_source,
@@ -2421,7 +3416,7 @@ impl Workbench {
                             metadata: meta,
                             render_mermaid: Some(&mermaid_cb),
                         })
-                        .map(|r| r.logs),
+                        .map(|r| (r.logs, r.warning_count)),
                     }
                 })
                 .await;
@@ -2430,9 +3425,19 @@ impl Workbench {
                 ent.update(cx, |wb, cx| {
                     wb.export.running = false;
                     match result {
-                        Ok(logs) => {
+                        Ok((logs, warnings)) => {
                             wb.export.logs = logs;
                             wb.export.last_output = Some(dest.clone());
+                            if warnings > 0 {
+                                let msg = if english_export {
+                                    format!("Exported with {warnings} warning(s). See Export for details.")
+                                } else {
+                                    format!("导出完成，有 {warnings} 条警告。请在导出窗口查看详情。")
+                                };
+                                wb.export.warning = Some(format!("{}\n{}", dest.display(), msg));
+                                wb.show_toast(FeedbackTone::Warning, msg, cx);
+                                return;
+                            }
                             let msg = if wb.prefs.language.is_english() {
                                 format!("Export complete: {}", dest.display())
                             } else {
@@ -2441,8 +3446,14 @@ impl Workbench {
                             wb.show_toast(FeedbackTone::Success, msg, cx);
                         }
                         Err(err) => {
-                            wb.export.error = Some(err.clone());
-                            wb.export.logs.push(err);
+                            let msg = if english_export {
+                                "Export failed. Open Export for details."
+                            } else {
+                                "导出失败，请在导出窗口查看原因。"
+                            };
+                            wb.export.error = Some(format!("{}\n{}", dest.display(), err));
+                            wb.export.logs.clear();
+                            wb.show_toast(FeedbackTone::Error, msg, cx);
                         }
                     }
                     cx.notify();
@@ -2481,10 +3492,31 @@ impl Workbench {
         if wide_canvas {
             self.toc_pinned = !self.toc_pinned;
             self.toc_hover = false;
+            self.toc_resizing = None;
+            self.toc_resize_hover = false;
         } else {
             self.toc_narrow_open = !self.toc_narrow_open;
         }
         cx.notify();
+    }
+
+    fn set_toc_position(&mut self, pos: TocPosition, cx: &mut Context<Self>) {
+        if self.prefs.toc_position != pos {
+            self.prefs.toc_position = pos;
+            self.toc_hover = false;
+            self.toc_resizing = None;
+            self.toc_resize_hover = false;
+            self.persist_prefs();
+            cx.notify();
+        }
+    }
+
+    fn finish_toc_resize(&mut self, cx: &mut Context<Self>) {
+        if self.toc_resizing.take().is_some() {
+            self.prefs.toc_width = self.prefs.toc_width.clamp(MIN_TOC_WIDTH, MAX_TOC_WIDTH);
+            self.persist_prefs();
+            cx.notify();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2681,20 +3713,14 @@ impl Workbench {
             .vertical_scrollbar(&self.toc_scroll)
     }
 
-    fn restore_tab_viewport(tab: &TabState, cursor_byte: usize, scroll_y_bits: u32, cx: &mut App) {
-        tab.writer.update(cx, |v, cx| {
-            v.restore_viewport_cx(cursor_byte, scroll_y_bits, cx);
-        });
-    }
-
     fn build_command_palette_rows(&self, cx: &Context<Self>) -> Vec<(String, String, UiCb)> {
         let english = self.prefs.language.is_english();
         let active_tab_ref = self.tabs.get(self.active_tab);
         let (active_headings, active_mode) = if let Some(tab) = active_tab_ref {
             let c = tab.writer.read(cx);
-            (c.outline_headings(), c.view_mode())
+            (c.cached_headings(), c.view_mode())
         } else {
-            (Vec::new(), ViewMode::LivePreview)
+            (Rc::default(), ViewMode::LivePreview)
         };
         let query = self
             .cmd_palette_input
@@ -2704,8 +3730,13 @@ impl Workbench {
             .to_ascii_lowercase();
 
         let mut rows: Vec<(String, String, UiCb)> = Vec::new();
-        for (i, t) in self.tabs.iter().enumerate() {
-            let title = t.title.clone();
+        for (i, title) in self.tab_display_labels().into_iter().enumerate() {
+            let tab = &self.tabs[i];
+            let title = if tab.path.is_none() {
+                tab.document_identity(cx)
+            } else {
+                title
+            };
             let ent = cx.entity();
             let prefix = if english {
                 "Switch Tab: "
@@ -2723,7 +3754,7 @@ impl Workbench {
                 }),
             ));
         }
-        for (pos, level, title) in active_headings {
+        for &(pos, level, ref title) in active_headings.iter() {
             let ent = cx.entity();
             let prefix = if english {
                 "Jump Heading: "
@@ -2818,6 +3849,31 @@ impl Workbench {
                     });
                 }),
             ));
+            let ent_toc_side = cx.entity();
+            let (move_toc_key, next_toc_pos) = match self.prefs.toc_position {
+                TocPosition::Right => ("toc.move_left", TocPosition::Left),
+                TocPosition::Left => ("toc.move_right", TocPosition::Right),
+            };
+            rows.push((
+                tr(self.prefs.language, move_toc_key),
+                String::new(),
+                Rc::new(move |_, cx| {
+                    ent_toc_side.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.set_toc_position(next_toc_pos, cx);
+                    });
+                }),
+            ));
+            let ent6 = cx.entity();
+            rows.push((
+                tr(self.prefs.language, "menu.check_updates"),
+                format!("v{CURRENT_VERSION}"),
+                Rc::new(move |_, cx| {
+                    ent6.update(cx, |wb, cx| {
+                        wb.start_update_check(true, false, cx);
+                    });
+                }),
+            ));
         }
 
         rows.into_iter()
@@ -2846,9 +3902,7 @@ impl Workbench {
                     s.id != target_id
                         && self.prefs.effective_shortcut(s.id) == Some(binding.as_str())
                 });
-                let canvas_conflict = super::canvas_reserved_keys()
-                    .iter()
-                    .any(|&k| k.eq_ignore_ascii_case(&binding));
+                let canvas_conflict = super::reserved_shortcut(&binding);
                 if let Some(other) = app_conflict {
                     let lbl = if english {
                         other.label_en
@@ -2861,11 +3915,11 @@ impl Workbench {
                         format!("快捷键 `{binding}` 已被「{lbl}」占用")
                     };
                     self.shortcut_notice = Some((FeedbackTone::Warning, msg));
-                } else if canvas_conflict {
+                } else if let Some(action) = canvas_conflict {
                     let msg = if english {
-                        format!("Shortcut `{binding}` is reserved by the editor canvas")
+                        format!("Shortcut `{binding}` is reserved by {action}")
                     } else {
-                        format!("快捷键 `{binding}` 为编辑画布内置键位")
+                        format!("快捷键 `{binding}` 已绑定到 {action}")
                     };
                     self.shortcut_notice = Some((FeedbackTone::Warning, msg));
                 } else {
@@ -2985,6 +4039,7 @@ impl Workbench {
                 | OverlayKind::CloseConfirm { .. }
                 | OverlayKind::ExitConfirm
                 | OverlayKind::ConflictDialog { .. }
+                | OverlayKind::UpdateDialog
         )
     }
 
@@ -3003,6 +4058,13 @@ impl Workbench {
             .iter()
             .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
     }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn encode_file_url(path: &Path) -> String {
@@ -3050,11 +4112,6 @@ impl Render for Workbench {
 
         let active_tab_ref = self.tabs.get(self.active_tab);
         let active_dirty = active_tab_ref.is_some_and(|t| t.is_dirty(cx));
-        let active_title = active_tab_ref.map_or_else(|| "MarkType".into(), |t| t.title.clone());
-        let active_path_disp = active_tab_ref
-            .and_then(|t| t.path.as_deref())
-            .map(display_path)
-            .unwrap_or_else(|| active_title.clone());
 
         let (
             active_mode,
@@ -3067,8 +4124,8 @@ impl Render for Workbench {
             doc_stats,
         ) = if let Some(tab) = active_tab_ref {
             let c = tab.writer.read(cx);
-            let (lc, _, _, _) = c.status_metrics();
-            let headings = c.outline_headings();
+            let lc = c.source_position();
+            let headings = c.cached_headings();
             let active_heading = resolve_active_toc_heading(&headings, c.active_outline_pos());
             let (stats, _) = c.document_stats_and_crlf();
             (
@@ -3084,10 +4141,10 @@ impl Render for Workbench {
         } else {
             (
                 ViewMode::LivePreview,
-                (1, 1),
+                None,
                 false,
                 false,
-                Vec::new(),
+                Rc::default(),
                 None,
                 false,
                 DocumentStats::default(),
@@ -3105,6 +4162,11 @@ impl Render for Workbench {
             (right_w - 108.0).max(240.0)
         };
         let show_inline_tabs = self.prefs.multi_tab || self.tabs.len() >= 2;
+        // Only reposition on a shrink, so an ordinary repaint never undoes manual scrolling.
+        if show_inline_tabs && bar_w < self.last_tab_bar_width {
+            self.tab_scroll.scroll_to_item(self.active_tab);
+        }
+        self.last_tab_bar_width = bar_w;
         let canvas_w = right_w;
         let wide_canvas = canvas_w >= 1040.0;
         let has_headings = !toc_headings.is_empty();
@@ -3112,11 +4174,17 @@ impl Render for Workbench {
         let toc_open = wide_toc_open || (has_headings && !wide_canvas && self.toc_narrow_open);
 
         let menu_open = self.overlay == OverlayKind::FileMenu;
-        let tab_labels = self.tab_display_labels();
+        let open_tabs =
+            if show_inline_tabs || self.sidebar_open || self.overlay == OverlayKind::TabListMenu {
+                self.build_open_tab_summaries(cx)
+            } else {
+                Vec::new()
+            };
         let tab_count = self.tabs.len();
 
         let title_center: AnyElement = if show_inline_tabs {
-            let mut scroll_inner = div()
+            // ScrollHandle indexes direct children. Keep one child per tab, including its separator.
+            let mut strip = div()
                 .flex()
                 .items_center()
                 .h_full()
@@ -3125,24 +4193,17 @@ impl Render for Workbench {
                 .pr(px(2.0));
             let inactive_text_rgb = mix_rgb(pal.ink, pal.muted, 0.65);
 
-            for (idx, tab) in self.tabs.iter().enumerate() {
-                let active = idx == self.active_tab;
-                let dirty = tab.is_dirty(cx);
-                let tab_ro = tab.writer.read(cx).read_only;
+            for (idx, tab) in open_tabs.iter().enumerate() {
+                let active = tab.active;
+                let dirty = tab.dirty;
+                let tab_ro = tab.read_only;
                 let hovered = self.hovered_tab == Some(tab.id);
-                let next_active_or_hovered = self.tabs.get(idx + 1).is_some_and(|nt| {
-                    (idx + 1 == self.active_tab) || (self.hovered_tab == Some(nt.id))
-                });
+                let next_active_or_hovered = open_tabs
+                    .get(idx + 1)
+                    .is_some_and(|nt| nt.active || self.hovered_tab == Some(nt.id));
                 let tab_id = tab.id;
-                let title = tab_labels
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| tab.title.clone());
-                let tooltip = tab
-                    .path
-                    .as_deref()
-                    .map(display_path)
-                    .unwrap_or_else(|| tab.title.clone());
+                let title = tab.label.clone();
+                let tooltip = tab.tooltip.clone();
 
                 let mut tab_pill = div()
                     .id(("tab-pill", tab_id))
@@ -3305,13 +4366,6 @@ impl Render for Workbench {
                         .flex_shrink_0()
                         .cursor_pointer()
                         .text_color(Palette::hsla_alpha(pal.muted, 0.72))
-                        .hover(move |s| {
-                            s.bg(Palette::hsla_alpha(
-                                pal.ink,
-                                if pal.dark { 0.11 } else { 0.07 },
-                            ))
-                            .text_color(rgb(pal.ink))
-                        })
                         .tooltip(tr(lang, "tabs.close_tab"))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |wb, _, window, cx| {
@@ -3327,18 +4381,23 @@ impl Render for Workbench {
                         .into_any_element()
                 };
                 tab_pill = tab_pill.child(trailing);
-                scroll_inner = scroll_inner.child(tab_pill);
+                let mut item = div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(tab_pill);
                 if idx + 1 < tab_count {
                     let show_sep = !active && !hovered && !next_active_or_hovered;
-                    scroll_inner =
-                        scroll_inner.child(div().w(px(1.0)).h(px(14.0)).flex_shrink_0().bg(
-                            if show_sep {
-                                Palette::hsla_alpha(pal.edge(), 0.35)
-                            } else {
-                                transparent_black()
-                            },
-                        ));
+                    item = item.child(div().w(px(1.0)).h(px(14.0)).flex_shrink_0().bg(
+                        if show_sep {
+                            Palette::hsla_alpha(pal.edge(), 0.35)
+                        } else {
+                            transparent_black()
+                        },
+                    ));
                 }
+                strip = strip.child(item);
             }
 
             div()
@@ -3348,7 +4407,7 @@ impl Render for Workbench {
                 .flex()
                 .items_center()
                 .child(
-                    div()
+                    strip
                         .id("tabs-scroll")
                         .occlude()
                         .flex_initial()
@@ -3374,8 +4433,7 @@ impl Render for Workbench {
                                 wb.tab_scroll.set_offset(point(px(next_x), cur.y));
                                 cx.notify();
                             }
-                        }))
-                        .child(scroll_inner),
+                        })),
                 )
                 .child(
                     div()
@@ -3406,6 +4464,12 @@ impl Render for Workbench {
                 .into_any_element()
         } else {
             let cur_idx = self.active_tab;
+            let active_title =
+                active_tab_ref.map_or_else(|| "MarkType".into(), |t| t.title.clone());
+            let active_path_disp = active_tab_ref
+                .and_then(|t| t.path.as_deref())
+                .map(display_path)
+                .unwrap_or_else(|| active_title.clone());
             div()
                 .flex_1()
                 .min_w_0()
@@ -3576,6 +4640,7 @@ impl Render for Workbench {
                                 wb.overlay = if wb.overlay == OverlayKind::TabListMenu {
                                     OverlayKind::None
                                 } else {
+                                    wb.tab_menu_scroll.scroll_to_item(wb.active_tab);
                                     OverlayKind::TabListMenu
                                 };
                                 cx.notify();
@@ -3589,7 +4654,6 @@ impl Render for Workbench {
         let active_file_path = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
         let filter_text = self.sidebar_filter_input.read(cx).value().to_string();
 
-        let open_tabs = self.build_open_tab_summaries(cx);
         let sidebar_el = if self.sidebar_open {
             let ent_menu = cx.entity();
             let ent_sb = cx.entity();
@@ -3696,45 +4760,144 @@ impl Render for Workbench {
         };
 
         let mut center_row = div().flex_1().min_h_0().w_full().flex();
-        if wide_toc_open {
-            center_row = center_row.child(
+        let toc_on_right = self.prefs.toc_position == TocPosition::Right;
+        let toc_w = clamp_toc_width(self.prefs.toc_width, canvas_w);
+        let next_toc_pos = if toc_on_right {
+            TocPosition::Left
+        } else {
+            TocPosition::Right
+        };
+        let side_switch_icon = if toc_on_right {
+            "sidebar"
+        } else {
+            "panel-right"
+        };
+        let side_switch_tip = tr(
+            lang,
+            if toc_on_right {
+                "toc.move_left"
+            } else {
+                "toc.move_right"
+            },
+        );
+        let mut toc_inline_panel = if wide_toc_open {
+            let collapse_btn = IconButton::new(
+                "toc-collapse",
+                if toc_on_right {
+                    "chevrons-right"
+                } else {
+                    "chevrons-left"
+                },
+                format!(
+                    "{} ({})",
+                    tr(lang, "toc.collapse"),
+                    format_shortcut_display("ctrl-shift-l")
+                ),
+                pal,
+            )
+            .compact()
+            .quiet()
+            .on_click(cx.listener(move |wb, _, _, cx| {
+                wb.toggle_toc(wide_canvas, cx);
+            }));
+            let switch_btn = IconButton::new(
+                "toc-switch-side",
+                side_switch_icon,
+                side_switch_tip.clone(),
+                pal,
+            )
+            .compact()
+            .quiet()
+            .on_click(cx.listener(move |wb, _, _, cx| {
+                wb.set_toc_position(next_toc_pos, cx);
+            }));
+            let header = div()
+                .pt(px(10.0))
+                .px(px(12.0))
+                .pb(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between();
+            let header = if toc_on_right {
+                header.child(switch_btn).child(collapse_btn)
+            } else {
+                header.child(collapse_btn).child(switch_btn)
+            };
+            Some(
                 div()
                     .id("toc-inline")
-                    .w(px(228.0))
+                    .w(px(toc_w))
                     .flex_shrink_0()
                     .h_full()
                     .bg(rgb(pal.paper))
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .pt(px(10.0))
-                            .px(px(12.0))
-                            .pb(px(4.0))
-                            .flex()
-                            .items_center()
-                            .child(
-                                IconButton::new(
-                                    "toc-collapse",
-                                    "chevrons-left",
-                                    format!(
-                                        "{} ({})",
-                                        tr(lang, "toc.collapse"),
-                                        format_shortcut_display("ctrl-shift-l")
-                                    ),
-                                    pal,
-                                )
-                                .compact()
-                                .quiet()
-                                .on_click(cx.listener(
-                                    move |wb, _, _, cx| {
-                                        wb.toggle_toc(wide_canvas, cx);
-                                    },
-                                )),
-                            ),
-                    )
+                    .child(header)
                     .child(self.render_toc_tree(&toc_headings, active_heading, pal, false, cx)),
-            );
+            )
+        } else {
+            None
+        };
+        let mut toc_resize_handle = if wide_toc_open {
+            let active_resize = self.toc_resizing.is_some();
+            let line_w = if active_resize || self.toc_resize_hover {
+                2.0
+            } else {
+                1.0
+            };
+            let line_color = if active_resize {
+                Palette::hsla(pal.accent)
+            } else if self.toc_resize_hover {
+                Palette::hsla_alpha(pal.accent, 0.72)
+            } else {
+                Palette::hsla_alpha(pal.border, 0.45)
+            };
+            Some(
+                div()
+                    .id("toc-resize-handle")
+                    .w(px(6.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .cursor_col_resize()
+                    .bg(rgb(pal.paper))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                        if wb.toc_resize_hover != *hovered {
+                            wb.toc_resize_hover = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                wb.prefs.toc_width = DEFAULT_TOC_WIDTH;
+                                wb.toc_resizing = None;
+                                wb.persist_prefs();
+                                cx.notify();
+                            } else {
+                                wb.toc_resizing = Some(TocResizeDrag {
+                                    start_x: f32::from(ev.position.x),
+                                    start_width: toc_w,
+                                    on_right: toc_on_right,
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(div().w(px(line_w)).h_full().bg(line_color)),
+            )
+        } else {
+            None
+        };
+        if !toc_on_right
+            && let Some(toc_panel) = toc_inline_panel.take()
+            && let Some(handle) = toc_resize_handle.take()
+        {
+            center_row = center_row.child(toc_panel).child(handle);
         }
 
         let mut editor_pane = div().relative().flex_1().min_w_0().h_full();
@@ -3750,10 +4913,10 @@ impl Render for Workbench {
                     .id("toc-float-zone")
                     .absolute()
                     .top(px(10.0))
-                    .left(px(12.0))
+                    .when(toc_on_right, |d| d.right(px(16.0)).items_end())
+                    .when(!toc_on_right, |d| d.left(px(12.0)).items_start())
                     .flex()
                     .flex_col()
-                    .items_start()
                     .gap(px(6.0))
                     .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
                         if wb.toc_hover != *hovered {
@@ -3791,10 +4954,11 @@ impl Render for Workbench {
                             ),
                     )
                     .when(show_card, |d| {
+                        let peek_w = toc_w.max(264.0).min((canvas_w - 32.0).max(240.0));
                         d.child(
                             div()
                                 .id("toc-peek-card")
-                                .w(px(264.0))
+                                .w(px(peek_w))
                                 .max_h(px(card_max_h))
                                 .rounded(px(12.0))
                                 .bg(rgb(fp.paper))
@@ -3819,6 +4983,21 @@ impl Render for Workbench {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(fp.muted))
                                                 .child(tr(lang, "toc.title")),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                "toc-peek-switch-side",
+                                                side_switch_icon,
+                                                side_switch_tip.clone(),
+                                                fp,
+                                            )
+                                            .compact()
+                                            .quiet()
+                                            .on_click(
+                                                cx.listener(move |wb, _, _, cx| {
+                                                    wb.set_toc_position(next_toc_pos, cx);
+                                                }),
+                                            ),
                                         ),
                                 )
                                 .child(self.render_toc_tree(
@@ -3835,6 +5014,7 @@ impl Render for Workbench {
 
         if self.find.open {
             let ent = cx.entity();
+            let ent_toggle = ent.clone();
             let ent_w = ent.clone();
             let ent_r = ent.clone();
             let ent_s = ent.clone();
@@ -3843,14 +5023,27 @@ impl Render for Workbench {
             let ent_r1 = ent.clone();
             let ent_ra = ent.clone();
             let ent_cl = ent.clone();
-            editor_pane = editor_pane.child(div().absolute().top(px(10.0)).right(px(16.0)).child(
-                render_find_bar(
+            // Reserve real layout space so first-line matches stay visible at any width.
+            let find_row = div()
+                .flex()
+                .flex_shrink_0()
+                .justify_end()
+                .px(px(8.0))
+                .py(px(6.0))
+                .child(render_find_bar(
                     &self.find,
                     lang,
                     pal,
                     read_only,
                     &self.find_query_input,
                     &self.find_replace_input,
+                    Rc::new(move |w, cx| {
+                        ent_toggle.update(cx, |wb, cx| {
+                            wb.find.show_replace = !wb.find.show_replace;
+                            Self::focus_input(&wb.find_query_input, w, cx);
+                            cx.notify();
+                        });
+                    }),
                     Rc::new(move |_, cx| {
                         ent.update(cx, |wb, cx| {
                             wb.find.options.case_sensitive = !wb.find.options.case_sensitive;
@@ -3908,11 +5101,24 @@ impl Render for Workbench {
                             cx.notify();
                         });
                     }),
-                ),
-            ));
+                ));
+            editor_pane = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(find_row)
+                .child(editor_pane.min_h_0());
         }
 
         center_row = center_row.child(editor_pane);
+        if let Some(handle) = toc_resize_handle {
+            center_row = center_row.child(handle);
+        }
+        if let Some(toc_panel) = toc_inline_panel {
+            center_row = center_row.child(toc_panel);
+        }
 
         // Right-pane 34px bottom bar
         let source_active = active_mode == ViewMode::Source;
@@ -3944,12 +5150,21 @@ impl Render for Workbench {
                 doc_stats.read_minutes
             )
         };
+        let retry_backup = active_dirty
+            && !active_tab_ref.is_some_and(|t| t.conflict)
+            && self.recovery.as_ref().is_some_and(|r| r.failed);
         let status_notice: Option<(String, u32)> = if active_tab_ref.is_some_and(|t| t.conflict) {
             Some((tr(lang, "status.conflict"), pal.danger))
+        } else if retry_backup {
+            Some((tr(lang, "status.backup_failed"), pal.danger))
         } else if read_only {
             Some((tr(lang, "status.readonly"), pal.muted))
         } else if active_dirty {
-            let lbl = if active_tab_ref.is_some_and(|t| t.recovered) {
+            let lbl = if active_tab_ref.is_some_and(|t| {
+                self.recovery.as_ref().is_some_and(|r| {
+                    r.backed_up(t.id, t.writer.read(cx).editor.document.revision())
+                })
+            }) {
                 tr(lang, "status.backed_up")
             } else {
                 tr(lang, "status.unsaved")
@@ -4094,9 +5309,75 @@ impl Render for Workbench {
         }
 
         let mut footer_right = div().flex().items_center().gap(px(6.0));
+        let update_pill: Option<(String, u32, IconName)> = match &self.update_state {
+            UpdateState::Available(r) => Some((
+                tr_name(lang, "update.status_pill_available", &r.version.to_string()),
+                pal.accent,
+                IconName::ArrowDown,
+            )),
+            UpdateState::Downloading { progress, .. } => {
+                let (dl, tot) = progress.snapshot();
+                let pct = if tot > 0 {
+                    format!(
+                        "{}%",
+                        ((dl as f32 / tot as f32).clamp(0.0, 1.0) * 100.0).round() as u32
+                    )
+                } else {
+                    format_bytes(dl)
+                };
+                Some((
+                    tr_name(lang, "update.status_pill_downloading", &pct),
+                    pal.accent,
+                    IconName::ArrowDown,
+                ))
+            }
+            UpdateState::ReadyToInstall(s) => Some((
+                tr_name(
+                    lang,
+                    "update.status_pill_ready",
+                    &s.release.version.to_string(),
+                ),
+                pal.success,
+                IconName::CircleCheck,
+            )),
+            _ => None,
+        };
+        if let Some((pill_lbl, pill_color, pill_icon)) = update_pill {
+            footer_right = footer_right.child(
+                Button::new("ft-update-pill")
+                    .ghost()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(999.0))
+                    .cursor_pointer()
+                    .bg(Palette::hsla_alpha(pill_color, 0.14))
+                    .text_color(Palette::hsla(pill_color))
+                    .tooltip(tr(lang, "update.dialog_title"))
+                    .on_click(cx.listener(|wb, _, _, cx| {
+                        wb.overlay = OverlayKind::UpdateDialog;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(ft_sz - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(ui_icon(pill_icon, 12.0, pill_color))
+                            .child(pill_lbl),
+                    ),
+            );
+        }
         if let Some((lbl, dot)) = status_notice {
             footer_right = footer_right.child(
                 div()
+                    .id("backup-status")
+                    .when(retry_backup, |d| {
+                        d.cursor_pointer().on_click(cx.listener(|wb, _, _, cx| {
+                            wb.enqueue_checkpoint(cx);
+                        }))
+                    })
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -4184,12 +5465,12 @@ impl Render for Workbench {
                     .tooltip(word_tooltip)
                     .child(div().text_size(px(ft_sz)).child(word_label)),
             );
-        if source_active && !read_only {
+        if let Some((line, col)) = line_col {
             footer_right = footer_right.child(
                 div()
                     .text_size(px(ft_sz))
                     .text_color(Palette::hsla(pal.muted))
-                    .child(format!("Ln {}, Col {}", line_col.0, line_col.1)),
+                    .child(format!("Ln {line}, Col {col}")),
             );
         }
 
@@ -4228,7 +5509,7 @@ impl Render for Workbench {
                 self.focus_tab(self.active_tab, window, cx);
             }
         }
-        if entered_non_palette_modal {
+        if entered_non_palette_modal && self.overlay != OverlayKind::LinkDialog {
             window.focus(&self.wb_focus, cx);
         }
         self.modal_was_palette = is_palette;
@@ -4383,7 +5664,9 @@ impl Render for Workbench {
                 window.focus(&wb.wb_focus, cx);
             }))
             .on_action(cx.listener(|wb, _: &super::Dismiss, window, cx| {
-                if step_escape_overlay(
+                if wb.toc_resizing.is_some() {
+                    wb.finish_toc_resize(cx);
+                } else if step_escape_overlay(
                     &mut wb.overlay,
                     &mut wb.recording_shortcut_id,
                     &mut wb.open_font_picker,
@@ -4440,6 +5723,45 @@ impl Render for Workbench {
                     .child(status_bar),
             );
 
+        if self.toc_resizing.is_some() {
+            root = root.child(
+                div()
+                    .id("toc-resize-capture")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .cursor_col_resize()
+                    .on_mouse_move(cx.listener(move |wb, ev: &MouseMoveEvent, _, cx| {
+                        let Some(drag) = wb.toc_resizing else {
+                            return;
+                        };
+                        if !wide_toc_open || ev.pressed_button != Some(MouseButton::Left) {
+                            wb.finish_toc_resize(cx);
+                            return;
+                        }
+                        let cur_x = f32::from(ev.position.x);
+                        let delta = if drag.on_right {
+                            drag.start_x - cur_x
+                        } else {
+                            cur_x - drag.start_x
+                        };
+                        let next_w = clamp_toc_width(drag.start_width + delta, canvas_w);
+                        if (wb.prefs.toc_width - next_w).abs() >= 0.5 {
+                            wb.prefs.toc_width = next_w;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|wb, _, _, cx| wb.finish_toc_resize(cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|wb, _, _, cx| wb.finish_toc_resize(cx)),
+                    ),
+            );
+        }
+
         // Overlays & Modals
         root = match self.overlay.clone() {
             OverlayKind::None => root,
@@ -4452,14 +5774,21 @@ impl Render for Workbench {
                 } else {
                     (false, false)
                 };
-                let left = f32::from(pos.x).clamp(8.0, 1200.0);
-                let top = f32::from(pos.y).clamp(48.0, 820.0);
-                let mut menu = UiMenu::new("editor-context-menu", pal);
+                let rows = match (read_only, has_sel) {
+                    (true, false) => 1,
+                    (true, true) => 2,
+                    (false, false) => 4,
+                    (false, true) => 6,
+                };
+                let height = 28.0 + rows as f32 * 40.0;
+                let left = menu_origin(pos.x.into(), vp_w, 230.0);
+                let top = menu_origin(pos.y.into(), vp_h, height);
+                let mut menu = UiMenu::new("editor-context-menu", pal).max_height(vp_h - top - 8.0);
                 if has_sel && !read_only {
                     let ent_c = ent.clone();
                     menu = menu.item(
                         UiMenuRow::new("ctx-cut", if english { "Cut" } else { "剪切" }, pal)
-                            .shortcut(self.format_shortcut_hint("cut"))
+                            .shortcut("Ctrl+X")
                             .on_click(move |w, cx| {
                                 ent_c.update(cx, |wb, cx| {
                                     wb.overlay = OverlayKind::None;
@@ -4697,14 +6026,14 @@ impl Render for Workbench {
                             .separator()
                             .item(
                                 UiMenuRow::new("fm-find", tr(lang, "chrome.search_tooltip"), pal)
-                                    .shortcut(self.format_shortcut_hint("find_replace"))
+                                    .shortcut(self.format_shortcut_hint("open_replace"))
                                     .icon(IconName::Search)
                                     .on_click({
                                         let ent = cx.entity();
                                         move |w, cx| {
                                             ent.update(cx, |wb, cx| {
                                                 wb.overlay = OverlayKind::None;
-                                                wb.open_find(false, w, cx);
+                                                wb.open_find(true, w, cx);
                                             });
                                         }
                                     }),
@@ -4748,6 +6077,39 @@ impl Render for Workbench {
                                     }),
                             )
                             .item(
+                                UiMenuRow::new(
+                                    "fm-updates",
+                                    match &self.update_state {
+                                        UpdateState::Available(r) => tr_name(
+                                            lang,
+                                            "update.menu_available",
+                                            &r.version.to_string(),
+                                        ),
+                                        UpdateState::ReadyToInstall(s) => tr_name(
+                                            lang,
+                                            "update.menu_ready",
+                                            &s.release.version.to_string(),
+                                        ),
+                                        _ => tr(lang, "menu.check_updates"),
+                                    },
+                                    pal,
+                                )
+                                .icon(match &self.update_state {
+                                    UpdateState::Available(_)
+                                    | UpdateState::Downloading { .. }
+                                    | UpdateState::ReadyToInstall(_) => IconName::ArrowDown,
+                                    _ => IconName::Info,
+                                })
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |_, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.start_update_check(true, false, cx);
+                                        });
+                                    }
+                                }),
+                            )
+                            .item(
                                 UiMenuRow::new("fm-settings", tr(lang, "menu.settings"), pal)
                                     .shortcut(self.format_shortcut_hint("settings"))
                                     .icon(IconName::Settings)
@@ -4779,7 +6141,10 @@ impl Render for Workbench {
                 )
             }
             OverlayKind::TabListMenu => {
-                let mut menu = UiMenu::new("tab-list-menu", pal).width(260.0);
+                let mut menu = UiMenu::new("tab-list-menu", pal)
+                    .width(260.0)
+                    .track_scroll(&self.tab_menu_scroll)
+                    .max_height((vp_h - 56.0).max(80.0));
                 for (idx, summary) in open_tabs.iter().enumerate() {
                     let ent = cx.entity();
                     let label = if summary.dirty {
@@ -5085,6 +6450,8 @@ impl Render for Workbench {
                 let ent7 = cx.entity();
                 let ent8 = cx.entity();
                 let ent9 = cx.entity();
+                let ent10 = cx.entity();
+                let ent11 = cx.entity();
                 if self.preview {
                     self.cached_custom_themes.clear();
                     self.cached_custom_themes_dark = Some(pal.dark);
@@ -5131,6 +6498,8 @@ impl Render for Workbench {
                         font_picker_scroll: &self.font_picker_scroll,
                         assets_input: &self.set_assets_input,
                         scroll_handle: &self.settings_scroll,
+                        update_state: &self.update_state,
+                        install_kind: self.install_kind,
                     },
                     SettingsDialogCallbacks {
                         on_switch_tab: Rc::new(move |t, w, cx| {
@@ -5288,6 +6657,17 @@ impl Render for Workbench {
                                 cx.reveal_path(&dir);
                             });
                         }),
+                        on_check_updates: Rc::new(move |_, cx| {
+                            ent10.update(cx, |wb, cx| {
+                                wb.start_update_check(true, true, cx);
+                            });
+                        }),
+                        on_open_update_dialog: Rc::new(move |_, cx| {
+                            ent11.update(cx, |wb, cx| {
+                                wb.overlay = OverlayKind::UpdateDialog;
+                                cx.notify();
+                            });
+                        }),
                         on_close: Rc::new(move |w, cx| {
                             ent6.update(cx, |wb, cx| {
                                 wb.overlay = OverlayKind::None;
@@ -5324,7 +6704,6 @@ impl Render for Workbench {
                     Rc::new(move |fmt, _, cx| {
                         ent.update(cx, |wb, cx| {
                             wb.export.format = fmt;
-                            wb.export.error = None;
                             cx.notify();
                         });
                     }),
@@ -5635,11 +7014,12 @@ impl Render for Workbench {
                 );
                 root.child(dlg)
             }
-            OverlayKind::CloseConfirm { tab_idx } => {
+            OverlayKind::CloseConfirm { tab_id } => {
                 let name = self
                     .tabs
-                    .get(tab_idx)
-                    .map_or_else(|| "Document".into(), |t| t.title.clone());
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map_or_else(|| "Document".into(), |t| t.document_identity(cx));
                 let ent_d = cx.entity();
                 root.child(
                     UiDialog::new("close-confirm", tr(lang, "dialogs.close_title"), pal)
@@ -5668,7 +7048,11 @@ impl Render for Workbench {
                             UiButton::new("cc-discard", tr(lang, "dialogs.discard"), pal)
                                 .tone(ButtonTone::Danger)
                                 .on_click(cx.listener(move |wb, _, window, cx| {
-                                    wb.force_close_tab(tab_idx, window, cx);
+                                    wb.overlay = OverlayKind::None;
+                                    if let Some(idx) = wb.tab_index(tab_id) {
+                                        wb.force_close_tab(idx, window, cx);
+                                    }
+                                    cx.notify();
                                 })),
                         )
                         .footer_action(
@@ -5676,20 +7060,7 @@ impl Render for Workbench {
                                 .tone(ButtonTone::Primary)
                                 .on_click(cx.listener(move |wb, _, window, cx| {
                                     wb.overlay = OverlayKind::None;
-                                    if let Some(tab) = wb.tabs.get(tab_idx) {
-                                        let tab_id = tab.id;
-                                        if tab.path.is_none() {
-                                            wb.close_after_save = Some(PendingClose::Tab(tab_id));
-                                        }
-                                        wb.save_tab_at(tab_idx, false, window, cx);
-                                        if wb
-                                            .tabs
-                                            .get(tab_idx)
-                                            .is_some_and(|t| t.id == tab_id && !t.is_dirty(cx))
-                                        {
-                                            wb.force_close_tab(tab_idx, window, cx);
-                                        }
-                                    }
+                                    wb.save_and_close(tab_id, window, cx);
                                 })),
                         ),
                 )
@@ -5710,7 +7081,19 @@ impl Render for Workbench {
                             div()
                                 .text_size(px(13.5))
                                 .text_color(Palette::hsla(pal.muted))
-                                .child(tr_count(lang, "dialogs.exit_message", count)),
+                                .child(if count == 0 {
+                                    tr(lang, "dialogs.session_only_failed")
+                                } else {
+                                    tr_count(
+                                        lang,
+                                        if self.recovery.is_some() {
+                                            "dialogs.exit_message"
+                                        } else {
+                                            "dialogs.no_recovery"
+                                        },
+                                        count,
+                                    )
+                                }),
                         )
                         .footer_action(
                             UiButton::new("ex-cancel", tr(lang, "dialogs.cancel"), pal)
@@ -5721,65 +7104,91 @@ impl Render for Workbench {
                                 })),
                         )
                         .footer_action(
-                            UiButton::new("ex-discard", tr(lang, "dialogs.discard"), pal)
-                                .tone(ButtonTone::Danger)
-                                .on_click(cx.listener(|wb, _, _, cx| {
-                                    wb.force_quit_confirmed = true;
-                                    wb.recovery.clear_sync();
-                                    cx.quit();
-                                })),
-                        )
-                        .footer_action(
-                            UiButton::new("ex-keep", tr(lang, "dialogs.keep_drafts"), pal)
-                                .tone(ButtonTone::Secondary)
-                                .on_click(cx.listener(|wb, _, _, cx| {
-                                    wb.force_quit_confirmed = true;
-                                    wb.recovery.flush_sync(wb.build_recovery_journal(cx));
-                                    cx.quit();
-                                })),
-                        )
-                        .footer_action(
-                            UiButton::new("ex-save-all", tr(lang, "dialogs.save_all_exit"), pal)
-                                .tone(ButtonTone::Primary)
-                                .on_click(cx.listener(|wb, _, window, cx| {
-                                    for i in 0..wb.tabs.len() {
-                                        if wb.tabs[i].path.is_some() && wb.tabs[i].is_dirty(cx) {
-                                            wb.save_tab_at(i, false, window, cx);
-                                        }
+                            UiButton::new(
+                                "ex-discard",
+                                tr(
+                                    lang,
+                                    if count == 0 {
+                                        "dialogs.exit_without_session"
+                                    } else {
+                                        "dialogs.discard"
+                                    },
+                                ),
+                                pal,
+                            )
+                            .tone(ButtonTone::Danger)
+                            .on_click(cx.listener(
+                                move |wb, _, _, cx| {
+                                    if count == 0 && wb.tabs.iter().any(|tab| tab.is_dirty(cx)) {
+                                        wb.request_quit(cx);
+                                        return;
                                     }
-                                    if wb.tabs.iter().any(|t| t.is_dirty(cx)) {
-                                        if !matches!(wb.overlay, OverlayKind::ConflictDialog { .. }) {
-                                            wb.overlay = OverlayKind::None;
-                                        }
-                                        wb.show_toast(
-                                            FeedbackTone::Warning,
-                                            if wb.prefs.language.is_english() {
-                                                "Untitled or conflicted documents must be saved manually"
-                                            } else {
-                                                "部分未命名或冲突文档需先手动保存"
-                                            },
-                                            cx,
-                                        );
+                                    if count > 0 {
+                                        wb.discard_and_quit(cx);
                                     } else {
                                         wb.force_quit_confirmed = true;
-                                        wb.recovery.flush_sync(wb.build_recovery_journal(cx));
                                         cx.quit();
                                     }
-                                })),
+                                },
+                            )),
+                        )
+                        .when(self.recovery.is_some() && count > 0, |dlg| {
+                            dlg.footer_action(
+                                UiButton::new("ex-keep", tr(lang, "dialogs.keep_drafts"), pal)
+                                    .tone(ButtonTone::Secondary)
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.quit_with_session(cx);
+                                    })),
+                            )
+                        })
+                        .footer_action(
+                            UiButton::new(
+                                "ex-save-all",
+                                tr(
+                                    lang,
+                                    if count == 0 {
+                                        "dialogs.retry"
+                                    } else {
+                                        "dialogs.save_all_exit"
+                                    },
+                                ),
+                                pal,
+                            )
+                            .tone(ButtonTone::Primary)
+                            .on_click(cx.listener(
+                                |wb, _, window, cx| {
+                                    wb.save_dirty_tabs(AfterSave::Exit, window, cx);
+                                },
+                            )),
                         ),
                 )
             }
-            OverlayKind::ConflictDialog { tab_idx } => {
+            OverlayKind::ConflictDialog { tab_id, pending } => {
                 let ent_d = cx.entity();
+                let path = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .map(|tab| tab.document_identity(cx))
+                    .unwrap_or_default();
+                let after_reload = pending.clone();
                 root.child(
                     UiDialog::new("conflict-dlg", tr(lang, "dialogs.conflict_title"), pal)
-                        .width(440.0)
+                        .width(540.0)
                         .on_dismiss(move |_, cx| {
                             ent_d.update(cx, |wb, cx| {
                                 wb.overlay = OverlayKind::None;
                                 cx.notify();
                             });
                         })
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::hsla(pal.ink))
+                                .child(path),
+                        )
                         .child(UiInlineNotice::new(
                             FeedbackTone::Warning,
                             tr(lang, "dialogs.conflict_message"),
@@ -5796,8 +7205,12 @@ impl Render for Workbench {
                         .footer_action(
                             UiButton::new("cf-reload", tr(lang, "dialogs.reload_disk"), pal)
                                 .tone(ButtonTone::Secondary)
-                                .on_click(cx.listener(move |wb, _, _, cx| {
-                                    wb.reload_tab_from_disk(tab_idx, cx);
+                                .on_click(cx.listener(move |wb, _, window, cx| {
+                                    if let Some(idx) = wb.tab_index(tab_id)
+                                        && wb.reload_tab_from_disk(idx, cx)
+                                    {
+                                        wb.process_saves(after_reload.clone(), window, cx);
+                                    }
                                 })),
                         )
                         .footer_action(
@@ -5805,11 +7218,12 @@ impl Render for Workbench {
                                 .tone(ButtonTone::Primary)
                                 .on_click(cx.listener(move |wb, _, window, cx| {
                                     wb.overlay = OverlayKind::None;
-                                    wb.save_tab_at(tab_idx, true, window, cx);
+                                    wb.prompt_save_as(tab_id, pending.clone(), window, cx);
                                 })),
                         ),
                 )
             }
+            OverlayKind::UpdateDialog => root.child(self.render_update_dialog(pal, vp_h, cx)),
         };
 
         if let Some((tone, msg, _)) = &self.toast {
@@ -5834,6 +7248,60 @@ mod tests {
     };
     use crate::prose_engine::ProseEngine;
     use std::path::Path;
+
+    #[test]
+    fn dirty_comparison_follows_edits_undo_and_new_saved_baselines() {
+        let mut doc = crate::mv_core::document::Document::new("one");
+        let mut saved = super::SavedText::new("one".into());
+        assert!(!saved.differs_from(&doc));
+        doc.replace(0..3, "two").unwrap();
+        assert!(saved.differs_from(&doc));
+        assert!(saved.differs_from(&doc));
+        assert!(doc.undo());
+        assert!(!saved.differs_from(&doc));
+        assert!(doc.redo());
+        assert!(saved.differs_from(&doc));
+        saved = super::SavedText::new("two".into());
+        assert!(!saved.differs_from(&doc));
+        assert!(doc.undo());
+        assert!(saved.differs_from(&doc));
+    }
+
+    #[test]
+    fn selected_or_next_match_handles_adjacent_reverse_and_wraparound() {
+        let matches = [1..4, 4..7, 10..13];
+        for (selection, head, expected) in [
+            (1..4, 4, 0),
+            (4..7, 4, 1),
+            (4..4, 4, 1),
+            (5..5, 5, 2),
+            (11..11, 11, 0),
+            (10..13, 13, 2),
+        ] {
+            assert_eq!(
+                super::selected_or_next_match(&matches, selection, head),
+                Some(expected)
+            );
+        }
+        assert_eq!(super::selected_or_next_match(&[], 0..0, 0), None);
+    }
+
+    #[test]
+    fn refreshing_a_visual_search_keeps_the_selected_result() {
+        let mut prose = ProseEngine::from_markdown("foo foo");
+        let found = prose
+            .find_visual_matches(&Default::default(), false, "foo")
+            .unwrap();
+        let revision = prose.revision();
+        assert!(prose.set_text_selection(found[1].start, found[1].end));
+        assert_eq!(prose.revision(), revision);
+        let sel = prose.selection();
+        let index =
+            super::selected_or_next_match(&found, sel.from()..sel.to(), sel.head()).unwrap();
+        assert_eq!(index, 1);
+        assert!(prose.replace_visual_matches(std::slice::from_ref(&found[index]), "X"));
+        assert_eq!(prose.to_markdown().trim(), "foo X");
+    }
 
     #[test]
     fn step_escape_overlay_dismisses_nested_settings_and_modals() {
@@ -5867,6 +7335,7 @@ mod tests {
             OverlayKind::Export,
             OverlayKind::CommandPalette,
             OverlayKind::FileMenu,
+            OverlayKind::UpdateDialog,
         ] {
             let mut ov = kind;
             let mut r = None;
@@ -5895,6 +7364,37 @@ mod tests {
     }
 
     #[test]
+    fn local_paths_decode_after_splitting_the_heading_and_query() {
+        let (path, fragment) = super::local_link_target("my%20docs/a%23b.md?view=1#%E7%AB%A0");
+        assert_eq!(path, Path::new("my docs/a#b.md"));
+        assert_eq!(fragment, Some("%E7%AB%A0"));
+        assert_eq!(super::local_link_target("a+b.md#"), ("a+b.md".into(), None));
+    }
+
+    #[test]
+    fn menus_fit_near_either_edge_of_the_minimum_window() {
+        for (viewport, size) in [(760.0, 230.0), (520.0, 388.0)] {
+            for anchor in [0.0, 20.0, 104.0, viewport - 1.0] {
+                let origin = super::menu_origin(anchor, viewport, size);
+                assert!(origin >= 8.0 && origin + size <= viewport - 8.0);
+            }
+        }
+    }
+
+    #[test]
+    fn titles_distinguish_drafts_and_files_in_identically_named_folders() {
+        assert_eq!(
+            super::draft_title("草稿", ["草稿 1", "草稿 3", "欢迎"]),
+            "草稿 2"
+        );
+        let names = compute_tab_display_labels(&[
+            ("a.md".into(), Some(Path::new("a/docs/a.md"))),
+            ("a.md".into(), Some(Path::new("b/docs/a.md"))),
+        ]);
+        assert_ne!(names[0], names[1]);
+    }
+
+    #[test]
     fn compute_tab_display_labels_disambiguates_duplicate_names() {
         let p1 = Path::new(r"D:\notes\work\readme.md");
         let p2 = Path::new(r"D:\notes\personal\readme.md");
@@ -5910,6 +7410,20 @@ mod tests {
         assert_eq!(labels[1], "readme.md — personal");
         assert_eq!(labels[2], "todo.md");
         assert_eq!(labels[3], "未命名文档");
+    }
+
+    #[test]
+    fn clamp_toc_width_protects_editor_and_bounds() {
+        use crate::preferences::{DEFAULT_TOC_WIDTH, MAX_TOC_WIDTH, MIN_TOC_WIDTH};
+
+        assert!(
+            (super::clamp_toc_width(DEFAULT_TOC_WIDTH, 1220.0) - DEFAULT_TOC_WIDTH).abs() < 0.01
+        );
+        assert!((super::clamp_toc_width(80.0, 1220.0) - MIN_TOC_WIDTH).abs() < 0.01);
+        assert!((super::clamp_toc_width(900.0, 1220.0) - MAX_TOC_WIDTH).abs() < 0.01);
+        // Tight wide canvas (1040 - 480 = 560 -> capped at MAX_TOC_WIDTH; 700 - 480 = 220)
+        assert!((super::clamp_toc_width(350.0, 700.0) - 220.0).abs() < 0.01);
+        assert!((super::clamp_toc_width(f32::NAN, 1220.0) - DEFAULT_TOC_WIDTH).abs() < 0.01);
     }
 
     #[test]

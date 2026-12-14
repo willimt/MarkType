@@ -1,4 +1,4 @@
-//! Floating Find & Replace bar over canonical Markdown source.
+//! Find & Replace over the current source or visual document.
 
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::{
@@ -20,9 +20,36 @@ pub(crate) struct FindState {
     pub replacement: String,
     pub options: SearchOptions,
     pub scope: Option<(u64, bool, Range<usize>)>,
+    /// Tab id, canvas kind and document revision used to compute the ranges.
+    pub match_version: Option<(usize, bool, u64)>,
     pub matches: Vec<Range<usize>>,
     pub active_match: Option<usize>,
     pub regex_error: Option<String>,
+}
+
+impl FindState {
+    /// Replacements are entirely inside the scope. The unchanged suffix has
+    /// the same length in source bytes or in visual document positions.
+    pub fn after_replace(&mut self, before: usize, after: usize, revision: u64) {
+        if let Some((rev, _, range)) = &mut self.scope {
+            let Some(end) = before
+                .checked_sub(range.end)
+                .and_then(|suffix| after.checked_sub(suffix))
+            else {
+                return; // Keep the stale revision so the search fails closed.
+            };
+            if end >= range.start {
+                range.end = end;
+                *rev = revision;
+            }
+        }
+    }
+
+    pub fn stale_scope(&self, prose: bool, revision: u64, extent: usize) -> bool {
+        self.scope.as_ref().is_some_and(|(rev, visual, range)| {
+            *visual != prose || *rev != revision || range.end > extent
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -33,6 +60,7 @@ pub(crate) fn render_find_bar(
     read_only: bool,
     query_input: &Entity<InputState>,
     replace_input: &Entity<InputState>,
+    on_toggle_replace: UiCb,
     on_toggle_case: UiCb,
     on_toggle_word: UiCb,
     on_toggle_regex: UiCb,
@@ -55,8 +83,9 @@ pub(crate) fn render_find_bar(
     div()
         .id("find-bar")
         .occlude()
-        .w(px(480.0))
-        .p(px(12.0))
+        .w_full()
+        .max_w(px(600.0))
+        .p(px(8.0))
         .rounded(px(12.0))
         .bg(Palette::hsla(palette.paper))
         .border_1()
@@ -74,7 +103,25 @@ pub(crate) fn render_find_bar(
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .child(div().flex_1().child(UiTextField::new(query_input).small()))
+                .when(!read_only, |row| {
+                    row.child(
+                        UiButton::new("find-toggle-replace", tr(lang, "find.replace"), palette)
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Ghost)
+                            .icon(if state.show_replace {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .on_click(move |_, w, cx| on_toggle_replace(w, cx)),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(UiTextField::new(query_input).small()),
+                )
                 .child(
                     div()
                         .min_w(px(52.0))
@@ -144,6 +191,13 @@ pub(crate) fn render_find_bar(
                         .on_click(move |_, w, cx| on_close(w, cx)),
                 ),
         )
+        .when(state.show_replace && read_only, |d| {
+            d.child(UiInlineNotice::new(
+                FeedbackTone::Info,
+                tr(lang, "find.read_only"),
+                palette,
+            ))
+        })
         .when(state.show_replace && !read_only, |d| {
             d.child(
                 div()
@@ -178,4 +232,58 @@ pub(crate) fn render_find_bar(
                 palette,
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{compile_pattern, find_matches, replace_scoped_text};
+
+    #[test]
+    fn replacing_one_then_all_never_touches_the_suffix() {
+        let original = "foo\r\nfoo foo";
+        for replacement in ["1", "", "中文🙂"] {
+            let mut state = FindState {
+                scope: Some((1, false, 0..8)),
+                ..Default::default()
+            };
+            let edited = original.replacen("foo", replacement, 1);
+            state.after_replace(original.len(), edited.len(), 2);
+            let range = &state.scope.as_ref().unwrap().2;
+            assert!(!state.stale_scope(false, 2, edited.len()));
+            assert_eq!(
+                find_matches(&edited, "foo", Default::default(), Some(range))
+                    .matches
+                    .len(),
+                1
+            );
+            let regex = compile_pattern(
+                "(foo)",
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (out, _, count) =
+                replace_scoped_text(&edited, &regex, "[$1]", true, Some(range)).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(out, format!("{replacement}\r\n[foo] foo"));
+            state.after_replace(edited.len(), out.len(), 3);
+            assert_eq!(&out[state.scope.unwrap().2.end..], " foo");
+        }
+    }
+
+    #[test]
+    fn visual_scope_survives_deletion_but_not_unknown_changes() {
+        let mut state = FindState {
+            scope: Some((1, true, 2..5)),
+            ..Default::default()
+        };
+        state.after_replace(9, 6, 2);
+        assert_eq!(state.scope, Some((2, true, 2..2)));
+        assert!(state.stale_scope(false, 2, 6));
+        assert!(state.stale_scope(true, 3, 6));
+        assert!(!state.stale_scope(true, 2, 6));
+    }
 }

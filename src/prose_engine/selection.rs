@@ -8,6 +8,21 @@ use crate::rich_editor::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Map successive non-overlapping byte matches without rescanning text.
+fn visual_offsets(
+    text: &str,
+    start: usize,
+) -> impl FnMut(regex::Match<'_>) -> std::ops::Range<usize> {
+    let (mut byte, mut pos) = (0, start);
+    move |m| {
+        let from = pos + utf16_len(&text[byte..m.start()]);
+        let to = from + utf16_len(m.as_str());
+        byte = m.end();
+        pos = to;
+        from..to
+    }
+}
+
 impl ProseEngine {
     /// Set a text selection between two ProseMirror document positions.
     /// Keeps character-level [`TextSelection`] even across table cells so
@@ -497,60 +512,20 @@ impl ProseEngine {
         self.set_text_selection(rpos.start(rpos.depth), rpos.end(rpos.depth))
     }
 
-    /// Select the first occurrence of `needle` inside the document (used by search jump).
+    /// Select the zero-based occurrence of `needle` used by a source search jump.
     pub fn select_text_match(&mut self, needle: &str, occurrence: usize) -> bool {
-        if needle.is_empty() {
+        let opts = crate::search::SearchOptions {
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let Ok(ranges) = self.find_visual_matches(&opts, false, needle) else {
             return false;
-        }
-        let doc = self.state.doc().clone();
-        let mut seen = 0usize;
-        let mut found: Option<(usize, usize)> = None;
-        fn scan(
-            node: &Node,
-            base: usize,
-            needle: &str,
-            occurrence: usize,
-            seen: &mut usize,
-            found: &mut Option<(usize, usize)>,
-        ) {
-            if found.is_some() {
-                return;
-            }
-            if node.is_textblock() {
-                let text = node.text_content();
-                let mut offset = 0usize;
-                while let Some(rel) = text[offset..].find(needle) {
-                    let b_start = offset + rel;
-                    let b_end = b_start + needle.len();
-                    if *seen == occurrence {
-                        *found = Some((
-                            base + text_byte_to_pm_offset(node, b_start),
-                            base + text_byte_to_pm_offset(node, b_end),
-                        ));
-                        return;
-                    }
-                    *seen += 1;
-                    offset = b_start + needle.chars().next().map_or(1, char::len_utf8);
-                }
-                return;
-            }
-            let mut pos = base;
-            for i in 0..node.child_count() {
-                let child = node.child(i);
-                scan(child, pos + 1, needle, occurrence, seen, found);
-                if found.is_some() {
-                    return;
-                }
-                pos += child.node_size();
-            }
-        }
-        scan(&doc, 0, needle, occurrence, &mut seen, &mut found);
-        if let Some((from, to)) = found {
-            self.set_text_selection(from, to)
-        } else {
-            false
-        }
+        };
+        ranges
+            .get(occurrence)
+            .is_some_and(|range| self.set_text_selection(range.start, range.end))
     }
+
     /// Visual WYSIWYG search across every rendered textblock in the ProseMirror tree.
     /// Matches against visible text (never hidden link URLs or Markdown escape backslashes)
     /// and returns exact ProseMirror UTF-16 document ranges.
@@ -583,73 +558,107 @@ impl ProseEngine {
         let re = crate::search::compile_pattern(query, opts.clone())?;
 
         let mut results = Vec::new();
+        self.for_each_visual_text(sel_scope.as_ref(), &mut |text, start| {
+            let mut offsets = visual_offsets(text, start);
+            for m in re.find_iter(text).filter(|m| !m.is_empty()) {
+                let range = offsets(m);
+                if sel_scope
+                    .as_ref()
+                    .is_none_or(|scope| range.start >= scope.start && range.end <= scope.end)
+                {
+                    results.push(range);
+                }
+            }
+        });
+        Ok(results)
+    }
+
+    /// Re-evaluate captures in the original text so anchors and word
+    /// boundaries keep their meaning. Reject stale or partial matches.
+    pub fn expand_visual_matches(
+        &self,
+        re: &regex::Regex,
+        ranges: &[std::ops::Range<usize>],
+        replacement: &str,
+    ) -> Option<Vec<String>> {
+        let mut expanded = Vec::with_capacity(ranges.len());
+        let scope = ranges
+            .first()
+            .zip(ranges.last())
+            .map(|(first, last)| first.start..last.end);
+        self.for_each_visual_text(scope.as_ref(), &mut |text, start| {
+            let mut offsets = visual_offsets(text, start);
+            for captures in re.captures_iter(text) {
+                let m = captures.get(0).expect("full regex match");
+                if !m.is_empty() && ranges.get(expanded.len()) == Some(&offsets(m)) {
+                    let mut value = String::new();
+                    captures.expand(replacement, &mut value);
+                    expanded.push(value);
+                }
+            }
+        });
+        (expanded.len() == ranges.len()).then_some(expanded)
+    }
+
+    pub(crate) fn for_each_visual_text(
+        &self,
+        scope: Option<&std::ops::Range<usize>>,
+        scan: &mut dyn FnMut(&str, usize),
+    ) {
         fn walk(
             node: &Node,
             content_start: usize,
-            re: &regex::Regex,
-            sel_scope: Option<&std::ops::Range<usize>>,
-            out: &mut Vec<std::ops::Range<usize>>,
+            scope: Option<&std::ops::Range<usize>>,
+            text: &mut String,
+            scan: &mut dyn FnMut(&str, usize),
         ) {
             if node.is_textblock() {
-                let mut text = String::new();
-                let mut byte_to_pm: Vec<(usize, usize)> = Vec::new();
+                if node.child_count() == 1
+                    && let Some(s) = node.child(0).text()
+                {
+                    scan(s, content_start);
+                    return;
+                }
+                // Text with different marks is contiguous. An inline atom has
+                // distinct positions on either side, so stop the search there.
+                text.clear();
+                let mut start = content_start;
                 let mut pm_pos = content_start;
                 for i in 0..node.child_count() {
                     let child = node.child(i);
                     if let Some(s) = child.text() {
-                        let b_start = text.len();
                         text.push_str(s);
-                        let mut u16_off = 0usize;
-                        for (rel_b, ch) in s.char_indices() {
-                            byte_to_pm.push((b_start + rel_b, pm_pos + u16_off));
-                            u16_off += ch.len_utf16();
-                        }
-                        byte_to_pm.push((text.len(), pm_pos + u16_off));
-                        pm_pos += child.node_size();
                     } else if child.ty().name() == "hardBreak" {
-                        let b_start = text.len();
                         text.push('\n');
-                        byte_to_pm.push((b_start, pm_pos));
-                        byte_to_pm.push((text.len(), pm_pos + child.node_size()));
-                        pm_pos += child.node_size();
                     } else {
-                        pm_pos += child.node_size();
+                        if !text.is_empty() {
+                            scan(text, start);
+                        }
+                        text.clear();
+                        start = pm_pos + child.node_size();
                     }
+                    pm_pos += child.node_size();
                 }
                 if !text.is_empty() {
-                    let map_byte = |b: usize| -> Option<usize> {
-                        byte_to_pm
-                            .binary_search_by_key(&b, |(k, _)| *k)
-                            .ok()
-                            .map(|idx| byte_to_pm[idx].1)
-                    };
-                    for m in re.find_iter(&text) {
-                        if m.start() < m.end()
-                            && let (Some(from), Some(to)) = (map_byte(m.start()), map_byte(m.end()))
-                            && from < to
-                        {
-                            if let Some(scope) = sel_scope
-                                && (from < scope.start || to > scope.end)
-                            {
-                                continue;
-                            }
-                            out.push(from..to);
-                        }
-                    }
+                    scan(text, start);
                 }
                 return;
             }
             let mut pos = content_start;
-            for i in 0..node.child_count() {
-                let child = node.child(i);
-                let sz = child.node_size();
-                walk(child, pos + 1, re, sel_scope, out);
-                pos += sz;
+            for child in node.content().iter() {
+                if scope.is_some_and(|s| pos >= s.end) {
+                    break;
+                }
+                let end = pos + child.node_size();
+                // Skip unrelated subtrees, but preserve complete text for
+                // anchors and word boundaries inside an intersecting block.
+                if scope.is_none_or(|s| end > s.start) {
+                    walk(child, pos + 1, scope, text, scan);
+                }
+                pos = end;
             }
         }
-
-        walk(self.state.doc(), 0, &re, sel_scope.as_ref(), &mut results);
-        Ok(results)
+        walk(self.doc(), 0, scope, &mut String::new(), scan);
     }
 
     /// Atomically replace one or more ProseMirror UTF-16 ranges with `replacement` in ONE
@@ -659,28 +668,47 @@ impl ProseEngine {
         ranges: &[std::ops::Range<usize>],
         replacement: &str,
     ) -> bool {
-        if ranges.is_empty() {
+        self.replace_visual_matches_with(ranges, |_| replacement)
+    }
+
+    /// Apply all expanded regex replacements in document order as one undo step.
+    pub fn replace_visual_matches_expanded(
+        &mut self,
+        ranges: &[std::ops::Range<usize>],
+        replacements: &[String],
+    ) -> bool {
+        ranges.len() == replacements.len()
+            && self.replace_visual_matches_with(ranges, |i| replacements[i].as_str())
+    }
+
+    fn replace_visual_matches_with<'a>(
+        &mut self,
+        ranges: &[std::ops::Range<usize>],
+        replacement: impl Fn(usize) -> &'a str,
+    ) -> bool {
+        let Some(first) = ranges.first() else {
+            return false;
+        };
+        self.cancel_preedit();
+        let doc_size = self.doc().content().size();
+        if ranges.iter().any(|r| r.is_empty() || r.end > doc_size)
+            || ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
+        {
             return false;
         }
-        self.cancel_preedit();
         self.close_history();
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Paste);
-        let mut last_end = None;
-        for range in ranges.iter().rev() {
-            let doc_size = tr.doc().content().size();
-            let lo = range.start.min(doc_size);
-            let hi = range.end.min(doc_size);
-            if lo < hi {
-                let _ = tr.insert_text(replacement, Some(lo), Some(hi));
-                last_end = Some(lo + replacement.encode_utf16().count());
+        for (i, range) in ranges.iter().enumerate().rev() {
+            let before = tr.steps.len();
+            tr.insert_text(replacement(i), Some(range.start), Some(range.end));
+            if tr.steps.len() == before {
+                return false;
             }
         }
-        if let Some(pos) = last_end {
-            let clamped = pos.min(tr.doc().content().size());
-            if let Ok(r) = tr.doc().resolve(clamped) {
-                tr.set_selection(Selection::near(&r, -1));
-            }
+        let end = first.start + utf16_len(replacement(0));
+        if let Ok(r) = tr.doc().resolve(end.min(tr.doc().content().size())) {
+            tr.set_selection(Selection::near(&r, -1));
         }
         let ok = self.apply(tr);
         if ok {

@@ -28,6 +28,8 @@ pub struct TypstExportRequest<'a> {
 pub struct TypstExportResult {
     pub output_path: PathBuf,
     pub typ_source: String,
+    /// The first warning_count entries in logs describe conversion issues.
+    pub warning_count: usize,
     pub logs: Vec<String>,
 }
 
@@ -95,7 +97,7 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
             std::process::id(),
             chrono::Local::now().timestamp_millis()
         ));
-        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create temp build dir: {e}"))?;
+        fs::create_dir(&dir).map_err(|e| format!("Failed to create temp build dir: {e}"))?;
         let guard = TempDirGuard(Some(dir.clone()));
         (dir, guard)
     };
@@ -107,12 +109,13 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
         req.metadata.shift_headings,
         req.render_mermaid,
     );
+    let warning_count = compiled.warnings.len();
     logs.extend(compiled.warnings);
 
     let full_typ = apply_template(template, &req.metadata, &compiled.body);
 
     if req.output_typ_only {
-        fs::write(req.output_pdf_path, full_typ.as_bytes())
+        crate::storage::write_atomic_file(req.output_pdf_path, full_typ.as_bytes())
             .map_err(|e| format!("Failed to write .typ file: {e}"))?;
         logs.push(format!(
             "Wrote Typst source: {}",
@@ -121,6 +124,7 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
         return Ok(TypstExportResult {
             output_path: req.output_pdf_path.to_path_buf(),
             typ_source: full_typ,
+            warning_count,
             logs,
         });
     }
@@ -147,6 +151,7 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
     Ok(TypstExportResult {
         output_path: req.output_pdf_path.to_path_buf(),
         typ_source: full_typ,
+        warning_count,
         logs,
     })
 }
@@ -154,6 +159,77 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_documents_keep_separate_assets_and_compile_with_repeated_footnotes() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let md = r#"# Test
+
+One[^ref] and two[^ref]. $x\cdot y$, $x^\alpha$, $a\times b$.
+
+<p align="right"><img src="figure.svg" width="480" alt="A &amp; B" /></p>
+
+~~~mermaid
+graph LR
+~~~
+
+[^ref]: **Explanation**.
+"#;
+        for name in ["asset-1.svg", "mermaid-1.svg"] {
+            fs::write(dir.join(name), "existing").unwrap();
+        }
+        let export = |name: &str, color: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5" fill="{color}"/></svg>"#
+            );
+            fs::write(dir.join("figure.svg"), &svg).unwrap();
+            let result = run_typst_export(TypstExportRequest {
+                markdown: md,
+                source_dir: Some(dir),
+                output_pdf_path: &dir.join(name),
+                output_typ_only: true,
+                template_id: "tech-doc",
+                custom_templates_dir: None,
+                metadata: default_metadata_for_doc(md, "Test"),
+                render_mermaid: Some(&|_| Some(svg.clone())),
+            })
+            .unwrap();
+            let paths: Vec<_> = result
+                .typ_source
+                .split("#image(\"")
+                .skip(1)
+                .map(|s| dir.join(s.split_once('"').unwrap().0))
+                .collect();
+            assert_eq!(paths.len(), 2, "{}", result.typ_source);
+            assert!(result.typ_source.contains("#align(right)"));
+            assert!(result.typ_source.contains("calc.min(360pt, size.width)"));
+            assert_eq!(result.typ_source.matches("#strong[Explanation]").count(), 1);
+            assert!(
+                result
+                    .typ_source
+                    .contains("#footnote(mt-note-1)<mt-note-1>")
+            );
+            assert!(result.typ_source.contains("#footnote(<mt-note-1>)"));
+            (paths, svg)
+        };
+        let first = export("first.typ", "red");
+        assert_eq!(first, export("first.typ", "red"));
+        let second = export("second.typ", "blue");
+        for (paths, svg) in [first, second] {
+            for path in paths {
+                assert_eq!(fs::read_to_string(path).unwrap(), svg);
+            }
+        }
+        for name in ["asset-1.svg", "mermaid-1.svg"] {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "existing");
+        }
+        if let TypstAvailability::Found { path, .. } = detect_typst() {
+            let pdf = dir.join("first.pdf");
+            compile_typst_to_pdf(&path, &dir.join("first.typ"), &pdf).unwrap();
+            assert!(fs::read(pdf).unwrap().starts_with(b"%PDF-"));
+        }
+    }
 
     #[test]
     fn compiler_escapes_typst_specials_and_renders_valid_pdf_when_typst_installed() {

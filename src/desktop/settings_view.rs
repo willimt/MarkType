@@ -1,5 +1,5 @@
-//! 2-column Settings modal with 6 categories:
-//! General, Appearance, Editor, Media, Shortcuts, Export.
+//! 2-column Settings modal with 7 categories:
+//! General, Appearance, Editor, Media, Shortcuts, Export, Updates.
 
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
@@ -8,12 +8,14 @@ use crate::desktop::ui::{
     BoolCb, ButtonScale, ButtonTone, FeedbackTone, StringCb, UiButton, UiCb, UiInlineNotice, UiKbd,
     UiSegmented, UiStepper, UiSwitch, UiTextField, ui_icon,
 };
+use crate::desktop::updater::UpdateState;
 use crate::export::typst::templates::TemplateConfig;
-use crate::i18n::{UiLanguage, tr};
+use crate::i18n::{UiLanguage, tr, tr_name};
 use crate::preferences::{
-    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, ColumnTier, LineEndingPref, Preferences,
+    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, ColumnTier, LineEndingPref, Preferences, TocPosition,
     format_shortcut_display,
 };
+use crate::updater::{CURRENT_VERSION, GITHUB_REPO, InstallKind, RELEASES_PAGE_URL};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -67,6 +69,7 @@ pub(crate) enum SettingsTab {
     Media,
     Shortcuts,
     Export,
+    Updates,
 }
 
 pub(crate) struct SettingsDialogProps<'a> {
@@ -85,6 +88,8 @@ pub(crate) struct SettingsDialogProps<'a> {
     pub font_picker_scroll: &'a ScrollHandle,
     pub assets_input: &'a Entity<InputState>,
     pub scroll_handle: &'a ScrollHandle,
+    pub update_state: &'a UpdateState,
+    pub install_kind: InstallKind,
 }
 
 pub(crate) struct SettingsDialogCallbacks {
@@ -97,6 +102,8 @@ pub(crate) struct SettingsDialogCallbacks {
     pub on_reset_defaults: UiCb,
     pub on_assoc_action: BoolCb,
     pub on_open_dir: SettingsDirCb,
+    pub on_check_updates: UiCb,
+    pub on_open_update_dialog: UiCb,
     pub on_close: UiCb,
 }
 
@@ -120,6 +127,8 @@ pub(crate) fn render_settings_dialog(
         font_picker_scroll,
         assets_input,
         scroll_handle,
+        update_state,
+        install_kind,
     } = props;
 
     let SettingsDialogCallbacks {
@@ -132,6 +141,8 @@ pub(crate) fn render_settings_dialog(
         on_reset_defaults,
         on_assoc_action,
         on_open_dir,
+        on_check_updates,
+        on_open_update_dialog,
         on_close,
     } = callbacks;
 
@@ -147,7 +158,7 @@ pub(crate) fn render_settings_dialog(
         .min(px(560.0))
         .max(px(420.0));
 
-    let tabs: [(SettingsTab, &'static str, String, String); 6] = [
+    let tabs: [(SettingsTab, &'static str, String, String); 7] = [
         (
             SettingsTab::General,
             "settings",
@@ -184,7 +195,18 @@ pub(crate) fn render_settings_dialog(
             tr(lang, "settings.tab_export"),
             tr(lang, "settings.tab_export_sub"),
         ),
+        (
+            SettingsTab::Updates,
+            "refresh",
+            tr(lang, "settings.tab_updates"),
+            tr(lang, "settings.tab_updates_sub"),
+        ),
     ];
+
+    let has_update_badge = matches!(
+        update_state,
+        UpdateState::Available(_) | UpdateState::ReadyToInstall(_)
+    );
 
     let (_, _, tab_title, tab_subtitle) = tabs
         .iter()
@@ -272,7 +294,17 @@ pub(crate) fn render_settings_dialog(
                                 .truncate()
                                 .text_color(rgb(if selected { base.ink } else { base.muted }))
                                 .child(label),
-                        ),
+                        )
+                        .when(tab_kind == SettingsTab::Updates && has_update_badge, |d| {
+                            d.child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(base.accent)),
+                            )
+                        }),
                 )
                 .on_click(move |_, w, cx| sw(tab_kind, w, cx)),
         );
@@ -663,6 +695,23 @@ pub(crate) fn render_settings_dialog(
 
             let u_mt = on_update_prefs.clone();
             let u_toc_auto = on_update_prefs.clone();
+            let u_toc_left = on_update_prefs.clone();
+            let u_toc_right = on_update_prefs.clone();
+            let toc_pos_seg = UiSegmented::new("set-toc-pos", fp)
+                .item(
+                    tr(lang, "settings.toc_position_left"),
+                    prefs.toc_position == TocPosition::Left,
+                    move |w, cx| {
+                        u_toc_left(Box::new(|p| p.toc_position = TocPosition::Left), w, cx);
+                    },
+                )
+                .item(
+                    tr(lang, "settings.toc_position_right"),
+                    prefs.toc_position == TocPosition::Right,
+                    move |w, cx| {
+                        u_toc_right(Box::new(|p| p.toc_position = TocPosition::Right), w, cx);
+                    },
+                );
             let u_pf = on_update_prefs.clone();
             let u_tw = on_update_prefs.clone();
             let u_ap = on_update_prefs.clone();
@@ -685,16 +734,22 @@ pub(crate) fn render_settings_dialog(
                             },
                         ),
                     ))
+                    .child(setting_row(
+                        tr(lang, "settings.toc_auto_open"),
+                        tr(lang, "settings.toc_auto_open_desc"),
+                        fp,
+                        UiSwitch::new("set-toc-auto-open", prefs.toc_auto_open).on_toggle(
+                            move |v, w, cx| {
+                                u_toc_auto(Box::new(move |p| p.toc_auto_open = v), w, cx);
+                            },
+                        ),
+                    ))
                     .child(
                         setting_row(
-                            tr(lang, "settings.toc_auto_open"),
-                            tr(lang, "settings.toc_auto_open_desc"),
+                            tr(lang, "settings.toc_position"),
+                            tr(lang, "settings.toc_position_desc"),
                             fp,
-                            UiSwitch::new("set-toc-auto-open", prefs.toc_auto_open).on_toggle(
-                                move |v, w, cx| {
-                                    u_toc_auto(Box::new(move |p| p.toc_auto_open = v), w, cx);
-                                },
-                            ),
+                            toc_pos_seg,
                         )
                         .border_b_0(),
                     ),
@@ -1285,6 +1340,144 @@ pub(crate) fn render_settings_dialog(
                         .border_b_0(),
                     ),
                 );
+        }
+        SettingsTab::Updates => {
+            let u_auto_upd = on_update_prefs.clone();
+            let u_clear_skip = on_update_prefs.clone();
+
+            let mode_lbl = match install_kind {
+                InstallKind::Installer => tr(lang, "settings.install_mode_installer"),
+                InstallKind::Portable => tr(lang, "settings.install_mode_portable"),
+            };
+            let ver_title = format!(
+                "{}: v{} · {}",
+                tr(lang, "settings.current_version"),
+                CURRENT_VERSION,
+                mode_lbl
+            );
+            let (status_desc, has_actionable_update, is_checking) = match update_state {
+                UpdateState::Idle => (tr(lang, "update.status_idle"), false, false),
+                UpdateState::Checking { .. } => (tr(lang, "update.status_checking"), false, true),
+                UpdateState::UpToDate { checked_at } => (
+                    format!(
+                        "{} ({})",
+                        tr(lang, "update.up_to_date"),
+                        tr_name(lang, "update.checked_at", checked_at)
+                    ),
+                    false,
+                    false,
+                ),
+                UpdateState::NoReleaseYet => (tr(lang, "update.no_release"), false, false),
+                UpdateState::Available(r) => (
+                    tr_name(lang, "update.status_available", &r.version.to_string()),
+                    true,
+                    false,
+                ),
+                UpdateState::Downloading { release, .. } => (
+                    tr_name(
+                        lang,
+                        "update.status_downloading",
+                        &release.version.to_string(),
+                    ),
+                    true,
+                    false,
+                ),
+                UpdateState::ReadyToInstall(s) => (
+                    tr_name(lang, "update.status_ready", &s.release.version.to_string()),
+                    true,
+                    false,
+                ),
+                UpdateState::Error { message, release } => {
+                    (message.clone(), release.is_some(), false)
+                }
+            };
+            let upd_action_btn = if has_actionable_update {
+                UiButton::new(
+                    "settings-view-update",
+                    tr(lang, "settings.view_update_btn"),
+                    fp,
+                )
+                .scale(ButtonScale::Sm)
+                .tone(ButtonTone::Primary)
+                .on_click(move |_, w, cx| on_open_update_dialog(w, cx))
+            } else {
+                UiButton::new(
+                    "settings-check-updates",
+                    tr(lang, "settings.check_updates_btn"),
+                    fp,
+                )
+                .scale(ButtonScale::Sm)
+                .tone(ButtonTone::Secondary)
+                .editor_icon("refresh")
+                .disabled(is_checking)
+                .on_click(move |_, w, cx| on_check_updates(w, cx))
+            };
+
+            let skipped_ver = prefs.skipped_update_version.as_deref();
+            let mut prefs_grp = setting_group(
+                "set-grp-updates-prefs",
+                Some(tr(lang, "settings.sec_update_prefs").into()),
+            )
+            .child(
+                setting_row(
+                    tr(lang, "settings.auto_check_updates"),
+                    tr(lang, "settings.auto_check_updates_desc"),
+                    fp,
+                    UiSwitch::new("set-auto-updates", prefs.auto_check_updates).on_toggle(
+                        move |v, w, cx| {
+                            u_auto_upd(Box::new(move |p| p.auto_check_updates = v), w, cx);
+                        },
+                    ),
+                )
+                .when(skipped_ver.is_none(), |r| r.border_b_0()),
+            );
+            if let Some(ver) = skipped_ver {
+                prefs_grp = prefs_grp.child(
+                    setting_row(
+                        tr_name(lang, "settings.skipped_version_title", ver),
+                        tr(lang, "settings.skipped_version_desc"),
+                        fp,
+                        UiButton::new(
+                            "settings-clear-skipped",
+                            tr(lang, "settings.clear_skipped_btn"),
+                            fp,
+                        )
+                        .scale(ButtonScale::Sm)
+                        .tone(ButtonTone::Ghost)
+                        .on_click(move |_, w, cx| {
+                            u_clear_skip(Box::new(|p| p.skipped_update_version = None), w, cx);
+                        }),
+                    )
+                    .border_b_0(),
+                );
+            }
+
+            body = body
+                .child(
+                    setting_group(
+                        "set-grp-updates-status",
+                        Some(tr(lang, "settings.sec_update_status").into()),
+                    )
+                    .child(setting_row(ver_title, status_desc, fp, upd_action_btn))
+                    .child(
+                        setting_row(
+                            tr(lang, "settings.update_source"),
+                            tr_name(lang, "settings.update_source_desc", GITHUB_REPO),
+                            fp,
+                            UiButton::new(
+                                "settings-open-releases",
+                                tr(lang, "settings.open_releases_btn"),
+                                fp,
+                            )
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Secondary)
+                            .editor_icon("github")
+                            .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL)),
+                        )
+                        .border_b_0(),
+                    ),
+                )
+                .child(prefs_grp);
         }
     }
 

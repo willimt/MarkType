@@ -15,46 +15,17 @@ use super::{
     ui::UiRichText,
     writer::Writer,
 };
+use crate::export::raw_html::{
+    HtmlAlign, HtmlEl, HtmlNode, parse_align, parse_element_color, parse_html_fragment,
+    parse_width_px,
+};
 use crate::rich_editor::model::{Attrs, Fragment};
 use gpui_kit::{
     component::{ActiveTheme, Sizable},
     prelude::*,
     *,
 };
-use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use serde_json::Value;
-
-const MAX_DOM_DEPTH: usize = 32;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum HtmlNode {
-    Text(String),
-    Element(HtmlEl),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HtmlEl {
-    pub tag: String,
-    pub attrs: Vec<(String, String)>,
-    pub children: Vec<HtmlNode>,
-}
-
-impl HtmlEl {
-    fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HtmlAlign {
-    Left,
-    Center,
-    Right,
-}
 
 #[derive(Debug, Clone, Default)]
 struct InlineStyle {
@@ -82,72 +53,6 @@ struct ExtractedImage {
     alt: String,
     width: Option<u64>,
     align: Option<HtmlAlign>,
-}
-
-/// Parse an HTML snippet into a clean, depth-bounded DOM tree (stripping
-/// `<script>`, `<style>`, `<noscript>`, `<template>` and comments).
-pub(super) fn parse_html_fragment(html: &str) -> Vec<HtmlNode> {
-    let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
-    let root = dom.document.clone();
-    let body = find_child_tag(&root, "html")
-        .and_then(|h| find_child_tag(&h, "body"))
-        .unwrap_or(root);
-    convert_children(&body, 0)
-}
-
-fn find_child_tag(handle: &Handle, tag: &str) -> Option<Handle> {
-    for child in handle.children.borrow().iter() {
-        if let NodeData::Element { name, .. } = &child.data
-            && name.local.as_ref().eq_ignore_ascii_case(tag)
-        {
-            return Some(child.clone());
-        }
-    }
-    None
-}
-
-fn convert_children(handle: &Handle, depth: usize) -> Vec<HtmlNode> {
-    if depth >= MAX_DOM_DEPTH {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for child in handle.children.borrow().iter() {
-        match &child.data {
-            NodeData::Text { contents } => {
-                let s = contents.borrow().to_string();
-                if !s.is_empty() {
-                    out.push(HtmlNode::Text(s));
-                }
-            }
-            NodeData::Element { name, attrs, .. } => {
-                let tag = name.local.as_ref().to_ascii_lowercase();
-                if matches!(
-                    tag.as_str(),
-                    "script" | "style" | "noscript" | "template" | "head" | "meta" | "link"
-                ) {
-                    continue;
-                }
-                let attr_list = attrs
-                    .borrow()
-                    .iter()
-                    .map(|a| {
-                        (
-                            a.name.local.as_ref().to_ascii_lowercase(),
-                            a.value.to_string(),
-                        )
-                    })
-                    .collect();
-                let children = convert_children(child, depth + 1);
-                out.push(HtmlNode::Element(HtmlEl {
-                    tag,
-                    attrs: attr_list,
-                    children,
-                }));
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 fn cached_html_fragment(html: &str) -> std::sync::Arc<Vec<HtmlNode>> {
@@ -242,114 +147,6 @@ fn resolve_picture(el: &HtmlEl, dark: bool) -> Option<ExtractedImage> {
         width: parse_width_px(img),
         align: parse_align(img).or_else(|| parse_align(el)),
     })
-}
-
-fn parse_align(el: &HtmlEl) -> Option<HtmlAlign> {
-    if el.tag == "center" {
-        return Some(HtmlAlign::Center);
-    }
-    if let Some(a) = el.attr("align") {
-        match a.trim().to_ascii_lowercase().as_str() {
-            "center" => return Some(HtmlAlign::Center),
-            "right" => return Some(HtmlAlign::Right),
-            "left" => return Some(HtmlAlign::Left),
-            _ => {}
-        }
-    }
-    if let Some(style) = el.attr("style") {
-        for decl in style.split(';') {
-            let mut parts = decl.splitn(2, ':');
-            let prop = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            let val = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            if prop == "text-align" {
-                match val.as_str() {
-                    "center" => return Some(HtmlAlign::Center),
-                    "right" | "end" => return Some(HtmlAlign::Right),
-                    "left" | "start" => return Some(HtmlAlign::Left),
-                    _ => {}
-                }
-            }
-        }
-    }
-    None
-}
-
-fn parse_width_px(el: &HtmlEl) -> Option<u64> {
-    if let Some(w) = el.attr("width") {
-        let cleaned = w.trim().trim_end_matches("px").trim();
-        if let Ok(n) = cleaned.parse::<u64>()
-            && (16..=4096).contains(&n)
-        {
-            return Some(n);
-        }
-    }
-    if let Some(style) = el.attr("style") {
-        for decl in style.split(';') {
-            let mut parts = decl.splitn(2, ':');
-            let prop = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            let val = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            if (prop == "width" || prop == "max-width")
-                && let Some(px_str) = val.strip_suffix("px")
-                && let Ok(n) = px_str.trim().parse::<u64>()
-                && (16..=4096).contains(&n)
-            {
-                return Some(n);
-            }
-        }
-    }
-    None
-}
-
-fn parse_css_color(raw: &str) -> Option<u32> {
-    let s = raw.trim().to_ascii_lowercase();
-    if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 {
-            return u32::from_str_radix(hex, 16).ok();
-        }
-        if hex.len() == 3 {
-            let bytes = hex.as_bytes();
-            let expanded = format!(
-                "{0}{0}{1}{1}{2}{2}",
-                bytes[0] as char, bytes[1] as char, bytes[2] as char
-            );
-            return u32::from_str_radix(&expanded, 16).ok();
-        }
-    }
-    match s.as_str() {
-        "red" | "crimson" => Some(0xdc2626),
-        "orange" | "darkorange" => Some(0xd97706),
-        "gold" | "yellow" => Some(0xca8a04),
-        "green" | "forestgreen" | "seagreen" => Some(0x16a34a),
-        "teal" | "cyan" => Some(0x0d9488),
-        "blue" | "royalblue" | "dodgerblue" => Some(0x2563eb),
-        "indigo" => Some(0x4f46e5),
-        "purple" | "violet" | "magenta" => Some(0x9333ea),
-        "pink" | "hotpink" => Some(0xdb2777),
-        "gray" | "grey" | "dimgray" => Some(0x6b7280),
-        "brown" | "saddlebrown" => Some(0x92400e),
-        _ => None,
-    }
-}
-
-fn parse_element_color(el: &HtmlEl) -> Option<u32> {
-    if let Some(c) = el.attr("color")
-        && let Some(rgb) = parse_css_color(c)
-    {
-        return Some(rgb);
-    }
-    if let Some(style) = el.attr("style") {
-        for decl in style.split(';') {
-            let mut parts = decl.splitn(2, ':');
-            let prop = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            let val = parts.next().unwrap_or("").trim();
-            if prop == "color"
-                && let Some(rgb) = parse_css_color(val)
-            {
-                return Some(rgb);
-            }
-        }
-    }
-    None
 }
 
 fn is_block_tag(tag: &str) -> bool {

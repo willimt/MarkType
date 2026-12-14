@@ -2,6 +2,180 @@ use super::commands::transcode_bmp_to_png;
 use super::*;
 
 #[::core::prelude::v1::test]
+fn grouped_heights_follow_measurement_resize_and_wrap_changes() {
+    let mut heights = SourceVirtualState::default();
+    let metrics = (14., 720.);
+    heights.reconcile(metrics, 400, |_| 20.);
+    heights.measure(0, 60.);
+    heights.measure(128, 40.);
+    heights.measure(399, 80.);
+    heights.reconcile(metrics, 400, |_| {
+        panic!("unchanged metrics should reuse measurements")
+    });
+    assert_eq!(heights.line_y(128), 128. * 20. + 40.);
+    assert_eq!(heights.line_y(399), 399. * 20. + 60.);
+    heights.reconcile(metrics, 256, |_| 20.);
+    assert_eq!(heights.line_y(256), 256. * 20. + 60.);
+    heights.reconcile(metrics, 410, |_| 20.);
+    assert_eq!(heights.line_y(410), 410. * 20. + 60.);
+    heights.reconcile((14., 400.), 410, |_| 30.);
+    assert_eq!(heights.line_y(410), 410. * 30.);
+}
+
+#[::core::prelude::v1::test]
+fn indexed_source_position_tracks_utf8_crlf_and_undo() {
+    let mut editor = Editor::new("甲\r\n🙂文\n");
+    editor.set_source_mode(true);
+    for (prefix, expected) in [
+        ("", (1, 1)),
+        ("甲", (1, 2)),
+        ("甲\r", (1, 2)),
+        ("甲\r\n", (2, 1)),
+        ("甲\r\n🙂", (2, 2)),
+        ("甲\r\n🙂文\n", (3, 1)),
+    ] {
+        editor
+            .document
+            .select(Selection::caret(prefix.len()))
+            .unwrap();
+        assert_eq!(source_line_col(&editor), expected);
+    }
+    editor.insert("new\n🙂").unwrap();
+    assert_eq!(source_line_col(&editor), (4, 2));
+    editor.undo();
+    assert_eq!(source_line_col(&editor), (3, 1));
+}
+
+#[::core::prelude::v1::test]
+fn source_save_does_not_mark_outdated_preview_as_synced() {
+    use crate::prose_engine::ProseEngine;
+
+    for saved in ["new\r\nnext", "new\nnext"] {
+        let mut editor = Editor::new("old\r\nnext");
+        let mut prose = ProseEngine::from_markdown(editor.document.source());
+        let mut synced = editor.document.revision();
+        editor.set_source_mode(true);
+        editor.document.replace(0..3, "new").unwrap();
+        accept_saved_text(&mut editor, &mut prose, &mut synced, saved);
+        assert!(!accept_saved_text(
+            &mut editor,
+            &mut prose,
+            &mut synced,
+            saved
+        ));
+        assert_eq!(editor.document.source(), saved);
+        assert_ne!(synced, editor.document.revision());
+
+        prose.set_markdown(editor.document.source());
+        editor.set_source_mode(false);
+        prose.set_text_selection(1, 1);
+        assert!(prose.insert_text("!"));
+        assert_eq!(prose.to_markdown().trim_end(), format!("!{saved}"));
+        assert!(prose.undo());
+        assert_eq!(prose.to_markdown().trim_end(), saved);
+    }
+}
+
+#[::core::prelude::v1::test]
+fn source_and_visual_cursors_have_different_units() {
+    let mut editor = Editor::new("中🙂**文**");
+    let mut prose = crate::prose_engine::ProseEngine::from_markdown(editor.document.source());
+    // Position 4 follows the emoji in prose but falls in a UTF-8 sequence in source.
+    restore_cursor(&mut editor, &mut prose, 4);
+    assert_eq!(prose.selection().head(), 4);
+    editor.set_source_mode(true);
+    restore_cursor(&mut editor, &mut prose, 4);
+    assert_eq!(editor.document.selection(), Selection::caret(3));
+    restore_cursor(&mut editor, &mut prose, "中🙂".len());
+    assert_eq!(editor.document.selection(), Selection::caret(7));
+}
+
+#[::core::prelude::v1::test]
+fn view_switch_replaces_the_old_source_selection_with_the_latest_caret() {
+    let text = "foo foo foo";
+    let mut editor = Editor::new(text);
+    let mut prose = crate::prose_engine::ProseEngine::from_markdown(text);
+    editor.set_source_mode(true);
+    editor.select(Selection { anchor: 7, head: 0 }).unwrap();
+    editor.set_source_mode(false);
+    transfer_view_selection(&mut editor, &mut prose);
+    assert_eq!(
+        (prose.selection().anchor(), prose.selection().head()),
+        (8, 1)
+    );
+    prose.set_text_selection(12, 12);
+    editor.set_source_mode(true);
+    transfer_view_selection(&mut editor, &mut prose);
+    editor.insert("!").unwrap();
+    assert_eq!(editor.document.source(), "foo foo foo!");
+}
+
+#[::core::prelude::v1::test]
+fn view_selection_maps_repeated_unicode_across_crlf_and_avoids_hidden_tokens() {
+    let text = "# 甲🙂\r\n\r\n**甲🙂**";
+    let mut editor = Editor::new(text);
+    let mut prose = crate::prose_engine::ProseEngine::from_markdown(text);
+    let start = text.rfind('甲').unwrap();
+    let selected = Selection {
+        anchor: start + "甲🙂".len(),
+        head: start,
+    };
+    editor.set_source_mode(true);
+    editor.select(selected).unwrap();
+    editor.set_source_mode(false);
+    transfer_view_selection(&mut editor, &mut prose);
+    assert_eq!(
+        (prose.selection().anchor(), prose.selection().head()),
+        (9, 6)
+    );
+    editor.set_source_mode(true);
+    transfer_view_selection(&mut editor, &mut prose);
+    assert_eq!(editor.selection(), selected);
+    editor.set_source_mode(false);
+    prose.set_text_selection(1, 9);
+    editor.set_source_mode(true);
+    transfer_view_selection(&mut editor, &mut prose);
+    assert!(editor.selection().range().is_empty());
+    assert_eq!(editor.selection().head, selected.anchor);
+}
+
+#[::core::prelude::v1::test]
+fn repeated_saves_preserve_source_edits_selection_and_undo() {
+    let mut editor = Editor::new("old\r\n中文🙂");
+    let initial_revision = editor.document.revision();
+    editor.set_source_mode(true);
+    editor.document.replace(0..3, "new").unwrap();
+    let crlf = "new\r\n中文🙂";
+    let lf = "new\n中文🙂";
+    let selected = Selection {
+        anchor: crlf.len(),
+        head: 5,
+    };
+    editor.document.select(selected).unwrap();
+    for _ in 0..2 {
+        assert!(!apply_saved_line_endings(&mut editor, crlf));
+        assert_eq!(editor.document.source(), crlf);
+        assert_ne!(editor.document.revision(), initial_revision);
+    }
+    assert!(apply_saved_line_endings(&mut editor, lf));
+    assert_eq!(
+        editor.document.selection(),
+        Selection {
+            anchor: lf.len(),
+            head: 4
+        }
+    );
+    assert!(apply_saved_line_endings(&mut editor, crlf));
+    assert_eq!(editor.document.selection(), selected);
+    assert!(editor.document.undo());
+    assert_eq!(editor.document.source(), lf);
+    assert!(editor.document.undo());
+    assert_eq!(editor.document.source(), crlf);
+    assert!(editor.document.undo());
+    assert_eq!(editor.document.source(), "old\r\n中文🙂");
+}
+
+#[::core::prelude::v1::test]
 fn transcodes_windows_32bit_zero_alpha_bmp_screenshot_to_opaque_png() {
     // Minimal 2x1 32-bit bottom-up BMP with alpha=0 (typical Windows CF_DIB screenshot)
     let mut bmp = Vec::new();

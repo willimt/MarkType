@@ -51,7 +51,7 @@ pub fn apply_line_ending(source: &str, eol: LineEnding) -> String {
         LineEnding::Crlf => {
             let mut out = String::with_capacity(source.len() + source.matches('\n').count());
             for ch in source.chars() {
-                if ch == '\n' {
+                if ch == '\n' && !out.ends_with('\r') {
                     out.push_str("\r\n");
                 } else {
                     out.push(ch);
@@ -64,28 +64,7 @@ pub fn apply_line_ending(source: &str, eol: LineEnding) -> String {
 
 /// Compute `(start, old_end, new_end)` where `old[start..old_end]` replaced by
 /// `new[start..new_end]` transforms `old` into `new`. Offsets lie on UTF-8 boundaries.
-pub fn changed_span(old: &str, new: &str) -> (usize, usize, usize) {
-    let mut start = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
-        start -= 1;
-    }
-    let max_suffix = old.len().min(new.len()) - start;
-    let mut suffix = old
-        .bytes()
-        .rev()
-        .zip(new.bytes().rev())
-        .take(max_suffix)
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
-        suffix -= 1;
-    }
-    (start, old.len() - suffix, new.len() - suffix)
-}
+pub use crate::mv_core::document::changed_span;
 
 /// UTF-8 byte offsets into committed document source, preserving selection direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -669,6 +648,13 @@ impl UndoEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applying_crlf_twice_preserves_existing_pairs() {
+        let once = apply_line_ending("甲\r\n乙\n", LineEnding::Crlf);
+        assert_eq!(once, "甲\r\n乙\r\n");
+        assert_eq!(apply_line_ending(&once, LineEnding::Crlf), once);
+    }
 
     #[test]
     fn crlf_is_detected_and_preserved_on_materialization() {

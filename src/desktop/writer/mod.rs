@@ -125,10 +125,12 @@ pub(in crate::desktop) struct ScrollAnim {
 /// Above this line count in Source Mode (`Ctrl+Shift+M`), `WriterElement` activates
 /// viewport virtualization so only lines inside the visible window + overscan are shaped.
 const SOURCE_VIRTUALIZE_THRESHOLD: usize = 300;
+const SOURCE_HEIGHT_GROUP: usize = 128;
 
 #[derive(Default)]
 struct SourceVirtualState {
     line_heights: Vec<f32>,
+    group_heights: Vec<f64>,
     cached_metrics: (f32, f32),
     total_lines: usize,
     last_virtual_scroll_y: f32,
@@ -139,19 +141,58 @@ impl SourceVirtualState {
         self.total_lines > SOURCE_VIRTUALIZE_THRESHOLD
     }
 
-    fn reconcile(&mut self, metrics: (f32, f32), total_lines: usize) {
+    fn reconcile(
+        &mut self,
+        metrics: (f32, f32),
+        total_lines: usize,
+        estimate: impl Fn(usize) -> f32,
+    ) {
         self.total_lines = total_lines;
-        if self.cached_metrics != metrics || self.line_heights.is_empty() {
+        if self.cached_metrics != metrics {
             self.cached_metrics = metrics;
             self.line_heights.clear();
-            self.line_heights.resize(total_lines, 0.0);
-        } else if self.line_heights.len() != total_lines {
-            self.line_heights.resize(total_lines, 0.0);
         }
+        if self.line_heights.len() != total_lines {
+            self.line_heights.truncate(total_lines);
+            self.line_heights
+                .extend((self.line_heights.len()..total_lines).map(estimate));
+            self.group_heights = self
+                .line_heights
+                .chunks(SOURCE_HEIGHT_GROUP)
+                .map(|group| group.iter().copied().map(f64::from).sum())
+                .collect();
+        }
+    }
+
+    fn measure(&mut self, line: usize, height: f32) {
+        let previous = std::mem::replace(&mut self.line_heights[line], height);
+        self.group_heights[line / SOURCE_HEIGHT_GROUP] += f64::from(height) - f64::from(previous);
+    }
+
+    fn line_y(&self, line: usize) -> f32 {
+        let before = line / SOURCE_HEIGHT_GROUP;
+        let groups = self.group_heights[..before].iter().sum::<f64>();
+        let tail = self.line_heights[before * SOURCE_HEIGHT_GROUP..line]
+            .iter()
+            .copied()
+            .map(f64::from)
+            .sum::<f64>();
+        (groups + tail) as f32
     }
 }
 
-type CachedHeadings = (u64, bool, Vec<(usize, u8, String)>);
+type Headings = Rc<[(usize, u8, String)]>;
+type CachedHeadings = (u64, bool, Headings);
+
+fn source_line_col(editor: &Editor) -> (usize, usize) {
+    let source = editor.document.source();
+    let head = crate::document::clamp_to_char_boundary(source, editor.selection().head);
+    let head = crate::mv_core::editing::line_content_end(source, head);
+    let starts = editor.document.line_starts();
+    let line = starts.partition_point(|&start| start <= head);
+    let col = source[starts[line - 1]..head].chars().count() + 1;
+    (line, col)
+}
 
 pub struct Writer {
     pub editor: Editor,
@@ -207,6 +248,10 @@ pub struct Writer {
     pub(in crate::desktop) bubble_color_open: bool,
     _color_picker_subs: Vec<Subscription>,
     pub(in crate::desktop) prose_overlay_dirty: bool,
+    pub(in crate::desktop) hovered_link: bool,
+    pub(in crate::desktop) link_popover_dismissed_at: Option<usize>,
+    pub(in crate::desktop) link_clicked_at: Option<usize>,
+    pub(in crate::desktop) copied_link: Option<(String, std::time::Instant)>,
     bounds: Bounds<Pixels>,
     pub(in crate::desktop) dragging: bool,
     pub(in crate::desktop) drag_anchor: Option<usize>,
@@ -246,6 +291,166 @@ struct Row {
     table_index: Option<usize>,
     image_index: Option<usize>,
     line_no: Option<usize>,
+}
+
+// Only line endings can change between snapshot_markdown and a successful save.
+// Keep the selection in the same lines, including backwards selections.
+fn apply_saved_line_endings(editor: &mut Editor, saved: &str) -> bool {
+    let old = editor.document.source();
+    if old == saved || editor.marked_range().is_some() {
+        return false;
+    }
+    let remap = |at: usize| {
+        let prefix = &old[..at];
+        let line = prefix.matches('\n').count();
+        let col = prefix.rsplit('\n').next().unwrap_or_default().len();
+        let start = if line == 0 {
+            0
+        } else {
+            saved
+                .match_indices('\n')
+                .nth(line - 1)
+                .map_or(saved.len(), |(i, _)| i + 1)
+        };
+        let end = saved[start..].find('\n').map_or(saved.len(), |i| start + i);
+        (start + col).min(end)
+    };
+    let selection = editor.document.selection();
+    let after = Selection {
+        anchor: remap(selection.anchor),
+        head: remap(selection.head),
+    };
+    if !matches!(
+        editor
+            .document
+            .replace_and_select(0..old.len(), saved, after),
+        Ok(true)
+    ) {
+        return false;
+    }
+    editor.reproject();
+    true
+}
+
+fn accept_saved_text(
+    editor: &mut Editor,
+    prose: &mut crate::prose_engine::ProseEngine,
+    synced_doc_revision: &mut u64,
+    saved: &str,
+) -> bool {
+    if prose.preedit().is_some() || !apply_saved_line_endings(editor, saved) {
+        return false;
+    }
+    // Source mode can have edits that the prose document hasn't seen.
+    // Leave its revision untouched so switching views reparses the source.
+    if !editor.source_mode() {
+        prose.sync_line_endings_from_source(saved);
+        *synced_doc_revision = editor.document.revision();
+    }
+    true
+}
+
+fn restore_cursor(
+    editor: &mut Editor,
+    prose: &mut crate::prose_engine::ProseEngine,
+    cursor: usize,
+) {
+    if editor.source_mode() {
+        let byte = crate::document::clamp_to_char_boundary(editor.document.source(), cursor);
+        let _ = editor.select(Selection::caret(byte));
+    } else {
+        // ProseMirror positions include node boundaries and UTF-16 code units.
+        prose.set_text_selection(cursor, cursor);
+    }
+}
+
+/// Project the latest selection through visible UTF-8 text. Prose positions
+/// count UTF-16 units plus node boundaries. Only carry a range across when
+/// both views agree on its contents, otherwise keep a single nearby caret.
+fn transfer_view_selection(editor: &mut Editor, prose: &mut crate::prose_engine::ProseEngine) {
+    let to_source = editor.source_mode();
+    let projection = editor.projection();
+    let visible = projection.text();
+    let original = editor.document.selection();
+    let selection = if to_source {
+        Selection {
+            anchor: prose.selection().anchor(),
+            head: prose.selection().head(),
+        }
+    } else {
+        editor.selection()
+    };
+    let mut mapped = [None, None];
+    let mut fallback = if to_source {
+        0
+    } else {
+        crate::rich_editor::state::Selection::at_start(prose.doc()).head()
+    };
+    let mut offset = 0;
+    let mut certain = true;
+    prose.for_each_visual_text(None, &mut |text, pos| {
+        if offset > visible.len() || mapped.iter().all(Option::is_some) {
+            return;
+        }
+        // Match runs in document order, including identical paragraphs.
+        let Some(gap) = visible[offset..].find(text) else {
+            offset = visible.len().saturating_add(1);
+            certain = false;
+            return;
+        };
+        let start = offset + gap;
+        certain &= visible[offset..start].trim().is_empty();
+        offset = start + text.len();
+        let end = pos + text.encode_utf16().count();
+        for (target, result) in [selection.anchor, selection.head]
+            .into_iter()
+            .zip(&mut mapped)
+        {
+            if to_source && (pos..=end).contains(&target) {
+                *result = Some(
+                    start + crate::mv_core::document::utf16_to_byte(text, target - pos, false),
+                );
+            } else if !to_source && (start..=offset).contains(&target) {
+                *result = Some(pos + text[..target - start].encode_utf16().count());
+            }
+        }
+        if to_source && selection.head >= end {
+            fallback = offset;
+        } else if !to_source && selection.head >= offset {
+            fallback = end;
+        }
+    });
+    let head = mapped[1].unwrap_or(fallback);
+    let anchor = mapped[0]
+        .filter(|_| certain && mapped[1].is_some())
+        .unwrap_or(head);
+    let target = Selection { anchor, head };
+    if to_source {
+        let caret = projection.source_offset(head).unwrap_or(0);
+        let start = projection
+            .source_offset(target.range().start)
+            .unwrap_or(caret);
+        let range = start..start + target.range().len();
+        let raw = if editor.document.source().get(range.clone()) == Some(&visible[target.range()]) {
+            if anchor <= head {
+                Selection {
+                    anchor: range.start,
+                    head: range.end,
+                }
+            } else {
+                Selection {
+                    anchor: range.end,
+                    head: range.start,
+                }
+            }
+        } else {
+            Selection::caret(caret)
+        };
+        let _ = editor.select(raw);
+    } else {
+        let exact = editor.document.source()[original.range()] == visible[selection.range()];
+        prose.set_text_selection(if exact { anchor } else { head }, head);
+    }
 }
 
 impl Writer {
@@ -320,6 +525,10 @@ impl Writer {
             bubble_color_open: false,
             _color_picker_subs: Vec::new(),
             prose_overlay_dirty: false,
+            hovered_link: false,
+            link_popover_dismissed_at: None,
+            link_clicked_at: None,
+            copied_link: None,
             bounds: Bounds::default(),
             dragging: false,
             drag_anchor: None,
@@ -382,32 +591,27 @@ impl Writer {
         (stats, has_crlf)
     }
 
-    /// Cached TOC headings keyed by `(document revision, uses_prose_canvas)`.
-    pub(in crate::desktop) fn cached_headings(&self) -> Vec<(usize, u8, String)> {
-        let rev = self.editor.document.revision();
+    /// The two editors have independent revisions, notably during IME composition.
+    /// Share a single heading list across the workbench and the command palette.
+    pub(in crate::desktop) fn cached_headings(&self) -> Headings {
         let is_prose = self.uses_prose_canvas();
+        let rev = if is_prose {
+            self.prose.revision()
+        } else {
+            self.editor.document.revision()
+        };
         if let Some((cached_rev, cached_prose, ref headings)) = *self.cached_headings.borrow()
             && cached_rev == rev
             && cached_prose == is_prose
         {
             return headings.clone();
         }
-        let headings: Vec<(usize, u8, String)> = if is_prose {
+        let headings: Headings = if is_prose {
             self.prose.headings()
         } else {
-            let source = self.editor.document.source();
-            self.editor
-                .projection()
-                .lines()
-                .iter()
-                .filter(|l| l.heading > 0)
-                .filter_map(|l| {
-                    source
-                        .get(l.content.clone())
-                        .map(|text| (l.content.start, l.heading, text.to_owned()))
-                })
-                .collect()
-        };
+            crate::mv_core::projection::source_headings(self.editor.document.source())
+        }
+        .into();
         *self.cached_headings.borrow_mut() = Some((rev, is_prose, headings.clone()));
         headings
     }
@@ -432,11 +636,6 @@ impl Writer {
         }
         self.prose_overlay_dirty = true;
     }
-    pub fn sync_line_endings_from_source(&mut self) {
-        self.prose
-            .sync_line_endings_from_source(self.editor.document.source());
-        self.synced_doc_revision = self.editor.document.revision();
-    }
     fn sync_prose_to_editor(&mut self) {
         if self.prose.load_error().is_some()
             || self.prose.preedit().is_some()
@@ -445,10 +644,10 @@ impl Writer {
             return;
         }
         self.synced_prose_revision = self.prose.revision();
-        let md = self.prose.to_markdown();
+        let md = self.prose.markdown();
         if md != self.editor.document.source() {
             let (start, old_end, new_end) =
-                crate::mv_core::document::changed_span(self.editor.document.source(), &md);
+                crate::mv_core::document::changed_span(self.editor.document.source(), md);
             self.editor.cancel_composition();
             let _ = self
                 .editor
@@ -489,19 +688,7 @@ impl Writer {
         cx: &mut Context<Self>,
     ) {
         let parse_hsla = |hex: &str| -> Option<Hsla> {
-            let s = hex.trim().strip_prefix('#')?;
-            let val = match s.len() {
-                3 => {
-                    let r = u8::from_str_radix(&s[0..1], 16).ok()? * 0x11;
-                    let g = u8::from_str_radix(&s[1..2], 16).ok()? * 0x11;
-                    let b = u8::from_str_radix(&s[2..3], 16).ok()? * 0x11;
-                    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-                }
-                6 => u32::from_str_radix(s, 16).ok()?,
-                8 => u32::from_str_radix(&s[..6], 16).ok()?,
-                _ => return None,
-            };
-            Some(rgb(val).into())
+            crate::desktop::prose_view::parse_hex_rgb(hex).map(|value| rgb(value).into())
         };
         let fg = self
             .prose
@@ -776,13 +963,7 @@ impl Writer {
         cx.emit(Changed::Text);
         cx.notify();
     }
-    pub fn mode(
-        &mut self,
-        source: bool,
-        read_only: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn change_mode(&mut self, source: bool, read_only: bool) {
         let was_source = self.editor.source_mode();
         if !was_source && source {
             self.prose.cancel_preedit();
@@ -794,12 +975,25 @@ impl Writer {
         }
         let source = source || self.prose.load_error().is_some();
         self.editor.set_source_mode(source);
+        if was_source != source {
+            transfer_view_selection(&mut self.editor, &mut self.prose);
+        }
         self.read_only = read_only;
         self.slash = None;
         self.block_drag = None;
         self.hovered_block = None;
         self.selected_image = None;
         self.prose_overlay_dirty = true;
+    }
+
+    pub fn mode(
+        &mut self,
+        source: bool,
+        read_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_mode(source, read_only);
         self.changed(window, cx);
         self.focus(window, cx);
     }
@@ -906,18 +1100,14 @@ impl Writer {
     }
 
     pub fn set_crlf(&mut self, crlf: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.prose.set_crlf(crlf);
         let cur = self.snapshot_markdown();
         let target = if crlf {
             crate::document::apply_line_ending(&cur, crate::document::LineEnding::Crlf)
         } else {
             cur.replace("\r\n", "\n")
         };
-        if target != self.editor.document.source() {
-            let len = self.editor.document.source().len();
-            let _ = self.editor.document.replace(0..len, &target);
-            self.editor.reproject();
-            self.synced_doc_revision = self.editor.document.revision();
+        self.prose.set_crlf(crlf);
+        if self.accept_saved_markdown(&target) {
             self.changed(window, cx);
         }
     }
@@ -938,7 +1128,7 @@ impl Writer {
     }
 
     pub fn outline_headings(&self) -> Vec<(usize, u8, String)> {
-        self.cached_headings()
+        self.cached_headings().to_vec()
     }
 
     pub fn jump_to_outline_pos(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -991,12 +1181,23 @@ impl Writer {
         }
         let trimmed = href.trim();
         if self.is_prose_mode() {
+            let mut restore_to = None;
+            if !trimmed.is_empty()
+                && self.prose.selection().empty()
+                && let Some((_, from, to)) = self.prose.active_link_span()
+            {
+                self.prose.set_text_selection(from, to);
+                restore_to = Some(to);
+            }
             let ok = if trimmed.is_empty() {
                 self.prose.run_command("unsetLink", serde_json::Value::Null)
             } else {
                 self.prose
                     .run_command("setLink", serde_json::json!({ "href": trimmed }))
             };
+            if let Some(to) = restore_to {
+                self.prose.set_text_selection(to, to);
+            }
             if ok {
                 self.after_prose_edit(window, cx);
             }
@@ -1044,33 +1245,18 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.caret_placed = true;
-        self.prose.set_text_selection(range.start, range.end);
-        self.prose_overlay_dirty = true;
-        self.changed(window, cx);
-        self.reveal = true;
+        self.select_visual_match_cx(range, cx);
+        window.notify_text_input_changed(&self.focus);
     }
 
     pub fn select_source_match(
         &mut self,
         all_matches: Vec<Range<usize>>,
         active: Option<Range<usize>>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.search_highlights = all_matches;
-        self.active_search_match = active.clone();
-        if let Some(r) = active {
-            self.caret_placed = true;
-            let _ = self.editor.document.select(Selection {
-                anchor: r.start,
-                head: r.end,
-            });
-            self.reveal = true;
-        }
-        cx.emit(Changed::Selection);
-        cx.notify();
-        let _ = window;
+        self.select_source_match_cx(all_matches, active, cx);
     }
 
     pub fn replace_visual_ranges(
@@ -1138,23 +1324,7 @@ impl Writer {
     pub fn set_view_mode_cx(&mut self, mode: crate::projection::ViewMode, cx: &mut Context<Self>) {
         let source = mode == crate::projection::ViewMode::Source;
         let read_only = mode == crate::projection::ViewMode::Reading;
-        let was_source = self.editor.source_mode();
-        if !was_source && source {
-            self.prose.cancel_preedit();
-            self.sync_prose_to_editor();
-            self.editor.reproject();
-        }
-        if !source && was_source && self.editor.document.revision() != self.synced_doc_revision {
-            self.sync_from_source();
-        }
-        let source = source || self.prose.load_error().is_some();
-        self.editor.set_source_mode(source);
-        self.read_only = read_only;
-        self.slash = None;
-        self.block_drag = None;
-        self.hovered_block = None;
-        self.selected_image = None;
-        self.prose_overlay_dirty = true;
+        self.change_mode(source, read_only);
         self.changed_cx(cx);
     }
 
@@ -1170,20 +1340,14 @@ impl Writer {
 
     pub fn restore_viewport_cx(
         &mut self,
-        cursor_byte: usize,
+        cursor: usize,
         scroll_y_bits: u32,
         cx: &mut Context<Self>,
     ) {
-        let src = self.editor.document.source().to_owned();
-        let byte = crate::document::clamp_to_char_boundary(&src, cursor_byte.min(src.len()));
-        if self.uses_prose_canvas() {
-            let max_pm = self.prose.doc().content().size();
-            let pm = byte.min(max_pm);
-            let _ = self.prose.set_text_selection(pm, pm);
-            self.prose_overlay_dirty = true;
-        } else {
-            let _ = self.editor.document.select(Selection::caret(byte));
-        }
+        self.caret_placed = true;
+        self.reveal = false;
+        restore_cursor(&mut self.editor, &mut self.prose, cursor);
+        self.prose_overlay_dirty = true;
         let raw_y = f32::from_bits(scroll_y_bits);
         let sy = if raw_y.is_finite() {
             raw_y.min(0.0)
@@ -1202,11 +1366,17 @@ impl Writer {
         }
     }
 
+    /// Only source mode displays a line and column. Do not compute full
+    /// document character counts or materialize the active prose paragraph.
+    pub(in crate::desktop) fn source_position(&self) -> Option<(usize, usize)> {
+        (self.editor.source_mode() && !self.read_only).then(|| source_line_col(&self.editor))
+    }
+
     pub fn status_metrics(&self) -> ((usize, usize), usize, usize, &'static str) {
         let (_, has_crlf) = self.document_stats_and_crlf();
         let eol = if has_crlf { "CRLF" } else { "LF" };
         let src = self.editor.document.source();
-        let total_lines = src.bytes().filter(|&b| b == b'\n').count() + 1;
+        let total_lines = self.editor.document.line_starts().len();
         let total_chars = src.chars().count();
         if self.uses_prose_canvas() {
             let pos = self.prose.selection().head();
@@ -1221,13 +1391,7 @@ impl Writer {
                 .unwrap_or(1);
             ((total_lines, col), total_chars, total_lines, eol)
         } else {
-            let head = self.editor.selection().head;
-            let clamped = crate::document::clamp_to_char_boundary(src, head.min(src.len()));
-            let prefix = &src[..clamped];
-            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-            let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
-            let col = prefix[line_start..].chars().count() + 1;
-            ((line, col), total_chars, total_lines, eol)
+            (source_line_col(&self.editor), total_chars, total_lines, eol)
         }
     }
 
@@ -1251,19 +1415,19 @@ impl Writer {
     }
 
     pub fn jump_to_source_offset_cx(&mut self, byte_offset: usize, cx: &mut Context<Self>) {
-        self.select_source_match_cx(
-            self.search_highlights.clone(),
-            Some(byte_offset..byte_offset),
-            cx,
-        );
+        self.select_source_highlight(Some(byte_offset..byte_offset), cx);
     }
 
     pub fn select_visual_match_cx(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         self.caret_placed = true;
         self.prose.set_text_selection(range.start, range.end);
         self.prose_overlay_dirty = true;
-        self.changed_cx(cx);
         self.reveal = true;
+        self.preferred_x = None;
+        self.blink_on = true;
+        self.block_select_all_armed = false;
+        cx.emit(Changed::Selection);
+        cx.notify();
     }
 
     pub fn select_source_match_cx(
@@ -1273,6 +1437,14 @@ impl Writer {
         cx: &mut Context<Self>,
     ) {
         self.search_highlights = all_matches;
+        self.select_source_highlight(active, cx);
+    }
+
+    pub(in crate::desktop) fn select_source_highlight(
+        &mut self,
+        active: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
         self.active_search_match = active.clone();
         if let Some(r) = active {
             self.caret_placed = true;
@@ -1309,20 +1481,13 @@ impl Writer {
         self.changed_cx(cx);
     }
 
-    pub fn set_crlf_silent(&mut self, crlf: bool) {
-        self.prose.set_crlf(crlf);
-        let cur = self.snapshot_markdown();
-        let target = if crlf {
-            crate::document::apply_line_ending(&cur, crate::document::LineEnding::Crlf)
-        } else {
-            cur.replace("\r\n", "\n")
-        };
-        if target != self.editor.document.source() {
-            let len = self.editor.document.source().len();
-            let _ = self.editor.document.replace(0..len, &target);
-            self.editor.reproject();
-            self.synced_doc_revision = self.editor.document.revision();
-        }
+    pub fn accept_saved_markdown(&mut self, saved: &str) -> bool {
+        accept_saved_text(
+            &mut self.editor,
+            &mut self.prose,
+            &mut self.synced_doc_revision,
+            saved,
+        )
     }
 
     pub fn replace_source_range_cx(
@@ -1345,11 +1510,11 @@ impl Writer {
 
     pub fn replace_source_all_with_baseline_cx(
         &mut self,
-        _baseline: &str,
+        baseline: &str,
         new_source: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only {
+        if self.read_only || self.markdown_source() != baseline {
             return;
         }
         let len = self.editor.document.source().len();

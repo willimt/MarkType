@@ -536,10 +536,11 @@ impl<'a> Reader<'a> {
                     let mut run: Option<bool> = None;
                     let mut items = Vec::new();
                     for item in &l.children {
-                        let checked = match item {
-                            mdast::Node::ListItem(i) if tasks => i.checked,
+                        let task_state = match item {
+                            mdast::Node::ListItem(i) => i.checked,
                             _ => None,
                         };
+                        let checked = task_state.filter(|_| tasks);
                         if run.is_some_and(|task| task != checked.is_some()) {
                             let list = if run == Some(true) {
                                 &n.task_list
@@ -551,7 +552,25 @@ impl<'a> Reader<'a> {
                         run = Some(checked.is_some());
                         let children = item.children().map(Vec::as_slice).unwrap_or(&[]);
                         let mut inner = self.blocks(children)?;
-                        if inner.is_empty() {
+                        // mdast consumes the checkbox even in an ordered list.
+                        // Its schema only accepts listItem, so keep the marker
+                        // as visible source without splitting the numbering.
+                        if !tasks && let Some(done) = task_state {
+                            let mut marker = Vec::new();
+                            self.raw_inline(
+                                "task",
+                                if done { "[x] " } else { "[ ] " },
+                                &[],
+                                &mut marker,
+                            );
+                            if let Some(first) = inner.first_mut()
+                                && first.ty().name() == n.paragraph
+                            {
+                                *first = first.copy(Fragment::from(marker).append(first.content()));
+                            } else {
+                                inner.insert(0, self.paragraph(marker)?);
+                            }
+                        } else if inner.is_empty() {
                             inner.push(self.paragraph(Vec::new())?);
                         }
                         items.push(match checked {
@@ -981,7 +1000,7 @@ fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
 
 /// Parse standard GitHub / MarkText / Typora HTML image blocks such as
 /// `<p align="center"><img src="..." alt="..." width="480" /></p>` or `<img src="..." />`.
-fn parse_html_image(html: &str) -> Option<Attrs> {
+pub(crate) fn parse_html_image(html: &str) -> Option<Attrs> {
     let trimmed = html.trim();
     let lower = trimmed.to_ascii_lowercase();
     let img_start = lower.find("<img")?;
@@ -1810,6 +1829,15 @@ mod tests {
         assert_eq!(out, "- a\n\n- b\n\n  - nested\n\n3. three\n4. four\n");
         assert_eq!(doc.child(0).ty().name(), "bulletList");
         assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(3)));
+    }
+
+    #[test]
+    fn ordered_tasks_keep_numbering_markers_and_inline_formatting() {
+        let md = "3. [x] **Done**\n4. Plain\n5. [ ] Later\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(doc.child_count(), 1);
+        assert_eq!(doc.child(0).ty().name(), "orderedList");
+        assert_eq!(out, md);
     }
 
     #[test]
