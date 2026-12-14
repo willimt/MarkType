@@ -38,6 +38,7 @@ actions!(
         NewDocument,
         OpenDocument,
         OpenFolder,
+        SwitchWorkspace,
         SaveDocument,
         SaveAsDocument,
         SaveAllDocuments,
@@ -246,6 +247,7 @@ fn default_app_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-n", NewDocument, Some("MarkType")),
         KeyBinding::new("ctrl-o", OpenDocument, Some("MarkType")),
         KeyBinding::new("ctrl-shift-o", OpenFolder, Some("MarkType")),
+        KeyBinding::new("ctrl-alt-o", SwitchWorkspace, Some("MarkType")),
         KeyBinding::new("ctrl-s", SaveDocument, Some("MarkType")),
         KeyBinding::new("ctrl-shift-s", SaveAsDocument, Some("MarkType")),
         KeyBinding::new("ctrl-alt-s", SaveAllDocuments, Some("MarkType")),
@@ -374,6 +376,9 @@ pub(crate) fn apply_custom_shortcuts(overrides: &BTreeMap<String, String>, cx: &
             "new_doc" => bindings.push(KeyBinding::new(eff, NewDocument, Some("MarkType"))),
             "open_doc" => bindings.push(KeyBinding::new(eff, OpenDocument, Some("MarkType"))),
             "open_folder" => bindings.push(KeyBinding::new(eff, OpenFolder, Some("MarkType"))),
+            "switch_workspace" => {
+                bindings.push(KeyBinding::new(eff, SwitchWorkspace, Some("MarkType")))
+            }
             "save_doc" => bindings.push(KeyBinding::new(eff, SaveDocument, Some("MarkType"))),
             "save_as" => bindings.push(KeyBinding::new(eff, SaveAsDocument, Some("MarkType"))),
             "close_doc" => bindings.push(KeyBinding::new(eff, CloseDocument, Some("MarkType"))),

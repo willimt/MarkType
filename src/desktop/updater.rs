@@ -6,8 +6,8 @@ use crate::i18n::UiLanguage;
 use crate::updater::{
     CURRENT_VERSION, DEFAULT_RELEASES_API_URL, InstallKind, RELEASES_LATEST_WEB_URL,
     RELEASES_PAGE_URL, ReleaseInfo, SemVer, build_fallback_release_info, is_allowed_update_url,
-    is_update_available, parse_github_release, parse_release_tag_from_redirect,
-    parse_sha256_manifest, sanitize_version_dir_name,
+    is_update_available, parse_content_range_total, parse_github_release,
+    parse_release_tag_from_redirect, parse_sha256_manifest, sanitize_version_dir_name,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -452,8 +452,11 @@ fn check_latest_release_via_web(
         .build()
         .into();
 
-    let pkg_size = probe_asset_head(&probe_agent, &pkg_url, allow_localhost);
-    let sha_exists = probe_asset_head(&probe_agent, &sha_url, allow_localhost).is_some();
+    let pkg_size =
+        probe_asset_availability(&probe_agent, &no_redirect_agent, &pkg_url, allow_localhost);
+    let sha_exists =
+        probe_asset_availability(&probe_agent, &no_redirect_agent, &sha_url, allow_localhost)
+            .is_some();
 
     let release = build_fallback_release_info(
         &tag_name,
@@ -467,25 +470,57 @@ fn check_latest_release_via_web(
     Ok(Some(release))
 }
 
-fn probe_asset_head(agent: &ureq::Agent, url: &str, allow_localhost: bool) -> Option<u64> {
+fn probe_asset_availability(
+    probe_agent: &ureq::Agent,
+    no_redirect_agent: &ureq::Agent,
+    url: &str,
+    allow_localhost: bool,
+) -> Option<u64> {
     if !is_allowed_update_url(url, allow_localhost) {
         return None;
     }
-    let resp = agent
+    if let Ok(resp) = probe_agent
+        .get(url)
+        .header("User-Agent", &format!("MarkType/{CURRENT_VERSION}"))
+        .header("Range", "bytes=0-0")
+        .call()
+    {
+        let status = resp.status().as_u16();
+        if status == 206 {
+            let len = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+                .unwrap_or(0);
+            return Some(len);
+        }
+        if (200..300).contains(&status) {
+            let len = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            return Some(len);
+        }
+        if status == 416 {
+            return Some(0);
+        }
+        if status == 404 {
+            return None;
+        }
+    }
+
+    // Some presigned object-storage mirrors reject GET Range or cross-method probing;
+    // verify at least the initial GitHub release redirect/endpoint without following CDN redirects.
+    let head_resp = no_redirect_agent
         .head(url)
         .header("User-Agent", &format!("MarkType/{CURRENT_VERSION}"))
         .call()
         .ok()?;
-    let status = resp.status().as_u16();
-    if (200..300).contains(&status) {
-        let len = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        Some(len)
-    } else if status == 405 {
+    let status = head_resp.status().as_u16();
+    if (200..300).contains(&status) || matches!(status, 301 | 302 | 303 | 307 | 308) {
         Some(0)
     } else {
         None
@@ -1217,7 +1252,7 @@ exit $LASTEXITCODE
 
     #[test]
     fn rate_limited_api_falls_back_to_web_redirect_and_probes_assets() {
-        let (base, server) = spawn_test_http_server(4, |method, path| match (method, path) {
+        let (base, server) = spawn_test_http_server(5, |method, path| match (method, path) {
             ("GET", "/api/latest") => concat!(
                 "HTTP/1.1 403 Forbidden\r\n",
                 "X-RateLimit-Remaining: 0\r\n",
@@ -1229,15 +1264,23 @@ exit $LASTEXITCODE
                 "HTTP/1.1 302 Found\r\nLocation: {base}/releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 base = ""
             ),
-            ("HEAD", "/releases/download/v9.9.9/MarkType-windows-x64.zip") => concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Length: 12345\r\n",
+            ("GET", "/releases/download/v9.9.9/MarkType-windows-x64.zip") => concat!(
+                "HTTP/1.1 206 Partial Content\r\n",
+                "Content-Range: bytes 0-0/12345\r\n",
+                "Content-Length: 1\r\n",
+                "Connection: close\r\n\r\nP"
+            )
+            .to_owned(),
+            ("GET", "/releases/download/v9.9.9/MarkType-windows-x64.zip.sha256") => concat!(
+                "HTTP/1.1 403 Forbidden\r\n",
+                "Content-Length: 0\r\n",
                 "Connection: close\r\n\r\n"
             )
             .to_owned(),
             ("HEAD", "/releases/download/v9.9.9/MarkType-windows-x64.zip.sha256") => concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Length: 96\r\n",
+                "HTTP/1.1 302 Found\r\n",
+                "Location: https://objects.example.com/sha256\r\n",
+                "Content-Length: 0\r\n",
                 "Connection: close\r\n\r\n"
             )
             .to_owned(),

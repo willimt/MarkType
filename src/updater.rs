@@ -382,6 +382,16 @@ pub fn build_fallback_release_info(
     })
 }
 
+/// Extract total byte length from an HTTP `Content-Range` header (e.g. `bytes 0-0/12345`).
+pub fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total_part) = header.trim().rsplit_once('/')?;
+    let total = total_part.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok()
+}
+
 /// Extract a 64-char lowercase SHA-256 hex digest from a `.sha256` manifest.
 pub fn parse_sha256_manifest(raw: &str, expected_filename: &str) -> Option<String> {
     let expected_base = Path::new(expected_filename)
@@ -785,5 +795,13 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_content_range_total_extracts_known_totals() {
+        assert_eq!(parse_content_range_total("bytes 0-0/12345"), Some(12345));
+        assert_eq!(parse_content_range_total("bytes */0"), Some(0));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
     }
 }

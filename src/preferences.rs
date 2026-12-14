@@ -25,9 +25,141 @@ pub enum LineEndingPref {
     Crlf,
 }
 
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 252.0;
+pub const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
+
 pub const DEFAULT_TOC_WIDTH: f32 = 228.0;
 pub const MIN_TOC_WIDTH: f32 = 168.0;
 pub const MAX_TOC_WIDTH: f32 = 460.0;
+
+pub const MAX_RECENT_WORKSPACES: usize = 20;
+pub const MAX_WORKSPACE_SAVED_TABS: usize = 24;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceSession {
+    pub path: PathBuf,
+    pub open_tabs: Vec<PathBuf>,
+    pub active_file: Option<PathBuf>,
+}
+
+/// Normalize a workspace or file path for display and cross-session matching.
+pub fn normalize_workspace_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let raw = {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            stripped.to_owned()
+        } else {
+            s.into_owned()
+        }
+    };
+    #[cfg(not(windows))]
+    let raw = path.to_string_lossy().into_owned();
+
+    #[cfg(windows)]
+    {
+        let mut s = raw;
+        while s.ends_with(['\\', '/']) {
+            // Preserve root forms: "\", "X:\", "\\server\share\"
+            if s == r"\" || s == "/" {
+                break;
+            }
+            let bytes = s.as_bytes();
+            if bytes.len() == 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+                break;
+            }
+            if let Some(rest) = s.strip_prefix(r"\\") {
+                let slash_count = rest.matches(['\\', '/']).count();
+                if slash_count <= 1 {
+                    break;
+                }
+            }
+            s.pop();
+        }
+        PathBuf::from(s)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut s = raw;
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        PathBuf::from(s)
+    }
+}
+
+pub fn same_workspace_path(a: &Path, b: &Path) -> bool {
+    let na = normalize_workspace_path(a);
+    let nb = normalize_workspace_path(b);
+    #[cfg(windows)]
+    {
+        let sa = na.to_string_lossy().replace('/', r"\");
+        let sb = nb.to_string_lossy().replace('/', r"\");
+        sa.eq_ignore_ascii_case(&sb)
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
+}
+
+fn subsequence_gap_penalty(haystack: &str, needle: &str) -> Option<u32> {
+    let mut h_chars = haystack.chars().enumerate();
+    let mut first_pos = None;
+    let mut prev_pos = 0usize;
+    let mut gaps = 0usize;
+    for nc in needle.chars() {
+        let mut matched = None;
+        for (idx, hc) in h_chars.by_ref() {
+            if hc == nc {
+                matched = Some(idx);
+                break;
+            }
+        }
+        let idx = matched?;
+        if first_pos.is_some() {
+            gaps += idx.saturating_sub(prev_pos + 1);
+        } else {
+            first_pos = Some(idx);
+        }
+        prev_pos = idx;
+    }
+    Some((gaps.min(180) + first_pos.unwrap_or(0).min(180)) as u32)
+}
+
+/// Score a workspace candidate against a search query (lower is better; `None` excludes it).
+pub fn match_workspace_query(name: &str, display_path: &str, query: &str) -> Option<u32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let q_l = trimmed.to_lowercase();
+    let name_l = name.to_lowercase();
+    if name_l == q_l {
+        return Some(0);
+    }
+    if name_l.starts_with(&q_l) {
+        return Some(10 + (name_l.len().saturating_sub(q_l.len())).min(80) as u32);
+    }
+    if let Some(pos) = name_l.find(&q_l) {
+        return Some(100 + pos.min(90) as u32);
+    }
+    let path_l = display_path.to_lowercase();
+    if let Some(pos) = path_l.find(&q_l) {
+        return Some(200 + pos.min(90) as u32);
+    }
+    if let Some(penalty) = subsequence_gap_penalty(&name_l, &q_l) {
+        return Some(300 + penalty);
+    }
+    if let Some(penalty) = subsequence_gap_penalty(&path_l, &q_l) {
+        return Some(500 + penalty);
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -93,6 +225,7 @@ pub struct Preferences {
     pub toc_auto_open: bool,
     pub toc_position: TocPosition,
     pub toc_width: f32,
+    pub sidebar_width: f32,
     pub column_tier: ColumnTier,
     pub external_open_readonly: bool,
     pub allow_remote_images: bool,
@@ -104,6 +237,7 @@ pub struct Preferences {
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
     pub last_update_check_epoch: u64,
+    pub recent_workspaces: Vec<WorkspaceSession>,
     pub shortcuts: BTreeMap<String, String>,
     pub window_width: f32,
     pub window_height: f32,
@@ -131,6 +265,7 @@ impl Default for Preferences {
             toc_auto_open: true,
             toc_position: TocPosition::Right,
             toc_width: DEFAULT_TOC_WIDTH,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             column_tier: ColumnTier::Standard,
             external_open_readonly: true,
             allow_remote_images: false,
@@ -142,6 +277,7 @@ impl Default for Preferences {
             auto_check_updates: true,
             skipped_update_version: None,
             last_update_check_epoch: 0,
+            recent_workspaces: Vec::new(),
             shortcuts: BTreeMap::new(),
             window_width: 1220.0,
             window_height: 800.0,
@@ -161,6 +297,12 @@ impl Preferences {
         } else {
             DEFAULT_TOC_WIDTH
         };
+        self.sidebar_width = if self.sidebar_width.is_finite() {
+            self.sidebar_width
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+        } else {
+            DEFAULT_SIDEBAR_WIDTH
+        };
         self.window_width = self.window_width.clamp(800.0, 3840.0);
         self.window_height = self.window_height.clamp(560.0, 2160.0);
         if self.assets_subdir.trim().is_empty() {
@@ -171,7 +313,94 @@ impl Preferences {
             .take()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
+        for ws in &mut self.recent_workspaces {
+            ws.open_tabs.truncate(MAX_WORKSPACE_SAVED_TABS);
+        }
         self
+    }
+
+    pub fn workspace_session(&self, dir: &Path) -> Option<&WorkspaceSession> {
+        self.recent_workspaces
+            .iter()
+            .find(|ws| same_workspace_path(&ws.path, dir))
+    }
+
+    pub fn record_workspace(&mut self, dir: &Path) -> bool {
+        let normalized = normalize_workspace_path(dir);
+        if let Some(pos) = self
+            .recent_workspaces
+            .iter()
+            .position(|ws| same_workspace_path(&ws.path, &normalized))
+        {
+            if pos == 0 {
+                return false;
+            }
+            let mut entry = self.recent_workspaces.remove(pos);
+            entry.path = normalized;
+            self.recent_workspaces.insert(0, entry);
+            return true;
+        }
+        self.recent_workspaces.insert(
+            0,
+            WorkspaceSession {
+                path: normalized,
+                open_tabs: Vec::new(),
+                active_file: None,
+            },
+        );
+        self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
+        true
+    }
+
+    pub fn save_workspace_tabs(
+        &mut self,
+        dir: &Path,
+        open_tabs: Vec<PathBuf>,
+        active_file: Option<PathBuf>,
+    ) -> bool {
+        let normalized_dir = normalize_workspace_path(dir);
+        let mut deduped_tabs: Vec<PathBuf> = Vec::with_capacity(open_tabs.len());
+        for tab_path in open_tabs {
+            let norm = normalize_workspace_path(&tab_path);
+            if !deduped_tabs
+                .iter()
+                .any(|existing| same_workspace_path(existing, &norm))
+            {
+                deduped_tabs.push(norm);
+                if deduped_tabs.len() >= MAX_WORKSPACE_SAVED_TABS {
+                    break;
+                }
+            }
+        }
+        let norm_active = active_file.map(|p| normalize_workspace_path(&p));
+        let new_entry = WorkspaceSession {
+            path: normalized_dir.clone(),
+            open_tabs: deduped_tabs,
+            active_file: norm_active,
+        };
+        if let Some(pos) = self
+            .recent_workspaces
+            .iter()
+            .position(|ws| same_workspace_path(&ws.path, &normalized_dir))
+        {
+            if pos == 0 && self.recent_workspaces[0] == new_entry {
+                return false;
+            }
+            self.recent_workspaces.remove(pos);
+            self.recent_workspaces.insert(0, new_entry);
+            return true;
+        }
+        self.recent_workspaces.insert(0, new_entry);
+        self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
+        true
+    }
+
+    pub fn remove_workspace(&mut self, dir: &Path) -> bool {
+        let before = self.recent_workspaces.len();
+        self.recent_workspaces
+            .retain(|ws| !same_workspace_path(&ws.path, dir));
+        self.recent_workspaces.len() != before
     }
 
     pub fn effective_shortcut(&self, id: &str) -> Option<&str> {
@@ -233,6 +462,12 @@ pub const CUSTOMIZABLE_SHORTCUTS: &[ShortcutSpec] = &[
         label_zh: "打开文件夹",
         label_en: "Open Folder",
         default_win: "ctrl-shift-o",
+    },
+    ShortcutSpec {
+        id: "switch_workspace",
+        label_zh: "切换工作区",
+        label_en: "Switch Workspace",
+        default_win: "ctrl-alt-o",
     },
     ShortcutSpec {
         id: "save_doc",
@@ -543,6 +778,7 @@ mod tests {
         assert!(loaded.toc_auto_open);
         assert_eq!(loaded.toc_position, TocPosition::Right);
         assert!((loaded.toc_width - DEFAULT_TOC_WIDTH).abs() < f32::EPSILON);
+        assert!((loaded.sidebar_width - DEFAULT_SIDEBAR_WIDTH).abs() < f32::EPSILON);
         assert!(loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version, None);
         assert_eq!(loaded.last_update_check_epoch, 0);
@@ -588,6 +824,7 @@ mod tests {
             toc_auto_open: false,
             toc_position: TocPosition::Left,
             toc_width: 999.0,
+            sidebar_width: 999.0,
             ..Default::default()
         };
         save_preferences(dir.path(), &prefs).unwrap();
@@ -604,20 +841,25 @@ mod tests {
         assert!(!loaded.toc_auto_open);
         assert_eq!(loaded.toc_position, TocPosition::Left);
         assert!((loaded.toc_width - MAX_TOC_WIDTH).abs() < f32::EPSILON);
+        assert!((loaded.sidebar_width - MAX_SIDEBAR_WIDTH).abs() < f32::EPSILON);
 
         let too_narrow = Preferences {
             toc_width: 50.0,
+            sidebar_width: 50.0,
             ..Default::default()
         }
         .clamped();
         assert!((too_narrow.toc_width - MIN_TOC_WIDTH).abs() < f32::EPSILON);
+        assert!((too_narrow.sidebar_width - MIN_SIDEBAR_WIDTH).abs() < f32::EPSILON);
 
         let non_finite = Preferences {
             toc_width: f32::NAN,
+            sidebar_width: f32::NAN,
             ..Default::default()
         }
         .clamped();
         assert!((non_finite.toc_width - DEFAULT_TOC_WIDTH).abs() < f32::EPSILON);
+        assert!((non_finite.sidebar_width - DEFAULT_SIDEBAR_WIDTH).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -628,5 +870,97 @@ mod tests {
             assert_eq!(format_shortcut_display("f8"), "F8");
             assert_eq!(format_shortcut_display("ctrl-,"), "Ctrl+,");
         }
+    }
+
+    #[test]
+    fn workspace_history_records_promotes_saves_tabs_and_removes() {
+        let mut prefs = Preferences::default();
+        let ws_a = Path::new(if cfg!(windows) {
+            r"D:\Work\Alpha"
+        } else {
+            "/work/alpha"
+        });
+        let ws_b = Path::new(if cfg!(windows) {
+            r"D:\Work\Beta"
+        } else {
+            "/work/beta"
+        });
+        let tab1 = ws_a.join("README.md");
+        let tab2 = ws_a.join("notes.md");
+
+        assert!(prefs.record_workspace(ws_a));
+        assert!(!prefs.record_workspace(ws_a));
+        assert!(prefs.save_workspace_tabs(
+            ws_a,
+            vec![tab1.clone(), tab1.clone(), tab2.clone()],
+            Some(tab2.clone()),
+        ));
+        // Saving identical state again reports unchanged (avoids redundant disk writes).
+        assert!(!prefs.save_workspace_tabs(
+            ws_a,
+            vec![tab1.clone(), tab2.clone()],
+            Some(tab2.clone()),
+        ));
+
+        assert!(prefs.record_workspace(ws_b));
+        assert_eq!(prefs.recent_workspaces.len(), 2);
+        assert!(same_workspace_path(&prefs.recent_workspaces[0].path, ws_b));
+
+        // Promoting Alpha preserves its remembered open tabs and active file.
+        assert!(prefs.record_workspace(ws_a));
+        assert!(same_workspace_path(&prefs.recent_workspaces[0].path, ws_a));
+        let alpha_session = prefs.workspace_session(ws_a).unwrap();
+        assert_eq!(alpha_session.open_tabs.len(), 2);
+        assert_eq!(alpha_session.active_file.as_ref(), Some(&tab2));
+
+        #[cfg(windows)]
+        {
+            let ws_a_mixed = Path::new(r"\\?\d:\work\alpha\");
+            assert!(same_workspace_path(ws_a, ws_a_mixed));
+            assert!(!prefs.record_workspace(ws_a_mixed));
+        }
+
+        // Enforce MAX_RECENT_WORKSPACES cap.
+        for i in 0..(MAX_RECENT_WORKSPACES + 5) {
+            let p = PathBuf::from(if cfg!(windows) {
+                format!(r"D:\Work\Proj{i}")
+            } else {
+                format!("/work/proj{i}")
+            });
+            prefs.record_workspace(&p);
+        }
+        assert_eq!(prefs.recent_workspaces.len(), MAX_RECENT_WORKSPACES);
+
+        assert!(
+            prefs.remove_workspace(ws_b) || prefs.recent_workspaces.len() == MAX_RECENT_WORKSPACES
+        );
+        assert!(prefs.record_workspace(ws_b));
+        assert!(prefs.remove_workspace(ws_b));
+        assert!(prefs.workspace_session(ws_b).is_none());
+    }
+
+    #[test]
+    fn workspace_query_scoring_prefers_name_over_path_and_supports_fuzzy() {
+        assert_eq!(
+            match_workspace_query("MarkType", r"D:\GitProject\MarkType", "  "),
+            Some(0)
+        );
+        let exact =
+            match_workspace_query("MarkType", r"D:\GitProject\MarkType", "marktype").unwrap();
+        let prefix = match_workspace_query("MarkType", r"D:\GitProject\MarkType", "mark").unwrap();
+        let substr_name =
+            match_workspace_query("MarkType", r"D:\GitProject\MarkType", "type").unwrap();
+        let substr_path =
+            match_workspace_query("MarkType", r"D:\GitProject\MarkType", "gitproject").unwrap();
+        let fuzzy_name =
+            match_workspace_query("MarkType", r"D:\GitProject\MarkType", "mt").unwrap();
+        assert!(exact < prefix);
+        assert!(prefix < substr_name);
+        assert!(substr_name < substr_path);
+        assert!(substr_path < fuzzy_name);
+        assert_eq!(
+            match_workspace_query("MarkType", r"D:\GitProject\MarkType", "zzz"),
+            None
+        );
     }
 }

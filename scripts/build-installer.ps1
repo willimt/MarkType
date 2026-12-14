@@ -46,7 +46,7 @@ if (-not $isccPath) {
 }
 
 $verMatch = Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-$appVersion = if ($verMatch) { $verMatch.Matches[0].Groups[1].Value } else { "0.2.0" }
+$appVersion = if ($verMatch) { $verMatch.Matches[0].Groups[1].Value } else { "0.3.0" }
 
 & $isccPath "/DAppVersion=$appVersion" (Join-Path $Root "packaging\windows\setup.iss")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

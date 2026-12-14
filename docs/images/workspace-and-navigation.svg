@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 380" width="1120" height="380" role="img" aria-label="MarkType Zed-Style Workspace Switcher and Navigation">
+  <defs>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.06" />
+    </filter>
+  </defs>
+
+  <rect width="1120" height="380" rx="16" fill="#F2F5F5" />
+
+  <!-- Left Card: Zed-Style Workspace Switcher Modal -->
+  <g filter="url(#cardShadow)">
+    <rect x="24" y="22" width="540" height="336" rx="14" fill="#FFFFFF" stroke="#CFD9DA" stroke-width="1.2" />
+  </g>
+  <text x="48" y="54" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#182121">切换工作区</text>
+  <rect x="460" y="37" width="82" height="22" rx="6" fill="#EEF2F2" stroke="#D4DCDD" />
+  <text x="501" y="52" text-anchor="middle" font-family="'Consolas', monospace" font-size="11" fill="#465454">Ctrl+Alt+O</text>
+
+  <!-- Focused Search Input -->
+  <rect x="48" y="68" width="492" height="34" rx="8" fill="#FFFFFF" stroke="#366D6B" stroke-width="1.5" />
+  <text x="62" y="89.5" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" fill="#8A9999">搜索工作区名称或路径...</text>
+
+  <!-- Row 1: Current Workspace -->
+  <rect x="48" y="114" width="492" height="50" rx="8" fill="#F8FAFA" />
+  <path d="M62 132 H68 L70 134 H76 A1 1 0 0 1 77 135 V142 A1 1 0 0 1 76 143 H62 A1 1 0 0 1 61 142 V133 A1 1 0 0 1 62 132 Z" fill="none" stroke="#366D6B" stroke-width="1.4" />
+  <text x="86" y="135" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="600" fill="#182121">MarkType</text>
+  <rect x="156" y="121" width="38" height="18" rx="9" fill="#E1EEED" />
+  <text x="175" y="133.5" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="600" fill="#366D6B">当前</text>
+  <rect x="200" y="121" width="56" height="18" rx="9" fill="#EEF2F2" />
+  <text x="228" y="133.5" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5C6B6B">3 篇标签</text>
+  <text x="86" y="153" font-family="'Consolas', monospace" font-size="11" fill="#5C6B6B">D:\GitProject\MarkType</text>
+
+  <!-- Row 2: Highlighted Previous Workspace (2-key Ping-Pong) -->
+  <rect x="48" y="168" width="492" height="50" rx="8" fill="#E3EFEF" stroke="#B7CECD" stroke-width="1" />
+  <path d="M62 186 H68 L70 188 H76 A1 1 0 0 1 77 189 V196 A1 1 0 0 1 76 197 H62 A1 1 0 0 1 61 196 V187 A1 1 0 0 1 62 186 Z" fill="none" stroke="#5C6B6B" stroke-width="1.4" />
+  <text x="86" y="189" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="600" fill="#182121">tech-specs</text>
+  <rect x="164" y="175" width="56" height="18" rx="9" fill="#FFFFFF" />
+  <text x="192" y="187.5" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5C6B6B">4 篇标签</text>
+  <text x="86" y="207" font-family="'Consolas', monospace" font-size="11" fill="#465454">D:\Work\tech-specs</text>
+  <rect x="390" y="182" width="116" height="22" rx="6" fill="#FFFFFF" stroke="#B7CECD" />
+  <text x="448" y="197" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="600" fill="#366D6B">默认选中 · Enter 直达</text>
+  <path d="M518 189 L525 196 M525 189 L518 196" stroke="#5C6B6B" stroke-width="1.4" stroke-linecap="round" />
+
+  <!-- Row 3: Another Workspace -->
+  <rect x="48" y="222" width="492" height="50" rx="8" fill="#FFFFFF" />
+  <path d="M62 240 H68 L70 242 H76 A1 1 0 0 1 77 243 V250 A1 1 0 0 1 76 251 H62 A1 1 0 0 1 61 250 V241 A1 1 0 0 1 62 240 Z" fill="none" stroke="#5C6B6B" stroke-width="1.4" />
+  <text x="86" y="243" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="600" fill="#182121">notes</text>
+  <rect x="130" y="229" width="56" height="18" rx="9" fill="#EEF2F2" />
+  <text x="158" y="241.5" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5C6B6B">2 篇标签</text>
+  <text x="86" y="261" font-family="'Consolas', monospace" font-size="11" fill="#5C6B6B">D:\Documents\notes</text>
+  <path d="M518 243 L525 250 M525 243 L518 250" stroke="#8A9999" stroke-width="1.4" stroke-linecap="round" />
+
+  <!-- Modal Footer Divider & Actions -->
+  <line x1="48" y1="286" x2="540" y2="286" stroke="#EAEFEF" />
+  <rect x="234" y="302" width="126" height="34" rx="8" fill="#FFFFFF" stroke="#D4DCDD" />
+  <text x="297" y="323" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#465454">关闭当前工作区</text>
+  <rect x="370" y="302" width="170" height="34" rx="8" fill="#366D6B" />
+  <text x="455" y="323" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600" fill="#FFFFFF">打开其他文件夹...</text>
+
+  <!-- Right Card: Per-Workspace Tab Memory + Navigation -->
+  <g filter="url(#cardShadow)">
+    <rect x="584" y="22" width="512" height="336" rx="14" fill="#FFFFFF" stroke="#D8E0E0" stroke-width="1" />
+  </g>
+  <text x="608" y="54" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#182121">按工作区记忆会话与自由导航</text>
+  <text x="608" y="75" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#5C6B6B">切出自动快照打开标签与激活文件，切入即恢复上次写作现场</text>
+
+  <!-- Workspace A <-> B Exchange Diagram -->
+  <rect x="608" y="94" width="204" height="92" rx="10" fill="#F8FAFA" stroke="#DFE6E6" />
+  <text x="622" y="116" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">工作区 A · MarkType</text>
+  <rect x="622" y="128" width="84" height="22" rx="5" fill="#DCE9E8" />
+  <text x="664" y="143" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" fill="#366D6B">README.md</text>
+  <rect x="712" y="128" width="84" height="22" rx="5" fill="#EEF2F2" />
+  <text x="754" y="143" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" fill="#5C6B6B">guide.md</text>
+  <text x="622" y="172" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#5C6B6B">切出自动关闭干净标签</text>
+
+  <!-- Bidirectional Arrows -->
+  <path d="M820 132 H856" fill="none" stroke="#366D6B" stroke-width="1.8" />
+  <polygon points="854,128 862,132 854,136" fill="#366D6B" />
+  <path d="M860 150 H824" fill="none" stroke="#C85A36" stroke-width="1.8" />
+  <polygon points="826,146 818,150 826,154" fill="#C85A36" />
+
+  <rect x="868" y="94" width="204" height="92" rx="10" fill="#F8FAFA" stroke="#366D6B" stroke-opacity="0.55" />
+  <text x="882" y="116" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">工作区 B · tech-specs</text>
+  <rect x="882" y="128" width="84" height="22" rx="5" fill="#DCE9E8" />
+  <text x="924" y="143" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" fill="#366D6B">api-v2.md</text>
+  <rect x="972" y="128" width="84" height="22" rx="5" fill="#EEF2F2" />
+  <text x="1014" y="143" text-anchor="middle" font-family="'Consolas', monospace" font-size="10.5" fill="#5C6B6B">rfc.md</text>
+  <text x="882" y="172" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#366D6B">切入自动恢复上次标签组</text>
+
+  <!-- Dirty Draft Protection Banner -->
+  <rect x="608" y="198" width="464" height="36" rx="8" fill="#FDF5EE" stroke="#EBCBB2" />
+  <circle cx="626" cy="216" r="4" fill="#C85A36" />
+  <text x="640" y="220" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600" fill="#8C3E22">零丢字保护：任何工作区切换均自动保留所有未保存草稿标签</text>
+
+  <!-- 3 Compact Navigation Tiles -->
+  <g transform="translate(608, 250)">
+    <rect width="146" height="86" rx="10" fill="#F8FAFA" stroke="#DFE6E6" />
+    <text x="14" y="26" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">侧栏拖拽调宽</text>
+    <text x="14" y="47" font-family="'Consolas', monospace" font-size="11" fill="#366D6B">180 – 420 px</text>
+    <text x="14" y="68" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#5C6B6B">顶部胶囊一键切换</text>
+  </g>
+  <g transform="translate(767, 250)">
+    <rect width="146" height="86" rx="10" fill="#F8FAFA" stroke="#DFE6E6" />
+    <text x="14" y="26" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">目录自由停靠</text>
+    <text x="14" y="47" font-family="'Consolas', monospace" font-size="11" fill="#366D6B">右侧默认 / 左侧</text>
+    <text x="14" y="68" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#5C6B6B">窄屏悬浮 · 拖拽调宽</text>
+  </g>
+  <g transform="translate(926, 250)">
+    <rect width="146" height="86" rx="10" fill="#F8FAFA" stroke="#DFE6E6" />
+    <text x="14" y="26" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">命令面板 Ctrl+P</text>
+    <text x="14" y="47" font-family="'Consolas', monospace" font-size="11" fill="#366D6B">Cmd · Tab · H1-6</text>
+    <text x="14" y="68" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#5C6B6B">输入项目名直达工作区</text>
+  </g>
+</svg>

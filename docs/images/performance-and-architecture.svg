@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 360" width="1120" height="360" role="img" aria-label="MarkType Performance Benchmarks and Architecture">
+  <defs>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.06" />
+    </filter>
+  </defs>
+
+  <rect width="1120" height="360" rx="16" fill="#F2F5F5" />
+
+  <!-- Left Card: Performance Benchmarks -->
+  <g filter="url(#cardShadow)">
+    <rect x="24" y="22" width="526" height="316" rx="14" fill="#FFFFFF" stroke="#D8E0E0" stroke-width="1" />
+  </g>
+  <text x="48" y="54" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#182121">高频编辑基准与 Release 体积优化</text>
+  <text x="48" y="75" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#5C6B6B">基于源码行索引缓存与 Release Fat LTO 优化，大文档持续输入依旧毫秒响应</text>
+
+  <!-- Metric 1 -->
+  <g transform="translate(48, 96)">
+    <text x="0" y="14" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">孤立段落连续输入同步 Markdown</text>
+    <text x="478" y="14" text-anchor="end" font-family="'Consolas', monospace" font-size="12" font-weight="700" fill="#366D6B">22.36 ms → 0.58 ms (~39×)</text>
+    <rect x="0" y="24" width="478" height="8" rx="4" fill="#E6ECEC" />
+    <rect x="0" y="24" width="22" height="8" rx="4" fill="#366D6B" />
+  </g>
+
+  <!-- Metric 2 -->
+  <g transform="translate(48, 148)">
+    <text x="0" y="14" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">ATX 标题连续输入同步 Markdown</text>
+    <text x="478" y="14" text-anchor="end" font-family="'Consolas', monospace" font-size="12" font-weight="700" fill="#366D6B">23.99 ms → 0.53 ms (~45×)</text>
+    <rect x="0" y="24" width="478" height="8" rx="4" fill="#E6ECEC" />
+    <rect x="0" y="24" width="18" height="8" rx="4" fill="#366D6B" />
+  </g>
+
+  <!-- Metric 3 -->
+  <g transform="translate(48, 200)">
+    <text x="0" y="14" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600" fill="#182121">1.9 MiB 大文档定位与 1.6 万次全量替换</text>
+    <text x="478" y="14" text-anchor="end" font-family="'Consolas', monospace" font-size="12" font-weight="700" fill="#4466CC">0.067 ms 定位 · 2.50 ms 替换</text>
+    <rect x="0" y="24" width="478" height="8" rx="4" fill="#E6ECEC" />
+    <rect x="0" y="24" width="54" height="8" rx="4" fill="#4466CC" />
+  </g>
+
+  <!-- Metric 4: Release Size Cards -->
+  <g transform="translate(48, 254)">
+    <rect width="152" height="62" rx="9" fill="#F8FAFA" stroke="#DFE6E6" />
+    <text x="14" y="23" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#5C6B6B">可执行文件 (.exe)</text>
+    <text x="14" y="47" font-family="'Consolas', monospace" font-size="15" font-weight="700" fill="#182121">29.38 MiB</text>
+    <text x="138" y="46" text-anchor="end" font-family="'Consolas', monospace" font-size="11" font-weight="600" fill="#366D6B">-33.0%</text>
+  </g>
+  <g transform="translate(211, 254)">
+    <rect width="152" height="62" rx="9" fill="#F8FAFA" stroke="#DFE6E6" />
+    <text x="14" y="23" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#5C6B6B">便携版压缩包 (.zip)</text>
+    <text x="14" y="47" font-family="'Consolas', monospace" font-size="15" font-weight="700" fill="#182121">10.87 MiB</text>
+    <text x="138" y="46" text-anchor="end" font-family="'Consolas', monospace" font-size="11" font-weight="600" fill="#366D6B">-31.3%</text>
+  </g>
+  <g transform="translate(374, 254)">
+    <rect width="152" height="62" rx="9" fill="#F8FAFA" stroke="#DFE6E6" />
+    <text x="14" y="23" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#5C6B6B">安装向导 (.exe)</text>
+    <text x="14" y="47" font-family="'Consolas', monospace" font-size="15" font-weight="700" fill="#182121">9.42 MiB</text>
+    <text x="138" y="46" text-anchor="end" font-family="'Consolas', monospace" font-size="11" font-weight="600" fill="#366D6B">-23.4%</text>
+  </g>
+
+  <!-- Right Card: Layered Security Architecture -->
+  <g filter="url(#cardShadow)">
+    <rect x="570" y="22" width="526" height="316" rx="14" fill="#FFFFFF" stroke="#D8E0E0" stroke-width="1" />
+  </g>
+  <text x="594" y="54" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#182121">零 unsafe 分层架构与本地防丢保障</text>
+  <text x="594" y="75" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#5C6B6B">核心逻辑与界面完全解耦，Win32 边界严格隔离</text>
+
+  <!-- Layer 1 Left: Headless Core -->
+  <rect x="594" y="94" width="256" height="84" rx="10" fill="#EEF5F4" stroke="#366D6B" stroke-opacity="0.55" />
+  <text x="610" y="117" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#182121">Headless Core</text>
+  <rect x="716" y="102" width="122" height="19" rx="5" fill="#FFFFFF" stroke="#B7CECD" />
+  <text x="777" y="115" text-anchor="middle" font-family="'Consolas', monospace" font-size="9.5" font-weight="600" fill="#366D6B">unsafe_code=forbid</text>
+  <text x="610" y="140" font-family="'Consolas', monospace" font-size="10.5" fill="#465454">document · markdown · search</text>
+  <text x="610" y="158" font-family="'Consolas', monospace" font-size="10.5" fill="#465454">prose_engine · export · updater</text>
+
+  <!-- Layer 1 Right: Win32 Crate -->
+  <rect x="866" y="94" width="206" height="84" rx="10" fill="#FAF0EC" stroke="#C85A36" stroke-opacity="0.5" />
+  <text x="882" y="117" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#182121">marktype-win</text>
+  <rect x="984" y="102" width="76" height="19" rx="5" fill="#FFFFFF" stroke="#E6C3B7" />
+  <text x="1022" y="115" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="600" fill="#C85A36">Win32 隔离</text>
+  <text x="882" y="140" font-family="'Consolas', monospace" font-size="10.5" fill="#5C443B">Named Pipe · JumpList</text>
+  <text x="882" y="158" font-family="'Consolas', monospace" font-size="10.5" fill="#5C443B">HKCU Assoc · DIB/PNG</text>
+
+  <!-- Connectors Down -->
+  <path d="M722 178 V198" fill="none" stroke="#366D6B" stroke-width="1.6" />
+  <polygon points="718,196 722,204 726,196" fill="#366D6B" />
+  <path d="M969 178 V198" fill="none" stroke="#C85A36" stroke-width="1.6" />
+  <polygon points="965,196 969,204 973,196" fill="#C85A36" />
+
+  <!-- Layer 2: GPUI Shell -->
+  <rect x="594" y="206" width="478" height="68" rx="10" fill="#F8FAFA" stroke="#CFD9DA" stroke-width="1.1" />
+  <text x="612" y="230" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#182121">GPUI Desktop Shell  (src/desktop/)</text>
+  <text x="612" y="253" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#465454">GPU 加速工作台 · 三视图 · Zed 工作区 · 2D Math / Mermaid · 12 主题 · 在线更新</text>
+
+  <!-- Bottom Safety Strip -->
+  <rect x="594" y="288" width="152" height="28" rx="7" fill="#EEF2F2" />
+  <text x="670" y="306" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#182121">原子写盘 + 冲突检测</text>
+  <rect x="757" y="288" width="152" height="28" rx="7" fill="#EEF2F2" />
+  <text x="833" y="306" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#182121">防崩溃异步恢复草稿</text>
+  <rect x="920" y="288" width="152" height="28" rx="7" fill="#EEF2F2" />
+  <text x="996" y="306" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#182121">SHA-256 更新自动回滚</text>
+</svg>

@@ -83,7 +83,14 @@ impl RenderOnce for UiMenu {
             .gap(px(2.0))
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation()
-            });
+            })
+            .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_mouse_down(gpui_kit::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         for r in self.rows {
             menu = menu.child(r);
         }

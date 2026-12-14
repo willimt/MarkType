@@ -42,9 +42,10 @@ use crate::export::typst::{
 use crate::i18n::{tr, tr_count, tr_name};
 use crate::mv_core::document::DocumentStats;
 use crate::preferences::{
-    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, DEFAULT_TOC_WIDTH, LineEndingPref, MAX_TOC_WIDTH,
-    MIN_TOC_WIDTH, Preferences, TocPosition, format_shortcut_display, load_preferences,
-    save_preferences,
+    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, DEFAULT_SIDEBAR_WIDTH, DEFAULT_TOC_WIDTH,
+    LineEndingPref, MAX_SIDEBAR_WIDTH, MAX_TOC_WIDTH, MIN_SIDEBAR_WIDTH, MIN_TOC_WIDTH,
+    Preferences, TocPosition, WorkspaceSession, format_shortcut_display, load_preferences,
+    match_workspace_query, normalize_workspace_path, same_workspace_path, save_preferences,
 };
 use crate::projection::ViewMode;
 use crate::search::{compile_pattern, find_matches};
@@ -210,6 +211,17 @@ pub(crate) fn clamp_toc_width(raw_width: f32, canvas_w: f32) -> f32 {
         raw_width.clamp(MIN_TOC_WIDTH, max_for_canvas)
     } else {
         DEFAULT_TOC_WIDTH.min(max_for_canvas)
+    }
+}
+
+/// Clamp left workspace sidebar width against fixed bounds and viewport width
+/// so the main workspace keeps at least 520px.
+pub(crate) fn clamp_sidebar_width(raw_width: f32, vp_w: f32) -> f32 {
+    let max_for_vp = (vp_w - 520.0).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+    if raw_width.is_finite() {
+        raw_width.clamp(MIN_SIDEBAR_WIDTH, max_for_vp)
+    } else {
+        DEFAULT_SIDEBAR_WIDTH.min(max_for_vp)
     }
 }
 
@@ -395,6 +407,7 @@ pub(crate) enum OverlayKind {
     },
     EditorContextMenu(Point<Pixels>),
     CommandPalette,
+    WorkspaceSwitcher,
     ShortcutsHelp,
     Settings(SettingsTab),
     Export,
@@ -418,6 +431,12 @@ struct TocResizeDrag {
     on_right: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SidebarResizeDrag {
+    start_x: f32,
+    start_width: f32,
+}
+
 pub struct Workbench {
     preview: bool,
     app_data_dir: PathBuf,
@@ -430,6 +449,8 @@ pub struct Workbench {
     sidebar_open_docs_expanded: bool,
     sidebar_folder_expanded: bool,
     sidebar_recent_expanded: bool,
+    sidebar_resizing: Option<SidebarResizeDrag>,
+    sidebar_resize_hover: bool,
     toc_pinned: bool,
     toc_narrow_open: bool,
     toc_hover: bool,
@@ -452,6 +473,8 @@ pub struct Workbench {
     last_theme: Option<(String, bool, u8, String, String)>,
     cmd_palette_selected: usize,
     cmd_palette_scroll: ScrollHandle,
+    ws_switcher_selected: usize,
+    ws_switcher_scroll: ScrollHandle,
     toast: Option<(FeedbackTone, String, u64)>,
     toast_seq: u64,
     find: FindState,
@@ -471,6 +494,7 @@ pub struct Workbench {
     find_query_input: Entity<InputState>,
     find_replace_input: Entity<InputState>,
     cmd_palette_input: Entity<InputState>,
+    ws_switcher_input: Entity<InputState>,
     exp_title_input: Entity<InputState>,
     exp_subtitle_input: Entity<InputState>,
     exp_author_input: Entity<InputState>,
@@ -557,6 +581,10 @@ impl Workbench {
                 "输入命令、文件名或标题..."
             })
         });
+        let ws_switcher_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(prefs.language, "workspace.search_placeholder"))
+        });
         let exp_title_input = cx.new(|cx| InputState::new(window, cx));
         let exp_subtitle_input = cx.new(|cx| InputState::new(window, cx));
         let exp_author_input = cx.new(|cx| InputState::new(window, cx));
@@ -631,6 +659,8 @@ impl Workbench {
             sidebar_open_docs_expanded: false,
             sidebar_folder_expanded: true,
             sidebar_recent_expanded: false,
+            sidebar_resizing: None,
+            sidebar_resize_hover: false,
             toc_pinned: toc_auto_open,
             toc_narrow_open: false,
             toc_hover: false,
@@ -653,6 +683,8 @@ impl Workbench {
             last_theme: Some(initial_theme_key),
             cmd_palette_selected: 0,
             cmd_palette_scroll: ScrollHandle::new(),
+            ws_switcher_selected: 0,
+            ws_switcher_scroll: ScrollHandle::new(),
             toast: None,
             toast_seq: 0,
             find: FindState::default(),
@@ -671,6 +703,7 @@ impl Workbench {
             find_query_input,
             find_replace_input,
             cmd_palette_input,
+            ws_switcher_input,
             exp_title_input,
             exp_subtitle_input,
             exp_author_input,
@@ -699,8 +732,12 @@ impl Workbench {
             if let Some(folder) = journal.folder_root
                 && folder.is_dir()
             {
-                wb.folder_entries = scan_workspace_folder(&folder);
-                wb.folder_root = Some(folder);
+                let normalized = normalize_workspace_path(&folder);
+                wb.folder_entries = scan_workspace_folder(&normalized);
+                wb.folder_root = Some(normalized.clone());
+                if wb.prefs.record_workspace(&normalized) && !preview {
+                    wb.persist_prefs();
+                }
             }
             let mut active = 0;
             for (index, rdoc) in journal.docs.into_iter().enumerate() {
@@ -889,6 +926,19 @@ impl Workbench {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&self.ws_switcher_input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let empty = this.ws_switcher_input.read(cx).value().trim().is_empty();
+                    this.ws_switcher_selected = if empty {
+                        this.default_workspace_switcher_selection()
+                    } else {
+                        0
+                    };
+                    this.ws_switcher_scroll
+                        .scroll_to_item(this.ws_switcher_selected);
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&self.font_search_input, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.font_picker_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -904,6 +954,7 @@ impl Workbench {
         let fq_val = self.find_query_input.read(cx).value().to_string();
         let fr_val = self.find_replace_input.read(cx).value().to_string();
         let cp_val = self.cmd_palette_input.read(cx).value().to_string();
+        let ws_val = self.ws_switcher_input.read(cx).value().to_string();
         let fs_val = self.font_search_input.read(cx).value().to_string();
 
         self.sidebar_filter_input = cx.new(|cx| {
@@ -929,6 +980,11 @@ impl Workbench {
                 } else {
                     "输入命令、文件名或标题..."
                 })
+        });
+        self.ws_switcher_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(ws_val)
+                .placeholder(tr(lang, "workspace.search_placeholder"))
         });
         self.font_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1532,7 +1588,7 @@ impl Workbench {
                     }
                 }
             } else {
-                cx.open_url(&encode_file_url(&file_path));
+                cx.open_with_system(&system_open_path(&file_path));
             }
         } else {
             let msg = if self.prefs.language.is_english() {
@@ -1577,10 +1633,286 @@ impl Workbench {
     }
 
     fn open_workspace_folder(&mut self, dir: PathBuf) {
+        let dir = normalize_workspace_path(&dir);
         self.folder_entries = scan_workspace_folder(&dir);
-        self.folder_root = Some(dir);
+        self.folder_root = Some(dir.clone());
         self.sidebar_open = true;
+        self.sidebar_folder_expanded = true;
+        if self.prefs.record_workspace(&dir) && !self.preview {
+            self.persist_prefs();
+        }
         self.dirty_since = Some(Instant::now());
+    }
+
+    fn snapshot_current_workspace_tabs(&mut self) -> bool {
+        let Some(root) = self.folder_root.clone() else {
+            return false;
+        };
+        let open_tabs: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
+        let active_file = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
+        self.prefs
+            .save_workspace_tabs(&root, open_tabs, active_file)
+    }
+
+    fn workspace_display_name(path: &Path) -> String {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| display_path(path))
+    }
+
+    fn default_workspace_switcher_selection(&self) -> usize {
+        if self.prefs.recent_workspaces.len() >= 2
+            && self
+                .folder_root
+                .as_deref()
+                .is_some_and(|cur| same_workspace_path(cur, &self.prefs.recent_workspaces[0].path))
+        {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn open_workspace_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot_current_workspace_tabs() && !self.preview {
+            self.persist_prefs();
+        }
+        self.overlay = OverlayKind::WorkspaceSwitcher;
+        self.ws_switcher_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.ws_switcher_selected = self.default_workspace_switcher_selection();
+        self.ws_switcher_scroll
+            .scroll_to_item(self.ws_switcher_selected);
+        Self::focus_input(&self.ws_switcher_input, window, cx);
+        cx.notify();
+    }
+
+    fn switch_to_workspace(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let target = normalize_workspace_path(&dir);
+        if !target.is_dir() {
+            let msg = tr_name(
+                self.prefs.language,
+                "workspace.missing_toast",
+                &display_path(&target),
+            );
+            self.show_toast(FeedbackTone::Warning, msg, cx);
+            cx.notify();
+            return;
+        }
+
+        if self
+            .folder_root
+            .as_deref()
+            .is_some_and(|cur| same_workspace_path(cur, &target))
+        {
+            self.folder_entries = scan_workspace_folder(&target);
+            self.sidebar_open = true;
+            self.sidebar_folder_expanded = true;
+            self.overlay = OverlayKind::None;
+            self.focus_tab(self.active_tab, window, cx);
+            cx.notify();
+            return;
+        }
+
+        self.snapshot_current_workspace_tabs();
+        let (saved_tabs, saved_active) = self
+            .prefs
+            .workspace_session(&target)
+            .map(|s| (s.open_tabs.clone(), s.active_file.clone()))
+            .unwrap_or_default();
+
+        // Keep any unsaved drafts intact so switching workspaces never loses edits.
+        for i in (0..self.tabs.len()).rev() {
+            if !self.tabs[i].is_dirty(cx) {
+                self.tabs.remove(i);
+            }
+        }
+        let kept_dirty = self.tabs.len();
+
+        self.folder_root = Some(target.clone());
+        self.folder_entries = scan_workspace_folder(&target);
+        self.sidebar_open = true;
+        self.sidebar_folder_expanded = true;
+        self.sidebar_filter_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+
+        let mut restored_existing: Vec<PathBuf> = Vec::new();
+        let mut first_restored_idx: Option<usize> = None;
+        for p in saved_tabs {
+            if self.tabs.len() >= MAX_OPEN_TABS {
+                break;
+            }
+            if self.tabs.iter().any(|t| {
+                t.path
+                    .as_deref()
+                    .is_some_and(|tp| Self::same_file_path(tp, &p))
+            }) {
+                restored_existing.push(p);
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(loaded) = read_markdown_file(&p) {
+                if first_restored_idx.is_none() {
+                    first_restored_idx = Some(self.tabs.len());
+                }
+                let title = Self::workspace_display_name(&p);
+                self.push_tab_with_content(
+                    NewTabArgs {
+                        title,
+                        path: Some(p.clone()),
+                        file: Some(loaded.snapshot),
+                        saved_sha256: None,
+                        force_crlf: false,
+                        content: loaded.text,
+                        mode: ViewMode::LivePreview,
+                        recovered: false,
+                    },
+                    window,
+                    cx,
+                );
+                self.record_recent(&p, cx);
+                restored_existing.push(p);
+            }
+        }
+
+        if self.tabs.is_empty() {
+            self.push_tab_with_content(
+                NewTabArgs {
+                    title: tr(self.prefs.language, "app.untitled"),
+                    path: None,
+                    file: None,
+                    saved_sha256: None,
+                    force_crlf: false,
+                    content: String::new(),
+                    mode: ViewMode::LivePreview,
+                    recovered: false,
+                },
+                window,
+                cx,
+            );
+        }
+
+        let target_active_idx = saved_active
+            .as_deref()
+            .and_then(|ap| {
+                self.tabs.iter().position(|t| {
+                    t.path
+                        .as_deref()
+                        .is_some_and(|tp| Self::same_file_path(tp, ap))
+                })
+            })
+            .or(first_restored_idx)
+            .unwrap_or(0);
+        self.active_tab = target_active_idx.min(self.tabs.len().saturating_sub(1));
+        self.on_active_tab_changed(cx);
+        self.tab_scroll.scroll_to_item(self.active_tab);
+
+        let active_after = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.clone())
+            .filter(|p| {
+                restored_existing
+                    .iter()
+                    .any(|existing| Self::same_file_path(existing, p))
+            });
+        self.prefs
+            .save_workspace_tabs(&target, restored_existing, active_after);
+        if !self.preview {
+            self.persist_prefs();
+        }
+
+        self.overlay = OverlayKind::None;
+        self.dirty_since = Some(Instant::now());
+        self.focus_tab(self.active_tab, window, cx);
+
+        let ws_name = Self::workspace_display_name(&target);
+        let msg = if kept_dirty > 0 {
+            rust_i18n::t!(
+                "workspace.switched_kept_dirty",
+                locale = self.prefs.language.locale_code(),
+                name = ws_name,
+                count = kept_dirty
+            )
+            .to_string()
+        } else {
+            tr_name(self.prefs.language, "workspace.switched_toast", &ws_name)
+        };
+        self.show_toast(FeedbackTone::Info, msg, cx);
+        cx.notify();
+    }
+
+    fn close_current_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot_current_workspace_tabs() && !self.preview {
+            self.persist_prefs();
+        }
+        self.folder_root = None;
+        self.folder_entries.clear();
+        self.sidebar_filter_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.overlay = OverlayKind::None;
+        self.dirty_since = Some(Instant::now());
+        self.focus_tab(self.active_tab, window, cx);
+        self.show_toast(
+            FeedbackTone::Info,
+            tr(self.prefs.language, "workspace.closed_toast"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn build_workspace_switcher_rows(
+        &self,
+        cx: &Context<Self>,
+    ) -> Vec<(WorkspaceSession, bool, usize)> {
+        let query = self.ws_switcher_input.read(cx).value().to_string();
+        let trimmed = query.trim();
+
+        let mut candidates: Vec<WorkspaceSession> = self.prefs.recent_workspaces.clone();
+        if let Some(cur) = self.folder_root.as_deref()
+            && !candidates
+                .iter()
+                .any(|ws| same_workspace_path(&ws.path, cur))
+        {
+            candidates.insert(
+                0,
+                WorkspaceSession {
+                    path: normalize_workspace_path(cur),
+                    open_tabs: Vec::new(),
+                    active_file: None,
+                },
+            );
+        }
+
+        let live_tab_count = self.tabs.iter().filter(|t| t.path.is_some()).count();
+        let mut scored: Vec<(u32, usize, WorkspaceSession, bool, usize)> = Vec::new();
+        for (idx, ws) in candidates.into_iter().enumerate() {
+            let is_current = self
+                .folder_root
+                .as_deref()
+                .is_some_and(|cur| same_workspace_path(cur, &ws.path));
+            let name = Self::workspace_display_name(&ws.path);
+            let path_disp = display_path(&ws.path);
+            if let Some(score) = match_workspace_query(&name, &path_disp, &query) {
+                let tab_count = if is_current {
+                    live_tab_count
+                } else {
+                    ws.open_tabs.len()
+                };
+                scored.push((score, idx, ws, is_current, tab_count));
+            }
+        }
+        if !trimmed.is_empty() {
+            scored.sort_by_key(|(score, idx, _, _, _)| (*score, *idx));
+        }
+        scored
+            .into_iter()
+            .map(|(_, _, ws, cur, count)| (ws, cur, count))
+            .collect()
     }
 
     pub(super) fn can_open_external_paths(&self) -> bool {
@@ -1597,9 +1929,14 @@ impl Workbench {
         let mut first_err: Option<String> = None;
         // A batch requested by Explorer should never repeatedly replace the same tab.
         let batch = paths.len() > 1;
+        let has_files = paths.iter().any(|p| p.is_file());
         for p in paths {
             if p.is_dir() {
-                self.open_workspace_folder(p);
+                if !has_files {
+                    self.switch_to_workspace(p, window, cx);
+                } else {
+                    self.open_workspace_folder(p);
+                }
             } else if p.is_file() {
                 match self.open_file_in_batch(
                     &p,
@@ -1820,11 +2157,11 @@ impl Workbench {
         let ent = cx.entity();
         cx.spawn_in(window, async move |_, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     ent.update(cx, |wb, cx| {
                         for p in paths {
                             if p.is_dir() {
-                                wb.open_workspace_folder(p);
+                                wb.switch_to_workspace(p, window, cx);
                             }
                         }
                         cx.notify();
@@ -2125,6 +2462,9 @@ impl Workbench {
     }
 
     fn checkpoint_before_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.preview && self.snapshot_current_workspace_tabs() {
+            self.persist_prefs();
+        }
         if self.recovery.is_none() {
             return !self.tabs.iter().any(|tab| tab.is_dirty(cx));
         }
@@ -2144,6 +2484,9 @@ impl Workbench {
     }
 
     fn discard_and_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.preview && self.snapshot_current_workspace_tabs() {
+            self.persist_prefs();
+        }
         if self.recovery.is_some() {
             let mut journal = self.build_recovery_journal(cx);
             journal.discard_edits();
@@ -2173,6 +2516,7 @@ impl Workbench {
         let b = window.bounds();
         self.prefs.window_width = f32::from(b.size.width).clamp(800.0, 2400.0);
         self.prefs.window_height = f32::from(b.size.height).clamp(560.0, 1600.0);
+        self.snapshot_current_workspace_tabs();
         self.persist_prefs();
 
         if self.force_quit_confirmed {
@@ -2384,6 +2728,7 @@ impl Workbench {
         let b = window.bounds();
         self.prefs.window_width = f32::from(b.size.width).clamp(800.0, 2400.0);
         self.prefs.window_height = f32::from(b.size.height).clamp(560.0, 1600.0);
+        self.snapshot_current_workspace_tabs();
         self.persist_prefs();
         if !self.checkpoint_before_exit(cx) {
             return;
@@ -3519,6 +3864,17 @@ impl Workbench {
         }
     }
 
+    fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_resizing.take().is_some() {
+            self.prefs.sidebar_width = self
+                .prefs
+                .sidebar_width
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+            self.persist_prefs();
+            cx.notify();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_toc_nodes(
         &self,
@@ -3843,8 +4199,13 @@ impl Workbench {
                 Rc::new(move |window, cx| {
                     ent5.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
-                        let canvas_w = f32::from(window.viewport_size().width)
-                            - if wb.sidebar_open { 252.0 } else { 0.0 };
+                        let vp_w = f32::from(window.viewport_size().width);
+                        let sb_w = if wb.sidebar_open {
+                            clamp_sidebar_width(wb.prefs.sidebar_width, vp_w) + 6.0
+                        } else {
+                            0.0
+                        };
+                        let canvas_w = vp_w - sb_w;
                         wb.toggle_toc(canvas_w >= 1040.0, cx);
                     });
                 }),
@@ -3866,19 +4227,64 @@ impl Workbench {
             ));
             let ent6 = cx.entity();
             rows.push((
+                tr(self.prefs.language, "menu.switch_workspace"),
+                self.format_shortcut_hint("switch_workspace"),
+                Rc::new(move |w, cx| {
+                    ent6.update(cx, |wb, cx| {
+                        wb.open_workspace_switcher(w, cx);
+                    });
+                }),
+            ));
+            let ent7 = cx.entity();
+            rows.push((
                 tr(self.prefs.language, "menu.check_updates"),
                 format!("v{CURRENT_VERSION}"),
                 Rc::new(move |_, cx| {
-                    ent6.update(cx, |wb, cx| {
+                    ent7.update(cx, |wb, cx| {
                         wb.start_update_check(true, false, cx);
                     });
                 }),
             ));
         }
 
-        rows.into_iter()
+        let mut filtered: Vec<(String, String, UiCb)> = rows
+            .into_iter()
             .filter(|(l, _, _)| query.is_empty() || l.to_ascii_lowercase().contains(&query))
-            .collect()
+            .collect();
+
+        let ws_prefix = tr(self.prefs.language, "workspace.switch_prefix");
+        for ws in &self.prefs.recent_workspaces {
+            if self
+                .folder_root
+                .as_deref()
+                .is_some_and(|cur| same_workspace_path(cur, &ws.path))
+            {
+                continue;
+            }
+            let ws_name = Self::workspace_display_name(&ws.path);
+            let label = format!("{ws_prefix}{ws_name}");
+            let path_disp = display_path(&ws.path);
+            if !query.is_empty()
+                && !label.to_ascii_lowercase().contains(&query)
+                && !path_disp.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let target_dir = ws.path.clone();
+            let ent_ws = cx.entity();
+            filtered.push((
+                label,
+                path_disp,
+                Rc::new(move |w, cx| {
+                    let dir = target_dir.clone();
+                    ent_ws.update(cx, |wb, cx| {
+                        wb.switch_to_workspace(dir, w, cx);
+                    });
+                }),
+            ));
+        }
+
+        filtered
     }
 
     fn capture_modal_key_down(
@@ -3937,6 +4343,64 @@ impl Workbench {
             }
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        if matches!(self.overlay, OverlayKind::WorkspaceSwitcher) {
+            let rows = self.build_workspace_switcher_rows(cx);
+            let count = rows.len();
+            let query_empty = self.ws_switcher_input.read(cx).value().trim().is_empty();
+            match ev.keystroke.key.as_str() {
+                "escape" => {
+                    self.overlay = OverlayKind::None;
+                    self.focus_tab(self.active_tab, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "up" if count > 0 => {
+                    let cur = self.ws_switcher_selected.min(count - 1);
+                    self.ws_switcher_selected = if cur == 0 { count - 1 } else { cur - 1 };
+                    self.ws_switcher_scroll
+                        .scroll_to_item(self.ws_switcher_selected);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "down" if count > 0 => {
+                    let cur = self.ws_switcher_selected.min(count - 1);
+                    self.ws_switcher_selected = (cur + 1) % count;
+                    self.ws_switcher_scroll
+                        .scroll_to_item(self.ws_switcher_selected);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    if count > 0 {
+                        let idx = self.ws_switcher_selected.min(count - 1);
+                        let target = rows[idx].0.path.clone();
+                        self.switch_to_workspace(target, window, cx);
+                    } else if query_empty {
+                        self.overlay = OverlayKind::None;
+                        self.prompt_open_folder(window, cx);
+                        cx.notify();
+                    }
+                }
+                "delete" if query_empty && count > 0 => {
+                    let idx = self.ws_switcher_selected.min(count - 1);
+                    if !rows[idx].1 {
+                        let target = rows[idx].0.path.clone();
+                        if self.prefs.remove_workspace(&target) && !self.preview {
+                            self.persist_prefs();
+                        }
+                        let new_count = count - 1;
+                        self.ws_switcher_selected =
+                            self.ws_switcher_selected.min(new_count.saturating_sub(1));
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -4024,13 +4488,69 @@ impl Workbench {
                 cx.stop_propagation();
                 cx.notify();
             }
+        } else if Self::is_popup_menu(&self.overlay)
+            && !matches!(
+                ev.keystroke.key.as_str(),
+                "control" | "shift" | "alt" | "meta" | "super" | "platform" | "fn" | "capslock"
+            )
+        {
+            self.overlay = OverlayKind::None;
+            cx.notify();
         }
+    }
+
+    fn is_popup_menu(overlay: &OverlayKind) -> bool {
+        matches!(
+            overlay,
+            OverlayKind::FileMenu
+                | OverlayKind::TabListMenu
+                | OverlayKind::TabContextMenu { .. }
+                | OverlayKind::EditorContextMenu(_)
+        )
+    }
+
+    fn wrap_popup_menu(&self, positioned_menu: Div, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("popup-menu-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|wb, _, _, cx| {
+                    wb.overlay = OverlayKind::None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|wb, _, _, cx| {
+                    wb.overlay = OverlayKind::None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|wb, _, _, cx| {
+                    wb.overlay = OverlayKind::None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_scroll(cx.listener(|wb, _, _, cx| {
+                wb.overlay = OverlayKind::None;
+                cx.notify();
+            }))
+            .child(positioned_menu)
     }
 
     fn is_blocking_overlay(overlay: &OverlayKind) -> bool {
         matches!(
             overlay,
             OverlayKind::CommandPalette
+                | OverlayKind::WorkspaceSwitcher
                 | OverlayKind::ShortcutsHelp
                 | OverlayKind::Settings(_)
                 | OverlayKind::Export
@@ -4046,6 +4566,7 @@ impl Workbench {
     fn any_modal_input_focused(&self, window: &Window, cx: &App) -> bool {
         let inputs = [
             &self.cmd_palette_input,
+            &self.ws_switcher_input,
             &self.exp_title_input,
             &self.exp_subtitle_input,
             &self.exp_author_input,
@@ -4067,20 +4588,18 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn encode_file_url(path: &Path) -> String {
-    let raw = display_path(path).replace('\\', "/");
-    let mut encoded = String::with_capacity(raw.len() + 16);
-    for (idx, b) in raw.bytes().enumerate() {
-        let keep = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
-            || (b == b':' && idx == 1);
-        if keep {
-            encoded.push(b as char);
-        } else {
-            encoded.push_str(&format!("%{b:02X}"));
+fn system_open_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
         }
     }
-    format!("file:///{}", encoded.trim_start_matches('/'))
+    path.to_path_buf()
 }
 
 fn default_user_dir() -> PathBuf {
@@ -4155,7 +4674,13 @@ impl Render for Workbench {
         let vp_w = f32::from(vp_size.width);
         let vp_h = f32::from(vp_size.height);
         let ui_sz = f32::from(self.prefs.ui_scale) + 0.5;
-        let right_w = vp_w - if self.sidebar_open { 252.0 } else { 0.0 };
+        let sidebar_w = clamp_sidebar_width(self.prefs.sidebar_width, vp_w);
+        let right_w = vp_w
+            - if self.sidebar_open {
+                sidebar_w + 6.0
+            } else {
+                0.0
+            };
         let bar_w = if cfg!(target_os = "macos") {
             right_w.max(240.0)
         } else {
@@ -4657,6 +5182,7 @@ impl Render for Workbench {
         let sidebar_el = if self.sidebar_open {
             let ent_menu = cx.entity();
             let ent_sb = cx.entity();
+            let ent_ws_sb = cx.entity();
             let ent_sec_open = cx.entity();
             let ent_sec_folder = cx.entity();
             let ent_sec_recent = cx.entity();
@@ -4672,6 +5198,7 @@ impl Render for Workbench {
                     lang,
                     palette: pal,
                     ui_font_size: ui_sz,
+                    width: sidebar_w,
                     open_tabs: &open_tabs,
                     recent_paths: &self.recent_paths,
                     folder_root: self.folder_root.as_deref(),
@@ -4686,6 +5213,8 @@ impl Render for Workbench {
                     menu_open,
                     menu_shortcut_hint: String::new(),
                     sidebar_shortcut_hint: self.format_shortcut_hint("toggle_sidebar"),
+                    workspace_shortcut_hint: self.format_shortcut_hint("switch_workspace"),
+                    recent_workspace_count: self.prefs.recent_workspaces.len(),
                 },
                 SidebarCallbacks {
                     on_toggle_menu: Rc::new(move |_, cx| {
@@ -4701,7 +5230,14 @@ impl Render for Workbench {
                     on_toggle_sidebar: Rc::new(move |_, cx| {
                         ent_sb.update(cx, |wb, cx| {
                             wb.sidebar_open = !wb.sidebar_open;
+                            wb.sidebar_resizing = None;
+                            wb.sidebar_resize_hover = false;
                             cx.notify();
+                        });
+                    }),
+                    on_switch_workspace: Rc::new(move |w, cx| {
+                        ent_ws_sb.update(cx, |wb, cx| {
+                            wb.open_workspace_switcher(w, cx);
                         });
                     }),
                     on_toggle_open_docs: Rc::new(move |_, cx| {
@@ -4905,6 +5441,33 @@ impl Render for Workbench {
             editor_pane = editor_pane.child(writer);
         }
         if has_headings && !wide_toc_open {
+            if self.toc_narrow_open {
+                editor_pane = editor_pane.child(
+                    div()
+                        .id("toc-peek-backdrop")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|wb, _, _, cx| {
+                                wb.toc_narrow_open = false;
+                                wb.toc_hover = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|wb, _, _, cx| {
+                                wb.toc_narrow_open = false;
+                                wb.toc_hover = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
             let show_card = self.toc_hover || self.toc_narrow_open;
             let fp = pal.floating();
             let card_max_h = (vp_h - 140.0).clamp(180.0, 480.0);
@@ -4968,6 +5531,7 @@ impl Render for Workbench {
                                 .flex()
                                 .flex_col()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
                                         .h(px(36.0))
@@ -5490,7 +6054,10 @@ impl Render for Workbench {
             .child(footer_right);
 
         let blocking_modal = Self::is_blocking_overlay(&self.overlay);
-        let is_palette = matches!(self.overlay, OverlayKind::CommandPalette);
+        let is_palette = matches!(
+            self.overlay,
+            OverlayKind::CommandPalette | OverlayKind::WorkspaceSwitcher
+        );
         let is_settings = matches!(self.overlay, OverlayKind::Settings(_));
         let entered_non_palette_modal =
             blocking_modal && !is_palette && (!self.modal_was_open || self.modal_was_palette);
@@ -5514,6 +6081,61 @@ impl Render for Workbench {
         }
         self.modal_was_palette = is_palette;
         self.modal_was_settings = is_settings;
+
+        let sidebar_resize_handle = if self.sidebar_open {
+            let active_resize = self.sidebar_resizing.is_some();
+            let line_w = if active_resize || self.sidebar_resize_hover {
+                2.0
+            } else {
+                1.0
+            };
+            let line_color = if active_resize {
+                Palette::hsla(pal.accent)
+            } else if self.sidebar_resize_hover {
+                Palette::hsla_alpha(pal.accent, 0.72)
+            } else {
+                Palette::hsla_alpha(pal.edge(), 0.65)
+            };
+            Some(
+                div()
+                    .id("sidebar-resize-handle")
+                    .w(px(6.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .cursor_col_resize()
+                    .bg(rgb(pal.paper))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                        if wb.sidebar_resize_hover != *hovered {
+                            wb.sidebar_resize_hover = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                wb.prefs.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+                                wb.sidebar_resizing = None;
+                                wb.persist_prefs();
+                                cx.notify();
+                            } else {
+                                wb.sidebar_resizing = Some(SidebarResizeDrag {
+                                    start_x: f32::from(ev.position.x),
+                                    start_width: sidebar_w,
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(div().w(px(line_w)).h_full().bg(line_color)),
+            )
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("marktype-workbench")
@@ -5542,6 +6164,9 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|wb, _: &super::OpenFolder, window, cx| {
                 wb.prompt_open_folder(window, cx);
+            }))
+            .on_action(cx.listener(|wb, _: &super::SwitchWorkspace, window, cx| {
+                wb.open_workspace_switcher(window, cx);
             }))
             .on_action(cx.listener(|wb, _: &super::SaveDocument, window, cx| {
                 wb.save_active_tab(window, cx);
@@ -5602,6 +6227,8 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|wb, _: &super::ToggleSidebar, _, cx| {
                 wb.sidebar_open = !wb.sidebar_open;
+                wb.sidebar_resizing = None;
+                wb.sidebar_resize_hover = false;
                 cx.notify();
             }))
             .on_action(cx.listener(move |wb, _: &super::ToggleToc, _, cx| {
@@ -5664,7 +6291,9 @@ impl Render for Workbench {
                 window.focus(&wb.wb_focus, cx);
             }))
             .on_action(cx.listener(|wb, _: &super::Dismiss, window, cx| {
-                if wb.toc_resizing.is_some() {
+                if wb.sidebar_resizing.is_some() {
+                    wb.finish_sidebar_resize(cx);
+                } else if wb.toc_resizing.is_some() {
                     wb.finish_toc_resize(cx);
                 } else if step_escape_overlay(
                     &mut wb.overlay,
@@ -5692,24 +6321,10 @@ impl Render for Workbench {
             .on_action(cx.listener(|wb, _: &super::Quit, _, cx| {
                 wb.request_quit(cx);
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|wb, _, _, cx| {
-                    if matches!(
-                        wb.overlay,
-                        OverlayKind::FileMenu
-                            | OverlayKind::TabListMenu
-                            | OverlayKind::TabContextMenu { .. }
-                            | OverlayKind::EditorContextMenu(_)
-                    ) {
-                        wb.overlay = OverlayKind::None;
-                        cx.notify();
-                    }
-                }),
-            )
             .flex()
             .flex_row()
             .when_some(sidebar_el, |d, sb| d.child(sb))
+            .when_some(sidebar_resize_handle, |d, handle| d.child(handle))
             .child(
                 div()
                     .flex_1()
@@ -5722,6 +6337,40 @@ impl Render for Workbench {
                     .child(center_row)
                     .child(status_bar),
             );
+
+        if self.sidebar_resizing.is_some() {
+            root = root.child(
+                div()
+                    .id("sidebar-resize-capture")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .cursor_col_resize()
+                    .on_mouse_move(cx.listener(move |wb, ev: &MouseMoveEvent, _, cx| {
+                        let Some(drag) = wb.sidebar_resizing else {
+                            return;
+                        };
+                        if !wb.sidebar_open || ev.pressed_button != Some(MouseButton::Left) {
+                            wb.finish_sidebar_resize(cx);
+                            return;
+                        }
+                        let delta = f32::from(ev.position.x) - drag.start_x;
+                        let next_w = clamp_sidebar_width(drag.start_width + delta, vp_w);
+                        if (wb.prefs.sidebar_width - next_w).abs() >= 0.5 {
+                            wb.prefs.sidebar_width = next_w;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|wb, _, _, cx| wb.finish_sidebar_resize(cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|wb, _, _, cx| wb.finish_sidebar_resize(cx)),
+                    ),
+            );
+        }
 
         if self.toc_resizing.is_some() {
             root = root.child(
@@ -5795,6 +6444,7 @@ impl Render for Workbench {
                                     if let Some(t) = wb.tabs.get(wb.active_tab) {
                                         t.writer.update(cx, |v, cx| v.cut_current_selection(w, cx));
                                     }
+                                    cx.notify();
                                 });
                             }),
                     );
@@ -5811,6 +6461,7 @@ impl Render for Workbench {
                                         t.writer
                                             .update(cx, |v, cx| v.copy_current_selection(w, cx));
                                     }
+                                    cx.notify();
                                 });
                             }),
                     );
@@ -5828,6 +6479,7 @@ impl Render for Workbench {
                                             v.paste_from_clipboard(false, w, cx);
                                         });
                                     }
+                                    cx.notify();
                                 });
                             }),
                     );
@@ -5842,6 +6494,7 @@ impl Render for Workbench {
                                 if let Some(t) = wb.tabs.get(wb.active_tab) {
                                     t.writer.update(cx, |v, cx| v.select_all_content(w, cx));
                                 }
+                                cx.notify();
                             });
                         }),
                 );
@@ -5867,6 +6520,7 @@ impl Render for Workbench {
                                         t.writer
                                             .update(cx, |v, cx| v.insert_paragraph_above(w, cx));
                                     }
+                                    cx.notify();
                                 });
                             }),
                         )
@@ -5887,11 +6541,17 @@ impl Render for Workbench {
                                         t.writer
                                             .update(cx, |v, cx| v.insert_paragraph_below(w, cx));
                                     }
+                                    cx.notify();
                                 });
                             }),
                         );
                 }
-                root.child(div().absolute().top(px(top)).left(px(left)).child(menu))
+                root.child(
+                    self.wrap_popup_menu(
+                        div().absolute().top(px(top)).left(px(left)).child(menu),
+                        cx,
+                    ),
+                )
             }
             OverlayKind::FileMenu => {
                 let ent = cx.entity();
@@ -5922,223 +6582,240 @@ impl Render for Workbench {
                     ),
                 };
                 let max_menu_h = (vp_h - 60.0).max(240.0);
-                root.child(
-                    div().absolute().top(px(42.0)).left(px(8.0)).child(
-                        UiMenu::new("file-menu", pal)
-                            .width(248.0)
-                            .max_height(max_menu_h)
-                            .item(
-                                UiMenuRow::new("fm-new", tr(lang, "menu.new_doc"), pal)
-                                    .shortcut(self.format_shortcut_hint("new_doc"))
-                                    .icon(IconName::FilePlus)
-                                    .on_click(move |w, cx| {
+                let positioned = div().absolute().top(px(42.0)).left(px(8.0)).child(
+                    UiMenu::new("file-menu", pal)
+                        .width(248.0)
+                        .max_height(max_menu_h)
+                        .item(
+                            UiMenuRow::new("fm-new", tr(lang, "menu.new_doc"), pal)
+                                .shortcut(self.format_shortcut_hint("new_doc"))
+                                .icon(IconName::FilePlus)
+                                .on_click(move |w, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.overlay = OverlayKind::None;
+                                        wb.new_document(w, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-open", tr(lang, "menu.open_doc"), pal)
+                                .shortcut(self.format_shortcut_hint("open_doc"))
+                                .icon(IconName::FileText)
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
                                         ent.update(cx, |wb, cx| {
                                             wb.overlay = OverlayKind::None;
-                                            wb.new_document(w, cx);
+                                            cx.notify();
+                                            wb.prompt_open_file(w, cx);
                                         });
-                                    }),
+                                    }
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-folder", tr(lang, "menu.open_folder"), pal)
+                                .shortcut(self.format_shortcut_hint("open_folder"))
+                                .icon(IconName::FolderOpen)
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.overlay = OverlayKind::None;
+                                            cx.notify();
+                                            wb.prompt_open_folder(w, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-switch-ws", tr(lang, "menu.switch_workspace"), pal)
+                                .shortcut(self.format_shortcut_hint("switch_workspace"))
+                                .icon_spacer()
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.open_workspace_switcher(w, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-save", tr(lang, "menu.save_doc"), pal)
+                                .shortcut(self.format_shortcut_hint("save_doc"))
+                                .icon(IconName::Save)
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.overlay = OverlayKind::None;
+                                            wb.save_active_tab(w, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-save-as", tr(lang, "menu.save_as"), pal)
+                                .shortcut(self.format_shortcut_hint("save_as"))
+                                .icon_spacer()
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.overlay = OverlayKind::None;
+                                            wb.save_tab_at(wb.active_tab, true, w, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            UiMenuRow::new("fm-exp-typ", tr(lang, "menu.export_typst"), pal)
+                                .shortcut(self.format_shortcut_hint("export_typst"))
+                                .icon(IconName::FileDown)
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.open_export_dialog(ExportFormat::TypstPdf, cx);
+                                            wb.sync_export_inputs(w, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-exp-html", tr(lang, "menu.export_html"), pal)
+                                .shortcut(self.format_shortcut_hint("export_html"))
+                                .icon_spacer()
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.open_export_dialog(ExportFormat::Html, cx);
+                                            wb.sync_export_inputs(w, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            UiMenuRow::new("fm-find", tr(lang, "chrome.search_tooltip"), pal)
+                                .shortcut(self.format_shortcut_hint("open_replace"))
+                                .icon(IconName::Search)
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.overlay = OverlayKind::None;
+                                            wb.open_find(true, w, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-cmd", tr(lang, "menu.command_palette"), pal)
+                                .shortcut(self.format_shortcut_hint("command_palette"))
+                                .icon_spacer()
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.overlay = OverlayKind::CommandPalette;
+                                            wb.cmd_palette_input
+                                                .update(cx, |i, cx| i.set_value("", w, cx));
+                                            Self::focus_input(&wb.cmd_palette_input, w, cx);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            UiMenuRow::new("fm-appearance", app_mode_lbl, pal)
+                                .icon(app_icon_name)
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |w, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.prefs.appearance = match wb.prefs.appearance {
+                                                AppearanceMode::Light => AppearanceMode::Dark,
+                                                AppearanceMode::Dark => AppearanceMode::System,
+                                                AppearanceMode::System => AppearanceMode::Light,
+                                            };
+                                            wb.persist_prefs();
+                                            wb.sync_theme(w, cx);
+                                            wb.overlay = OverlayKind::None;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .item(
+                            UiMenuRow::new(
+                                "fm-updates",
+                                match &self.update_state {
+                                    UpdateState::Available(r) => tr_name(
+                                        lang,
+                                        "update.menu_available",
+                                        &r.version.to_string(),
+                                    ),
+                                    UpdateState::ReadyToInstall(s) => tr_name(
+                                        lang,
+                                        "update.menu_ready",
+                                        &s.release.version.to_string(),
+                                    ),
+                                    _ => tr(lang, "menu.check_updates"),
+                                },
+                                pal,
                             )
-                            .item(
-                                UiMenuRow::new("fm-open", tr(lang, "menu.open_doc"), pal)
-                                    .shortcut(self.format_shortcut_hint("open_doc"))
-                                    .icon(IconName::FileText)
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.overlay = OverlayKind::None;
-                                                wb.prompt_open_file(w, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                UiMenuRow::new("fm-folder", tr(lang, "menu.open_folder"), pal)
-                                    .shortcut(self.format_shortcut_hint("open_folder"))
-                                    .icon(IconName::FolderOpen)
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.overlay = OverlayKind::None;
-                                                wb.prompt_open_folder(w, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                UiMenuRow::new("fm-save", tr(lang, "menu.save_doc"), pal)
-                                    .shortcut(self.format_shortcut_hint("save_doc"))
-                                    .icon(IconName::Save)
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.overlay = OverlayKind::None;
-                                                wb.save_active_tab(w, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                UiMenuRow::new("fm-save-as", tr(lang, "menu.save_as"), pal)
-                                    .shortcut(self.format_shortcut_hint("save_as"))
-                                    .icon_spacer()
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.overlay = OverlayKind::None;
-                                                wb.save_tab_at(wb.active_tab, true, w, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                UiMenuRow::new("fm-exp-typ", tr(lang, "menu.export_typst"), pal)
-                                    .shortcut(self.format_shortcut_hint("export_typst"))
-                                    .icon(IconName::FileDown)
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.open_export_dialog(ExportFormat::TypstPdf, cx);
-                                                wb.sync_export_inputs(w, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                UiMenuRow::new("fm-exp-html", tr(lang, "menu.export_html"), pal)
-                                    .shortcut(self.format_shortcut_hint("export_html"))
-                                    .icon_spacer()
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.open_export_dialog(ExportFormat::Html, cx);
-                                                wb.sync_export_inputs(w, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                UiMenuRow::new("fm-find", tr(lang, "chrome.search_tooltip"), pal)
-                                    .shortcut(self.format_shortcut_hint("open_replace"))
-                                    .icon(IconName::Search)
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.overlay = OverlayKind::None;
-                                                wb.open_find(true, w, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                UiMenuRow::new("fm-cmd", tr(lang, "menu.command_palette"), pal)
-                                    .shortcut(self.format_shortcut_hint("command_palette"))
-                                    .icon_spacer()
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.overlay = OverlayKind::CommandPalette;
-                                                wb.cmd_palette_input
-                                                    .update(cx, |i, cx| i.set_value("", w, cx));
-                                                Self::focus_input(&wb.cmd_palette_input, w, cx);
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                UiMenuRow::new("fm-appearance", app_mode_lbl, pal)
-                                    .icon(app_icon_name)
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |w, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.prefs.appearance = match wb.prefs.appearance {
-                                                    AppearanceMode::Light => AppearanceMode::Dark,
-                                                    AppearanceMode::Dark => AppearanceMode::System,
-                                                    AppearanceMode::System => AppearanceMode::Light,
-                                                };
-                                                wb.persist_prefs();
-                                                wb.sync_theme(w, cx);
-                                                wb.overlay = OverlayKind::None;
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                UiMenuRow::new(
-                                    "fm-updates",
-                                    match &self.update_state {
-                                        UpdateState::Available(r) => tr_name(
-                                            lang,
-                                            "update.menu_available",
-                                            &r.version.to_string(),
-                                        ),
-                                        UpdateState::ReadyToInstall(s) => tr_name(
-                                            lang,
-                                            "update.menu_ready",
-                                            &s.release.version.to_string(),
-                                        ),
-                                        _ => tr(lang, "menu.check_updates"),
-                                    },
-                                    pal,
-                                )
-                                .icon(match &self.update_state {
-                                    UpdateState::Available(_)
-                                    | UpdateState::Downloading { .. }
-                                    | UpdateState::ReadyToInstall(_) => IconName::ArrowDown,
-                                    _ => IconName::Info,
-                                })
+                            .icon(match &self.update_state {
+                                UpdateState::Available(_)
+                                | UpdateState::Downloading { .. }
+                                | UpdateState::ReadyToInstall(_) => IconName::ArrowDown,
+                                _ => IconName::Info,
+                            })
+                            .on_click({
+                                let ent = cx.entity();
+                                move |_, cx| {
+                                    ent.update(cx, |wb, cx| {
+                                        wb.start_update_check(true, false, cx);
+                                    });
+                                }
+                            }),
+                        )
+                        .item(
+                            UiMenuRow::new("fm-settings", tr(lang, "menu.settings"), pal)
+                                .shortcut(self.format_shortcut_hint("settings"))
+                                .icon(IconName::Settings)
                                 .on_click({
                                     let ent = cx.entity();
                                     move |_, cx| {
                                         ent.update(cx, |wb, cx| {
-                                            wb.start_update_check(true, false, cx);
+                                            wb.sync_export_templates();
+                                            wb.open_font_picker = None;
+                                            wb.overlay =
+                                                OverlayKind::Settings(SettingsTab::General);
+                                            cx.notify();
                                         });
                                     }
                                 }),
-                            )
-                            .item(
-                                UiMenuRow::new("fm-settings", tr(lang, "menu.settings"), pal)
-                                    .shortcut(self.format_shortcut_hint("settings"))
-                                    .icon(IconName::Settings)
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |_, cx| {
-                                            ent.update(cx, |wb, cx| {
-                                                wb.sync_export_templates();
-                                                wb.open_font_picker = None;
-                                                wb.overlay =
-                                                    OverlayKind::Settings(SettingsTab::General);
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                UiMenuRow::new("fm-quit", tr(lang, "menu.quit"), pal)
-                                    .shortcut(self.format_shortcut_hint("quit"))
-                                    .icon_spacer()
-                                    .on_click({
-                                        let ent = cx.entity();
-                                        move |_, cx| {
-                                            ent.update(cx, |wb, cx| wb.request_quit(cx));
-                                        }
-                                    }),
-                            ),
-                    ),
-                )
+                        )
+                        .item(
+                            UiMenuRow::new("fm-quit", tr(lang, "menu.quit"), pal)
+                                .shortcut(self.format_shortcut_hint("quit"))
+                                .icon_spacer()
+                                .on_click({
+                                    let ent = cx.entity();
+                                    move |_, cx| {
+                                        ent.update(cx, |wb, cx| {
+                                            wb.overlay = OverlayKind::None;
+                                            wb.request_quit(cx);
+                                        });
+                                    }
+                                }),
+                        ),
+                );
+                root.child(self.wrap_popup_menu(positioned, cx))
             }
             OverlayKind::TabListMenu => {
                 let mut menu = UiMenu::new("tab-list-menu", pal)
@@ -6173,7 +6850,10 @@ impl Render for Workbench {
                             });
                         }),
                 );
-                root.child(div().absolute().top(px(42.0)).right(px(12.0)).child(menu))
+                root.child(self.wrap_popup_menu(
+                    div().absolute().top(px(42.0)).right(px(12.0)).child(menu),
+                    cx,
+                ))
             }
             OverlayKind::TabContextMenu { tab_idx, anchor } => {
                 let vp = window.viewport_size();
@@ -6220,6 +6900,7 @@ impl Render for Workbench {
                                             };
                                             wb.show_toast(FeedbackTone::Success, msg, cx);
                                         }
+                                        cx.notify();
                                     });
                                 }
                             }),
@@ -6237,8 +6918,9 @@ impl Render for Workbench {
                                                 .and_then(|t| t.path.as_ref())
                                                 .cloned()
                                             {
-                                                cx.reveal_path(&p);
+                                                cx.reveal_path(&system_open_path(&p));
                                             }
+                                            cx.notify();
                                         });
                                     }
                                 }),
@@ -6251,6 +6933,7 @@ impl Render for Workbench {
                                         ent.update(cx, |wb, cx| {
                                             wb.overlay = OverlayKind::None;
                                             wb.reload_tab_from_disk(tab_idx, cx);
+                                            cx.notify();
                                         });
                                     }
                                 }),
@@ -6312,7 +6995,12 @@ impl Render for Workbench {
                         }),
                 );
 
-                root.child(div().absolute().top(px(top)).left(px(left)).child(menu))
+                root.child(
+                    self.wrap_popup_menu(
+                        div().absolute().top(px(top)).left(px(left)).child(menu),
+                        cx,
+                    ),
+                )
             }
             OverlayKind::CommandPalette => {
                 let rows = self.build_command_palette_rows(cx);
@@ -6370,6 +7058,249 @@ impl Render for Workbench {
                                 .vertical_scrollbar(&self.cmd_palette_scroll),
                         ),
                 )
+            }
+            OverlayKind::WorkspaceSwitcher => {
+                let rows = self.build_workspace_switcher_rows(cx);
+                let sel_idx = self.ws_switcher_selected.min(rows.len().saturating_sub(1));
+
+                let list_area = if rows.is_empty() {
+                    let empty_key = if self.prefs.recent_workspaces.is_empty() {
+                        "workspace.empty"
+                    } else {
+                        "workspace.no_match"
+                    };
+                    div()
+                        .w_full()
+                        .py(px(28.0))
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(Palette::hsla(pal.muted))
+                        .child(tr(lang, empty_key))
+                        .into_any_element()
+                } else {
+                    let mut list = div()
+                        .id("ws-switcher-list")
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .max_h(px(300.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.ws_switcher_scroll);
+
+                    for (idx, (ws, is_current, tab_count)) in rows.into_iter().enumerate() {
+                        let selected = idx == sel_idx;
+                        let name = Self::workspace_display_name(&ws.path);
+                        let full_path = display_path(&ws.path);
+                        let tabs_badge = match tab_count {
+                            0 => None,
+                            1 => Some(tr(lang, "workspace.one_tab")),
+                            n => Some(tr_count(lang, "workspace.tabs_count", n)),
+                        };
+
+                        let pick_path = ws.path.clone();
+                        let ent_pick = cx.entity();
+                        let rm_path = ws.path;
+                        let ent_rm = cx.entity();
+
+                        let mut title_row = div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::hsla(pal.ink))
+                                    .child(name),
+                            );
+                        if is_current {
+                            title_row = title_row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(Palette::hsla_alpha(pal.accent, 0.14))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::hsla(pal.accent))
+                                    .child(tr(lang, "workspace.current_badge")),
+                            );
+                        }
+                        if let Some(tab_lbl) = tabs_badge {
+                            title_row = title_row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(Palette::hsla_alpha(
+                                        pal.ink,
+                                        if pal.dark { 0.08 } else { 0.05 },
+                                    ))
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::hsla(pal.muted))
+                                    .child(tab_lbl),
+                            );
+                        }
+
+                        let row = div()
+                            .id(("ws-row", idx))
+                            .w_full()
+                            .rounded(px(7.0))
+                            .when(selected, |d| d.bg(Palette::hsla(pal.accent_soft)))
+                            .hover(move |s| {
+                                s.bg(Palette::hsla(if selected {
+                                    pal.accent_soft
+                                } else {
+                                    pal.hover
+                                }))
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .pr(px(6.0))
+                            .child(
+                                div()
+                                    .id(("ws-pick", idx))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .cursor_pointer()
+                                    .on_click(move |_, w, cx| {
+                                        let dir = pick_path.clone();
+                                        ent_pick.update(cx, |wb, cx| {
+                                            wb.switch_to_workspace(dir, w, cx);
+                                        });
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(Palette::hsla(if is_current {
+                                                pal.accent
+                                            } else {
+                                                pal.muted
+                                            }))
+                                            .child(icon("folder").with_size(px(15.0))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(title_row)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(Palette::hsla(pal.muted))
+                                                    .child(full_path),
+                                            ),
+                                    ),
+                            )
+                            .when(!is_current, |d| {
+                                d.child(
+                                    IconButton::new(
+                                        ("ws-rm", idx),
+                                        "close",
+                                        tr(lang, "workspace.remove_tooltip"),
+                                        pal,
+                                    )
+                                    .compact()
+                                    .quiet()
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let dir = rm_path.clone();
+                                            ent_rm.update(cx, |wb, cx| {
+                                                if wb.prefs.remove_workspace(&dir) && !wb.preview {
+                                                    wb.persist_prefs();
+                                                }
+                                                let remaining =
+                                                    wb.build_workspace_switcher_rows(cx).len();
+                                                wb.ws_switcher_selected = wb
+                                                    .ws_switcher_selected
+                                                    .min(remaining.saturating_sub(1));
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
+                            });
+                        list = list.child(row);
+                    }
+
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(list)
+                        .vertical_scrollbar(&self.ws_switcher_scroll)
+                        .into_any_element()
+                };
+
+                let ent_d = cx.entity();
+                let ent_open = cx.entity();
+                let open_folder_hint = self.format_shortcut_hint("open_folder");
+                let open_other_label = if open_folder_hint.is_empty() {
+                    tr(lang, "workspace.open_other")
+                } else {
+                    format!(
+                        "{} ({})",
+                        tr(lang, "workspace.open_other"),
+                        open_folder_hint
+                    )
+                };
+
+                let mut dlg = UiDialog::new("ws-switcher-dlg", tr(lang, "workspace.title"), pal)
+                    .width(560.0)
+                    .on_dismiss(move |_, cx| {
+                        ent_d.update(cx, |wb, cx| {
+                            wb.overlay = OverlayKind::None;
+                            cx.notify();
+                        });
+                    })
+                    .child(UiTextField::new(&self.ws_switcher_input))
+                    .child(list_area);
+
+                if self.folder_root.is_some() {
+                    let ent_close = cx.entity();
+                    dlg = dlg.footer_action(
+                        UiButton::new("ws-close-cur", tr(lang, "workspace.close_current"), pal)
+                            .on_click(move |_, w, cx| {
+                                ent_close.update(cx, |wb, cx| {
+                                    wb.close_current_workspace(w, cx);
+                                });
+                            }),
+                    );
+                }
+
+                dlg = dlg.footer_action(
+                    UiButton::new("ws-open-other", open_other_label, pal)
+                        .tone(ButtonTone::Primary)
+                        .on_click(move |_, w, cx| {
+                            ent_open.update(cx, |wb, cx| {
+                                wb.overlay = OverlayKind::None;
+                                wb.prompt_open_folder(w, cx);
+                                cx.notify();
+                            });
+                        }),
+                );
+
+                root.child(dlg)
             }
             OverlayKind::ShortcutsHelp => {
                 let mut grid = div().grid().grid_cols(2).gap(px(8.0));
@@ -6585,7 +7516,9 @@ impl Render for Workbench {
                         on_reset_defaults: Rc::new(move |w, cx| {
                             ent8.update(cx, |wb, cx| {
                                 let prev_lang = wb.prefs.language;
+                                let prev_workspaces = wb.prefs.recent_workspaces.clone();
                                 wb.prefs = Preferences::default();
+                                wb.prefs.recent_workspaces = prev_workspaces;
                                 crate::i18n::set_language(wb.prefs.language);
                                 if wb.prefs.language != prev_lang {
                                     wb.rebuild_localized_inputs(w, cx);
@@ -6595,6 +7528,11 @@ impl Render for Workbench {
                                     .update(cx, |i, cx| i.set_value(assets_dir, w, cx));
                                 super::apply_custom_shortcuts(&wb.prefs.shortcuts, cx);
                                 wb.apply_prefs_to_tabs(cx);
+                                wb.toc_pinned = wb.prefs.toc_auto_open;
+                                wb.toc_resizing = None;
+                                wb.toc_resize_hover = false;
+                                wb.sidebar_resizing = None;
+                                wb.sidebar_resize_hover = false;
                                 wb.persist_prefs();
                                 wb.sync_theme(w, cx);
                                 wb.sync_export_templates();
@@ -6654,7 +7592,17 @@ impl Render for Workbench {
                                 if !wb.preview {
                                     let _ = std::fs::create_dir_all(&dir);
                                 }
-                                cx.reveal_path(&dir);
+                                let target = system_open_path(&dir);
+                                if target.exists() {
+                                    cx.open_with_system(&target);
+                                } else {
+                                    let msg = if wb.prefs.language.is_english() {
+                                        format!("Folder not found: {}", display_path(&target))
+                                    } else {
+                                        format!("未找到目录：{}", display_path(&target))
+                                    };
+                                    wb.show_toast(FeedbackTone::Warning, msg, cx);
+                                }
                             });
                         }),
                         on_check_updates: Rc::new(move |_, cx| {
@@ -6759,13 +7707,22 @@ impl Render for Workbench {
                         ent_go.update(cx, |wb, cx| wb.run_export(typ_only, w, cx));
                     }),
                     Rc::new(move |path, _, cx| {
-                        ent_open.update(cx, |_, cx| {
-                            let url = encode_file_url(&path);
-                            cx.open_url(&url);
+                        ent_open.update(cx, |wb, cx| {
+                            let target = system_open_path(&path);
+                            if target.exists() {
+                                cx.open_with_system(&target);
+                            } else {
+                                let msg = if wb.prefs.language.is_english() {
+                                    format!("Output file not found: {}", display_path(&target))
+                                } else {
+                                    format!("未找到导出文件：{}", display_path(&target))
+                                };
+                                wb.show_toast(FeedbackTone::Warning, msg, cx);
+                            }
                         });
                     }),
                     Rc::new(move |path, _, cx| {
-                        ent_rev.update(cx, |_, cx| cx.reveal_path(&path));
+                        ent_rev.update(cx, |_, cx| cx.reveal_path(&system_open_path(&path)));
                     }),
                     Rc::new(move |w, cx| {
                         ent_cl.update(cx, |wb, cx| {
@@ -7334,6 +8291,7 @@ mod tests {
         for kind in [
             OverlayKind::Export,
             OverlayKind::CommandPalette,
+            OverlayKind::WorkspaceSwitcher,
             OverlayKind::FileMenu,
             OverlayKind::UpdateDialog,
         ] {
@@ -7413,6 +8371,23 @@ mod tests {
     }
 
     #[test]
+    fn clamp_sidebar_width_protects_workspace_and_bounds() {
+        use crate::preferences::{DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
+
+        assert!(
+            (super::clamp_sidebar_width(DEFAULT_SIDEBAR_WIDTH, 1220.0) - DEFAULT_SIDEBAR_WIDTH)
+                .abs()
+                < 0.01
+        );
+        assert!((super::clamp_sidebar_width(80.0, 1220.0) - MIN_SIDEBAR_WIDTH).abs() < 0.01);
+        assert!((super::clamp_sidebar_width(900.0, 1220.0) - MAX_SIDEBAR_WIDTH).abs() < 0.01);
+        assert!((super::clamp_sidebar_width(350.0, 740.0) - 220.0).abs() < 0.01);
+        assert!(
+            (super::clamp_sidebar_width(f32::NAN, 1220.0) - DEFAULT_SIDEBAR_WIDTH).abs() < 0.01
+        );
+    }
+
+    #[test]
     fn clamp_toc_width_protects_editor_and_bounds() {
         use crate::preferences::{DEFAULT_TOC_WIDTH, MAX_TOC_WIDTH, MIN_TOC_WIDTH};
 
@@ -7424,6 +8399,24 @@ mod tests {
         // Tight wide canvas (1040 - 480 = 560 -> capped at MAX_TOC_WIDTH; 700 - 480 = 220)
         assert!((super::clamp_toc_width(350.0, 700.0) - 220.0).abs() < 0.01);
         assert!((super::clamp_toc_width(f32::NAN, 1220.0) - DEFAULT_TOC_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn system_open_path_preserves_unicode_and_strips_verbatim_prefix() {
+        let plain = Path::new(r"D:\work\project\客户反馈\需求说明书.pdf");
+        assert_eq!(super::system_open_path(plain), plain);
+
+        #[cfg(windows)]
+        {
+            let verbatim = Path::new(r"\\?\D:\work\project\客户反馈\需求说明书.pdf");
+            assert_eq!(super::system_open_path(verbatim), plain);
+
+            let unc = Path::new(r"\\?\UNC\server\share\文档.pdf");
+            assert_eq!(
+                super::system_open_path(unc),
+                Path::new(r"\\server\share\文档.pdf")
+            );
+        }
     }
 
     #[test]

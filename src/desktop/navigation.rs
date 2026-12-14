@@ -32,6 +32,7 @@ pub(crate) struct SidebarProps<'a> {
     pub lang: UiLanguage,
     pub palette: Palette,
     pub ui_font_size: f32,
+    pub width: f32,
     pub open_tabs: &'a [OpenTabSummary],
     pub recent_paths: &'a [PathBuf],
     pub folder_root: Option<&'a Path>,
@@ -46,11 +47,14 @@ pub(crate) struct SidebarProps<'a> {
     pub menu_open: bool,
     pub menu_shortcut_hint: String,
     pub sidebar_shortcut_hint: String,
+    pub workspace_shortcut_hint: String,
+    pub recent_workspace_count: usize,
 }
 
 pub(crate) struct SidebarCallbacks {
     pub on_toggle_menu: UiCb,
     pub on_toggle_sidebar: UiCb,
+    pub on_switch_workspace: UiCb,
     pub on_toggle_open_docs: UiCb,
     pub on_toggle_folder: UiCb,
     pub on_toggle_recent: UiCb,
@@ -71,6 +75,7 @@ pub(crate) fn render_sidebar(
         lang,
         palette,
         ui_font_size,
+        width,
         open_tabs,
         recent_paths,
         folder_root,
@@ -85,11 +90,14 @@ pub(crate) fn render_sidebar(
         menu_open,
         menu_shortcut_hint,
         sidebar_shortcut_hint,
+        workspace_shortcut_hint,
+        recent_workspace_count,
     } = props;
 
     let SidebarCallbacks {
         on_toggle_menu,
         on_toggle_sidebar,
+        on_switch_workspace,
         on_toggle_open_docs,
         on_toggle_folder,
         on_toggle_recent,
@@ -141,6 +149,95 @@ pub(crate) fn render_sidebar(
                     .active(menu_open)
                     .on_click(move |_, w, cx| on_toggle_menu(w, cx)),
                 ),
+        )
+        .child(
+            div()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .flex_1()
+                .min_w_0()
+                .mx(px(4.0))
+                .child({
+                    let switch_top_cb = on_switch_workspace.clone();
+                    let ws_label = folder_root
+                        .map(|root| {
+                            root.file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| display_path(root))
+                        })
+                        .unwrap_or_else(|| tr(lang, "sidebar.no_workspace_short"));
+                    let ws_tooltip = match (folder_root, workspace_shortcut_hint.is_empty()) {
+                        (Some(root), false) => format!(
+                            "{} — {} ({})",
+                            display_path(root),
+                            tr(lang, "sidebar.switch_workspace"),
+                            workspace_shortcut_hint
+                        ),
+                        (Some(root), true) => format!(
+                            "{} — {}",
+                            display_path(root),
+                            tr(lang, "sidebar.switch_workspace")
+                        ),
+                        (None, false) => format!(
+                            "{} ({})",
+                            tr(lang, "sidebar.switch_workspace"),
+                            workspace_shortcut_hint
+                        ),
+                        (None, true) => tr(lang, "sidebar.switch_workspace"),
+                    };
+                    Button::new("sb-workspace-pill")
+                        .ghost()
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(7.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .tooltip(ws_tooltip)
+                        .text_color(rgb(if folder_root.is_some() {
+                            palette.ink
+                        } else {
+                            palette.muted
+                        }))
+                        .on_click(move |_, w, cx| switch_top_cb(w, cx))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(if folder_root.is_some() {
+                                            palette.accent
+                                        } else {
+                                            palette.muted
+                                        }))
+                                        .child(icon("folder").with_size(px(13.0))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px((ui_font_size - 0.5).max(11.5)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate()
+                                        .child(ws_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(palette.muted))
+                                        .child(icon("chevron").with_size(px(11.0))),
+                                ),
+                        )
+                }),
         )
         .child(
             div()
@@ -354,9 +451,13 @@ pub(crate) fn render_sidebar(
 
     // ── 2. Local Folder (`本地目录`) ──────────────────────────────────────────
     let folder_title = folder_root
-        .and_then(|root| root.file_name())
-        .and_then(|n| n.to_str())
-        .map(str::to_owned)
+        .map(|root| {
+            root.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| display_path(root))
+        })
         .unwrap_or_else(|| tr(lang, "sidebar.local_folder"));
 
     let mut folder_hdr = div().flex().items_center().gap(px(2.0)).child(
@@ -484,6 +585,7 @@ pub(crate) fn render_sidebar(
             }
         } else {
             let open_hint_cb = on_open_folder.clone();
+            let switch_hint_cb = on_switch_workspace.clone();
             let hint_color = mix_rgb(palette.ink, palette.muted, 0.55);
             body = body.child(
                 div()
@@ -509,6 +611,49 @@ pub(crate) fn render_sidebar(
                             .child(tr(lang, "sidebar.local_folder_hint")),
                     ),
             );
+            if recent_workspace_count > 0 {
+                body = body.child(
+                    Button::new("sb-folder-switch-btn")
+                        .ghost()
+                        .mx(px(4.0))
+                        .mt(px(4.0))
+                        .h(px(30.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .text_color(rgb(palette.accent))
+                        .on_click(move |_, w, cx| switch_hint_cb(w, cx))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon("history").with_size(px(13.0)))
+                                        .child(
+                                            div()
+                                                .text_size(px(ui_font_size - 0.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(tr(lang, "sidebar.switch_workspace")),
+                                        ),
+                                )
+                                .when(!workspace_shortcut_hint.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(palette.muted))
+                                            .child(workspace_shortcut_hint.clone()),
+                                    )
+                                }),
+                        ),
+                );
+            }
         }
     }
 
@@ -632,11 +777,10 @@ pub(crate) fn render_sidebar(
     }
 
     div()
-        .w(px(252.0))
+        .w(px(width))
+        .flex_shrink_0()
         .h_full()
         .bg(rgb(palette.rail()))
-        .border_r_1()
-        .border_color(Palette::hsla_alpha(palette.edge(), 0.65))
         .flex()
         .flex_col()
         .child(header)
