@@ -191,6 +191,44 @@ fn request<'a>(md: &'a str, template_id: &'a str, output: &'a Path) -> TypstExpo
 }
 
 #[test]
+fn template_guide_examples_can_be_installed_and_exported() {
+    use marktype::export::typst::templates::import_template;
+    let guide = include_str!("../docs/PDF_EXPORT.md").replace("\r\n", "\n");
+    let snippet = |language: &str| {
+        guide
+            .split_once(&format!("```{language}\n"))
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let example = tmp.path().join("memo.typ");
+    let manifest = tmp.path().join("template.json");
+    let library = tmp.path().join("library");
+    fs::write(&example, snippet("typst")).unwrap();
+    fs::write(tmp.path().join("template.typ"), snippet("typst")).unwrap();
+    fs::write(&manifest, snippet("json")).unwrap();
+    let ext = if matches!(detect_typst(), TypstAvailability::Found { .. }) {
+        "pdf"
+    } else {
+        "typ"
+    };
+    for (index, file) in [example, manifest].into_iter().enumerate() {
+        let t = import_template(&library, &file, false).unwrap();
+        let dest = tmp.path().join(format!("sample-{index}.{ext}"));
+        let mut req = request("# Spring\n\nWalking the valley.", &t.id, &dest);
+        req.custom_templates_dir = Some(&library);
+        req.metadata.show_toc = t.defaults.show_toc;
+        req.metadata.show_cover = t.defaults.show_cover;
+        let result = run_typst_export(req).unwrap();
+        assert!(result.typ_source.contains("Walking the valley."));
+        assert_eq!(result.warning_count, 0, "{:?}", result.logs);
+    }
+}
+
+#[test]
 fn invalidated_package_cannot_replace_output_or_fall_back_to_a_builtin() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -401,7 +439,8 @@ fn builtin_templates_use_the_selected_publishing_language() {
     let tmp = tempfile::tempdir().unwrap();
     let installed = matches!(detect_typst(), TypstAvailability::Found { .. });
     let md = "---\nauthor: Morgan\n---\n\n# Intro\n\n> [!WARNING]\n> Check\n";
-    for id in ["tech-doc", "brief-report", "formal-spec"] {
+    for template in list_templates(None) {
+        let id = template.id.as_str();
         for english in [false, true] {
             let extension = if installed { "pdf" } else { "typ" };
             let path = tmp.path().join(format!("{id}-{english}.{extension}"));
@@ -413,10 +452,10 @@ fn builtin_templates_use_the_selected_publishing_language() {
                 assert!(source.contains("[Table of Contents]"));
                 assert!(source.contains(r#""Warning""#));
                 if id == "formal-spec" {
-                    assert!(
-                        source.contains("Author: #doc-author")
-                            && source.contains("Date: #doc-date")
-                    );
+                    assert!(source.contains(r#"author: "Author: ""#));
+                    assert!(source.contains(r#"date: "Date: ""#));
+                    assert!(source.contains("(mt-labels.author, doc-author)"));
+                    assert!(source.contains("(mt-labels.date, doc-date)"));
                 }
             } else {
                 assert!(source.contains(r#"lang: "zh""#));
@@ -426,6 +465,70 @@ fn builtin_templates_use_the_selected_publishing_language() {
                 assert!(fs::read(path).unwrap().starts_with(b"%PDF-"));
             }
         }
+    }
+}
+
+#[test]
+fn compact_print_layout_preserves_options_in_all_builtin_templates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let md = r#"---
+density: compact
+monochrome: true
+paper: A5
+margin: 14mm 18mm
+duplex: true
+header: chapter
+pageNumbers: false
+lineNumbers: true
+codeLanguage: false
+numberFigures: true
+documentId: DOC-017
+---
+# 测试报告
+
+## 进展
+
+参见[表 1](#tbl-1)。
+
+| 参数 | 结果 |
+| --- | --- |
+| 预览 | 通过 |
+
+~~~rust
+fn main() {}
+~~~
+"#;
+    let installed = matches!(detect_typst(), TypstAvailability::Found { .. });
+    for tpl in list_templates(None) {
+        let output = tmp.path().join(if installed {
+            "layout.pdf"
+        } else {
+            "layout.typ"
+        });
+        let result = run_typst_export(request(md, &tpl.id, &output)).unwrap();
+        assert_eq!(result.warning_count, 0, "{:?}", result.logs);
+        let source = &result.typ_source;
+        for setting in [
+            "mt-compact = true",
+            "mt-duplex = true",
+            "mt-mono = true",
+            "mt-print = true",
+            "mt-line-numbers = true",
+            "mt-code-language = false",
+            "mt-page-numbers = false",
+            "mt-number-figures = true",
+            "mt-chapter-break = false",
+            "show-cover = false",
+            "show-toc = false",
+            r#"mt-paper = "a5""#,
+            r#"mt-header = "chapter""#,
+            r#"mt-document-id = "DOC-017""#,
+        ] {
+            assert!(source.contains(setting), "{} missing {setting}", tpl.id);
+        }
+        assert!(!source.contains("\n= 测试报告"));
+        assert!(source.contains("\n= 进展"));
+        assert!(!source.contains("{{"));
     }
 }
 

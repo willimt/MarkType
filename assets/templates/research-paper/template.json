@@ -1,0 +1,53 @@
+{
+  "id": "research-paper",
+  "name": "学术论文",
+  "nameEn": "Research Paper",
+  "description": "酒红色刊头、分级编号与三线表，默认从题名和作者直接进入正文，适合论文与研究报告。",
+  "descriptionEn": "A burgundy journal masthead, numbered sections and three-line tables. Opens with the title and authors.",
+  "version": "1.0.0",
+  "author": "MarkType",
+  "tags": ["学术论文", "分级编号", "三线表"],
+  "tagsEn": ["Journal", "Numbering", "Three-line tables"],
+  "entry": "template.typ",
+  "defaults": {
+    "showCover": false,
+    "showToc": false,
+    "tocDepth": 3,
+    "shiftHeadings": true,
+    "chapterBreak": false,
+    "printFriendly": false,
+    "paper": "a4",
+    "margin": {
+      "top": "2.3cm",
+      "bottom": "2.4cm",
+      "left": "2.5cm",
+      "right": "2.5cm"
+    }
+  },
+  "labels": {
+    "toc": "目录",
+    "note": "说明",
+    "tip": "提示",
+    "important": "重要",
+    "warning": "注意",
+    "caution": "警告",
+    "author": "作者：",
+    "date": "日期：",
+    "version": "版本：",
+    "organization": "单位：",
+    "status": "状态："
+  },
+  "labelsEn": {
+    "toc": "Table of Contents",
+    "note": "Note",
+    "tip": "Tip",
+    "important": "Important",
+    "warning": "Warning",
+    "caution": "Caution",
+    "author": "Author: ",
+    "date": "Date: ",
+    "version": "Version: ",
+    "organization": "Organization: ",
+    "status": "Status: "
+  }
+}

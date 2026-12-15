@@ -5,8 +5,9 @@ use super::frontmatter::strip_frontmatter;
 use crate::export::raw_html::{InlineTags, Target, coalesce_html};
 use crate::export::{ExportImage, Footnotes, MermaidHook};
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -15,6 +16,7 @@ use std::path::Path;
 pub struct CompiledTypst {
     pub body: String,
     pub warnings: Vec<String>,
+    pub(super) omitted_title: bool,
 }
 
 /// Escape text inside normal Typst markup so arbitrary Markdown symbols never inject Typst code.
@@ -329,6 +331,7 @@ struct ListFrame {
     next_number: Option<u64>,
     indent: usize,
     child_indent: usize,
+    task_item: bool,
 }
 
 struct TableBuf {
@@ -338,7 +341,221 @@ struct TableBuf {
     rows: Vec<Vec<String>>,
     cur_row: Vec<String>,
     cur_cell: String,
+    cur_cell_width: usize,
+    col_widths: Vec<usize>,
     in_cell: bool,
+}
+
+fn visual_text_width(s: &str) -> usize {
+    s.chars()
+        .map(|ch| {
+            if ch.is_control() {
+                0
+            } else if ch.is_ascii() {
+                1
+            } else {
+                2
+            }
+        })
+        .sum()
+}
+
+fn compute_table_columns(cols: usize, col_widths: &[usize]) -> Vec<String> {
+    let widths: Vec<usize> = (0..cols)
+        .map(|c| col_widths.get(c).copied().unwrap_or(0).max(6))
+        .collect();
+    let total: usize = widths.iter().sum();
+    // An auto column takes its intrinsic width before any fr columns get a
+    // share. Mixing those units can leave a long identifier with zero width
+    // on A5 or in a nested list. Let Typst shrink wide tables as a whole.
+    // Three- and four-column comparison tables can usually span the measure.
+    // Account for the fixed insets so the shortest headings still fit on A5.
+    let comparison = matches!(cols, 3 | 4) && total <= 64;
+    if cols <= 2 || (total > 45 && !comparison) || widths.iter().any(|&w| w > 20) {
+        return vec!["auto".to_owned(); cols];
+    }
+    if widths.iter().all(|&w| w == widths[0]) {
+        vec!["1fr".to_owned(); cols]
+    } else {
+        let inset = if comparison { 6 } else { 0 };
+        widths
+            .into_iter()
+            .map(|w| format!("{}fr", w + inset))
+            .collect()
+    }
+}
+
+pub(super) fn markdown_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_MATH
+        | Options::ENABLE_GFM
+}
+
+/// Share plain text between title inference, duplicate detection and link slugs.
+pub(super) fn append_heading_text(plain: &mut String, event: &Event<'_>) {
+    match event {
+        Event::Text(text) => crate::export::highlight_runs(text, |run, _| plain.push_str(run)),
+        Event::Code(code) | Event::InlineMath(code) => plain.push_str(code),
+        Event::SoftBreak | Event::HardBreak => plain.push(' '),
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OpeningTitle<'a> {
+    Keep,
+    Auto(&'a str),
+    Hide,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CompilerOptions<'a> {
+    pub shift_headings: bool,
+    pub english: bool,
+    pub title: OpeningTitle<'a>,
+    pub number_figures: bool,
+}
+
+// Only these literal names and a positive integer can become Typst syntax.
+fn object_reference(fragment: &str) -> Option<String> {
+    let (kind, index) = fragment.split_once('-')?;
+    if !matches!(kind, "fig" | "tbl" | "eq") || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = index.parse::<u32>().ok()?;
+    (n > 0).then(|| format!("#mt-ref(\"{kind}\", {n})["))
+}
+
+struct HeadingScan {
+    min_heading: u8,
+    hide_title: bool,
+    slug_to_idx: HashMap<String, usize>,
+    referenced_headings: HashSet<usize>,
+}
+
+fn scan_headings_and_anchors(
+    body_md: &str,
+    md_opts: Options,
+    shift_headings: bool,
+    title: OpeningTitle<'_>,
+) -> HeadingScan {
+    let mut min_heading = u8::MAX;
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
+    let mut slug_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut candidate_slugs: Vec<String> = Vec::new();
+    let mut heading_idx = 0usize;
+    let mut in_heading = false;
+    let mut heading_plain = String::new();
+    let mut hide_title = false;
+
+    for (position, event) in Parser::new_ext(body_md, md_opts).enumerate() {
+        if in_heading {
+            append_heading_text(&mut heading_plain, &event);
+            // Plain title text cannot preserve inline media or footnotes.
+            if heading_idx == 1
+                && matches!(title, OpeningTitle::Auto(_))
+                && matches!(
+                    event,
+                    Event::Start(Tag::Image { .. })
+                        | Event::FootnoteReference(_)
+                        | Event::InlineMath(_)
+                        | Event::DisplayMath(_)
+                )
+            {
+                hide_title = false;
+            }
+        }
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                if position == 0 && level == HeadingLevel::H1 {
+                    hide_title = !matches!(title, OpeningTitle::Keep);
+                } else {
+                    if level == HeadingLevel::H1 && matches!(title, OpeningTitle::Auto(_)) {
+                        hide_title = false;
+                    }
+                    min_heading = min_heading.min(level as u8);
+                }
+                heading_idx += 1;
+                in_heading = true;
+                heading_plain.clear();
+            }
+            Event::End(TagEnd::Heading(level)) => {
+                in_heading = false;
+                if heading_idx == 1 {
+                    if let OpeningTitle::Auto(text) = title {
+                        hide_title &=
+                            !text.trim().is_empty() && heading_plain.trim() == text.trim();
+                    }
+                    if !hide_title {
+                        min_heading = min_heading.min(level as u8);
+                    }
+                }
+                let mut base = crate::mv_core::markdown::github_heading_slug(&heading_plain);
+                if base.is_empty() {
+                    base = format!("sec-{heading_idx}");
+                }
+                let mut slug = base.clone();
+                let mut suffix = slug_counts.get(&base).copied().unwrap_or(0);
+                while slug_counts.contains_key(&slug) {
+                    suffix += 1;
+                    slug = format!("{base}-{suffix}");
+                }
+                slug_counts.insert(base, suffix);
+                slug_counts.entry(slug.clone()).or_default();
+                slug_to_idx.insert(slug, heading_idx);
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if let Some(frag) = dest_url.trim().strip_prefix('#') {
+                    let slug = crate::mv_core::markdown::github_heading_slug(
+                        &crate::export::percent_decode_path(frag),
+                    );
+                    if !slug.is_empty() {
+                        candidate_slugs.push(slug);
+                    }
+                }
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                let mut rest = html.as_ref();
+                while let Some((_, after)) = rest.split_once('#') {
+                    let end = after
+                        .find(['"', '\'', ' ', '\t', '\r', '\n', '>', ')'])
+                        .unwrap_or(after.len());
+                    let frag = &after[..end];
+                    if !frag.is_empty() {
+                        let slug = crate::mv_core::markdown::github_heading_slug(
+                            &crate::export::percent_decode_path(frag),
+                        );
+                        if !slug.is_empty() {
+                            candidate_slugs.push(slug);
+                        }
+                    }
+                    rest = &after[end..];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut referenced_headings = HashSet::new();
+    for slug in candidate_slugs {
+        if let Some(&idx) = slug_to_idx.get(&slug) {
+            referenced_headings.insert(idx);
+        }
+    }
+
+    HeadingScan {
+        hide_title,
+        min_heading: if shift_headings && min_heading != u8::MAX {
+            min_heading
+        } else {
+            1
+        },
+        slug_to_idx,
+        referenced_headings,
+    }
 }
 
 pub fn compile_markdown_to_typst(
@@ -352,9 +569,13 @@ pub fn compile_markdown_to_typst(
         markdown,
         source_dir,
         assets_out_dir,
-        shift_headings,
         render_mermaid,
-        true,
+        CompilerOptions {
+            shift_headings,
+            english: true,
+            title: OpeningTitle::Keep,
+            number_figures: false,
+        },
     )
 }
 
@@ -362,46 +583,38 @@ pub(super) fn compile_markdown_to_typst_localized(
     markdown: &str,
     source_dir: Option<&Path>,
     assets_out_dir: &Path,
-    shift_headings: bool,
     render_mermaid: Option<MermaidHook<'_>>,
-    english: bool,
+    options: CompilerOptions<'_>,
 ) -> CompiledTypst {
+    let CompilerOptions {
+        shift_headings,
+        english,
+        title,
+        number_figures,
+    } = options;
     let body_md = strip_frontmatter(markdown);
     let body_start = markdown.len() - body_md.len();
     let mut mermaid = crate::export::MermaidRenderer::new(markdown, render_mermaid, english);
-    let md_opts = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM;
+    let md_opts = markdown_options();
 
     let mut out = String::with_capacity(body_md.len() * 2);
     let mut warnings = Vec::new();
 
     let mut list_stack: Vec<ListFrame> = Vec::new();
     let mut in_code: Option<(String, String)> = None;
-    let mut in_image: Option<ExportImage> = None;
+    let mut in_image: Option<(ExportImage, bool)> = None;
     let mut in_quote_callout: Vec<Option<BlockQuoteKind>> = Vec::new();
     let mut table_buf: Option<TableBuf> = None;
+    let mut table_number = 0usize;
     let mut footnotes = Footnotes::default();
 
-    // Detect minimum heading level if shift_headings is enabled
-    let min_heading = if shift_headings {
-        Parser::new_ext(body_md, md_opts)
-            .filter_map(|ev| match ev {
-                Event::Start(Tag::Heading { level, .. }) => Some(level as u8),
-                _ => None,
-            })
-            .min()
-            .unwrap_or(1)
-    } else {
-        1
-    };
+    let scan = scan_headings_and_anchors(body_md, md_opts, shift_headings, title);
+    let mut heading_idx = 0usize;
 
     let mut tags = InlineTags::default();
     let mut html_block = 0;
-    for (event, start) in coalesce_html(Parser::new_ext(body_md, md_opts)) {
+    let mut events = coalesce_html(Parser::new_ext(body_md, md_opts)).peekable();
+    while let Some((event, start)) = events.next() {
         if let Some((lang, mut code)) = in_code.take() {
             match event {
                 Event::Text(t) | Event::Code(t) => {
@@ -415,9 +628,13 @@ pub(super) fn compile_markdown_to_typst_localized(
                             write_asset(assets_out_dir, "mermaid", "svg", svg.as_bytes())
                         }) {
                             Ok(fname) => {
-                                out.push_str(&format!(
-                                    "#align(center)[#image(\"{fname}\", width: 92%)]\n\n"
-                                ));
+                                let diagram = format!("#image(\"{fname}\")");
+                                let content = if number_figures {
+                                    numbered_image(&diagram)
+                                } else {
+                                    diagram
+                                };
+                                out.push_str(&format!("#align(center)[{content}]\n\n"));
                                 continue;
                             }
                             Err(warning) => warnings.push(warning),
@@ -441,13 +658,27 @@ pub(super) fn compile_markdown_to_typst_localized(
             }
         }
 
-        if let Some(image) = &mut in_image {
+        if let Some((image, started_at_block)) = &mut in_image {
             match event {
                 Event::Text(t) | Event::Code(t) => {
                     image.alt.push_str(&t);
                 }
                 Event::End(TagEnd::Image) => {
-                    let snippet = render_image(image, source_dir, assets_out_dir, &mut warnings);
+                    let in_cell = table_buf.as_ref().is_some_and(|t| t.in_cell);
+                    let ends_at_para =
+                        matches!(events.peek(), Some((Event::End(TagEnd::Paragraph), _)));
+                    let standalone_block = *started_at_block && !in_cell && ends_at_para;
+                    if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
+                        tb.cur_cell_width += 12;
+                    }
+                    let snippet = render_image(
+                        image,
+                        source_dir,
+                        assets_out_dir,
+                        !standalone_block,
+                        options,
+                        &mut warnings,
+                    );
                     push_cell_or_out(&mut table_buf, &mut out, &snippet);
                     in_image = None;
                 }
@@ -463,23 +694,32 @@ pub(super) fn compile_markdown_to_typst_localized(
         }
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
-                let raw_lvl = level as usize;
-                let adj = if shift_headings && min_heading == 1 {
-                    raw_lvl
-                } else if shift_headings {
-                    (raw_lvl.saturating_sub(min_heading as usize - 1)).max(1)
-                } else {
-                    raw_lvl
-                };
-                out.push_str(&"=".repeat(adj.clamp(1, 6)));
+                heading_idx += 1;
+                if heading_idx == 1 && scan.hide_title {
+                    // Keep the original index and slug, but no visible heading,
+                    // page break, counter increment or outline entry.
+                    events.find(|(event, _)| matches!(event, Event::End(TagEnd::Heading(_))));
+                    if scan.referenced_headings.contains(&heading_idx) {
+                        out.push_str("#metadata(\"mt-title\") <mt-h-1>\n\n");
+                    }
+                    continue;
+                }
+                let adj = level as usize + 1 - scan.min_heading as usize;
+                out.push_str(&"=".repeat(adj));
                 out.push(' ');
             }
-            Event::End(TagEnd::Heading(_)) => out.push_str("\n\n"),
+            Event::End(TagEnd::Heading(_)) => {
+                if scan.referenced_headings.contains(&heading_idx) {
+                    out.push_str(&format!(" <mt-h-{heading_idx}>\n\n"));
+                } else {
+                    out.push_str("\n\n");
+                }
+            }
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => {
                 if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
                     tb.cur_cell.push(' ');
-                } else {
+                } else if !out.ends_with("\n\n") {
                     out.push_str("\n\n");
                 }
             }
@@ -517,6 +757,7 @@ pub(super) fn compile_markdown_to_typst_localized(
                     next_number: start_num,
                     indent,
                     child_indent: indent,
+                    task_item: false,
                 });
             }
             Event::End(TagEnd::List(_)) => {
@@ -530,6 +771,24 @@ pub(super) fn compile_markdown_to_typst_localized(
                     out.push('\n');
                 }
                 if let Some(frame) = list_stack.last_mut() {
+                    // Loose lists wrap the task marker in a paragraph.
+                    if matches!(events.peek(), Some((Event::Start(Tag::Paragraph), _))) {
+                        events.next();
+                    }
+                    out.push_str(&" ".repeat(frame.indent));
+                    if frame.next_number.is_none()
+                        && let Some((Event::TaskListMarker(checked), _)) = events.peek()
+                    {
+                        // Put the checkbox in the actual list marker slot so
+                        // wrapped lines and nested items align with the text.
+                        frame.task_item = true;
+                        frame.child_indent = frame.indent + 2;
+                        out.push_str(&format!(
+                            "#block(above: 0.6em, below: 0.6em)[#list(marker: [#mt-task({checked})], body-indent: 0.4em)["
+                        ));
+                        events.next();
+                        continue;
+                    }
                     // Typst aligns nested items with the text after the parent
                     // marker. Its width changes at 10., 100., and so on.
                     let marker = match &mut frame.next_number {
@@ -541,17 +800,25 @@ pub(super) fn compile_markdown_to_typst_localized(
                         None => "- ".to_owned(),
                     };
                     frame.child_indent = frame.indent + marker.len();
-                    out.push_str(&" ".repeat(frame.indent));
                     out.push_str(&marker);
                 }
             }
             Event::End(TagEnd::Item) => {
+                if let Some(frame) = list_stack.last_mut()
+                    && std::mem::take(&mut frame.task_item)
+                {
+                    out.push_str("]]");
+                }
                 if !out.ends_with('\n') {
                     out.push('\n');
                 }
             }
             Event::TaskListMarker(checked) => {
-                out.push_str(if checked { "☑ " } else { "☐ " });
+                out.push_str(if checked {
+                    "#mt-task(true) "
+                } else {
+                    "#mt-task(false) "
+                });
             }
             Event::Start(Tag::Table(aligns)) => {
                 table_buf = Some(TableBuf {
@@ -561,6 +828,8 @@ pub(super) fn compile_markdown_to_typst_localized(
                     rows: Vec::new(),
                     cur_row: Vec::new(),
                     cur_cell: String::new(),
+                    cur_cell_width: 0,
+                    col_widths: Vec::new(),
                     in_cell: false,
                 });
             }
@@ -590,11 +859,17 @@ pub(super) fn compile_markdown_to_typst_localized(
             Event::Start(Tag::TableCell) => {
                 if let Some(tb) = table_buf.as_mut() {
                     tb.cur_cell.clear();
+                    tb.cur_cell_width = 0;
                     tb.in_cell = true;
                 }
             }
             Event::End(TagEnd::TableCell) => {
                 if let Some(tb) = table_buf.as_mut() {
+                    let col_idx = tb.cur_row.len();
+                    if tb.col_widths.len() <= col_idx {
+                        tb.col_widths.resize(col_idx + 1, 0);
+                    }
+                    tb.col_widths[col_idx] = tb.col_widths[col_idx].max(tb.cur_cell_width);
                     let cell = std::mem::take(&mut tb.cur_cell).trim().to_owned();
                     tb.cur_row.push(cell);
                     tb.in_cell = false;
@@ -602,7 +877,12 @@ pub(super) fn compile_markdown_to_typst_localized(
             }
             Event::End(TagEnd::Table) => {
                 if let Some(tb) = table_buf.take() {
-                    let cols = tb.headers.len().max(1);
+                    let cols = tb
+                        .headers
+                        .len()
+                        .max(tb.rows.iter().map(Vec::len).max().unwrap_or(0))
+                        .max(1);
+                    let col_specs = compute_table_columns(cols, &tb.col_widths);
                     let aligns: Vec<&str> = (0..cols)
                         .map(
                             |i| match tb.aligns.get(i).copied().unwrap_or(Alignment::None) {
@@ -612,15 +892,22 @@ pub(super) fn compile_markdown_to_typst_localized(
                             },
                         )
                         .collect();
+                    if number_figures {
+                        table_number += 1;
+                        out.push_str("#mt-numbered-table(mt-table-head-style)[");
+                    }
                     out.push_str(&format!(
-                        "#table(\n  columns: ({}),\n  align: ({}),\n  stroke: 0.5pt + luma(200),\n  inset: 7pt,\n",
-                        vec!["auto"; cols].join(", "),
+                        "#table(\n  columns: ({}),\n  align: ({}),\n",
+                        col_specs.join(", "),
                         aligns.join(", ")
                     ));
                     out.push_str("  table.header(");
+                    if number_figures {
+                        out.push_str(&format!("mt-table-caption({table_number}, {cols}), "));
+                    }
                     for c in 0..cols {
                         let h = tb.headers.get(c).map(String::as_str).unwrap_or("");
-                        out.push_str(&format!("[#text(weight: \"bold\")[{h}]], "));
+                        out.push_str(&format!("[{h}], "));
                     }
                     out.push_str("),\n");
                     for row in &tb.rows {
@@ -630,7 +917,11 @@ pub(super) fn compile_markdown_to_typst_localized(
                         }
                         out.push('\n');
                     }
-                    out.push_str(")\n\n");
+                    if number_figures {
+                        out.push_str(&format!(") <mt-tbl-{table_number}>]\n\n"));
+                    } else {
+                        out.push_str(")\n\n");
+                    }
                 }
             }
             Event::Start(Tag::Strong) => push_cell_or_out(&mut table_buf, &mut out, "#strong["),
@@ -642,20 +933,45 @@ pub(super) fn compile_markdown_to_typst_localized(
             }
             Event::End(TagEnd::Strikethrough) => push_cell_or_out(&mut table_buf, &mut out, "]"),
             Event::Start(Tag::Link { dest_url, .. }) => {
-                let s = format!("#link(\"{}\")[", escape_typst_string(&dest_url));
+                let s = if let Some(frag) = dest_url.trim().strip_prefix('#') {
+                    let fragment = crate::export::percent_decode_path(frag);
+                    let slug = crate::mv_core::markdown::github_heading_slug(&fragment);
+                    if let Some(&idx) = scan.slug_to_idx.get(&slug) {
+                        format!("#link(<mt-h-{idx}>)[")
+                    } else if number_figures && let Some(reference) = object_reference(&fragment) {
+                        reference
+                    } else {
+                        format!("#link(\"{}\")[", escape_typst_string(&dest_url))
+                    }
+                } else {
+                    format!("#link(\"{}\")[", escape_typst_string(&dest_url))
+                };
                 push_cell_or_out(&mut table_buf, &mut out, &s);
             }
             Event::End(TagEnd::Link) => push_cell_or_out(&mut table_buf, &mut out, "]"),
             Event::Start(Tag::Image { dest_url, .. }) => {
-                in_image = Some(ExportImage {
-                    src: dest_url.to_string(),
-                    ..Default::default()
-                });
+                let in_cell = table_buf.as_ref().is_some_and(|t| t.in_cell);
+                let at_block_start = !in_cell && (out.is_empty() || out.ends_with('\n'));
+                in_image = Some((
+                    ExportImage {
+                        src: dest_url.to_string(),
+                        ..Default::default()
+                    },
+                    at_block_start,
+                ));
             }
             Event::Html(html) => {
                 html_block += 1;
-                let (snippet, partial) = Target::Typst.block(&html, |image| {
-                    render_image(image, source_dir, assets_out_dir, &mut warnings)
+                let in_cell = table_buf.as_ref().is_some_and(|t| t.in_cell);
+                let (snippet, partial) = Target::Typst(&scan.slug_to_idx).block(&html, |image| {
+                    render_image(
+                        image,
+                        source_dir,
+                        assets_out_dir,
+                        in_cell,
+                        options,
+                        &mut warnings,
+                    )
                 });
                 if partial {
                     warnings.push(format!("HTML block {html_block} contains unsupported media or excessive nesting. Check the exported content."));
@@ -664,13 +980,28 @@ pub(super) fn compile_markdown_to_typst_localized(
             }
             Event::InlineHtml(html) => {
                 if let Some(image) = ExportImage::from_html(&html) {
-                    let snippet = render_image(&image, source_dir, assets_out_dir, &mut warnings);
+                    let in_cell = table_buf.as_ref().is_some_and(|t| t.in_cell);
+                    let at_block_start = !in_cell && (out.is_empty() || out.ends_with('\n'));
+                    let ends_at_para =
+                        matches!(events.peek(), Some((Event::End(TagEnd::Paragraph), _)));
+                    let inline = !(at_block_start && ends_at_para);
+                    if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
+                        tb.cur_cell_width += 12;
+                    }
+                    let snippet = render_image(
+                        &image,
+                        source_dir,
+                        assets_out_dir,
+                        inline,
+                        options,
+                        &mut warnings,
+                    );
                     push_cell_or_out(&mut table_buf, &mut out, &snippet);
                 } else if html.to_ascii_lowercase().contains("<img") {
                     warnings
                         .push("Skipped unsupported HTML image markup in Typst build".to_owned());
                 } else {
-                    let snippet = tags.render(&html, Target::Typst);
+                    let snippet = tags.render(&html, Target::Typst(&scan.slug_to_idx));
                     push_cell_or_out(&mut table_buf, &mut out, &snippet);
                 }
             }
@@ -691,14 +1022,23 @@ pub(super) fn compile_markdown_to_typst_localized(
                 push_cell_or_out(&mut table_buf, &mut out, &reference);
             }
             Event::Text(text) => {
+                if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
+                    tb.cur_cell_width += visual_text_width(&text);
+                }
                 let esc = escape_typst_text_with_highlights(&text);
                 push_cell_or_out(&mut table_buf, &mut out, &esc);
             }
             Event::Code(code) => {
+                if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
+                    tb.cur_cell_width += visual_text_width(&code) + 2;
+                }
                 let s = format!("#raw(\"{}\")", escape_typst_string(&code));
                 push_cell_or_out(&mut table_buf, &mut out, &s);
             }
             Event::InlineMath(latex) => {
+                if let Some(tb) = table_buf.as_mut().filter(|t| t.in_cell) {
+                    tb.cur_cell_width += latex.trim().chars().count().clamp(4, 24);
+                }
                 let expr = latex_to_typst_math(&latex);
                 let s = format!("${expr}$");
                 push_cell_or_out(&mut table_buf, &mut out, &s);
@@ -709,7 +1049,7 @@ pub(super) fn compile_markdown_to_typst_localized(
             }
             Event::SoftBreak => push_cell_or_out(&mut table_buf, &mut out, " "),
             Event::HardBreak => push_cell_or_out(&mut table_buf, &mut out, "\\\n"),
-            Event::Rule => out.push_str("#line(length: 100%, stroke: 0.6pt + luma(200))\n\n"),
+            Event::Rule => out.push_str("#line(length: 100%)\n\n"),
             _ => {}
         }
     }
@@ -731,6 +1071,7 @@ pub(super) fn compile_markdown_to_typst_localized(
     CompiledTypst {
         body: out,
         warnings,
+        omitted_title: scan.hide_title,
     }
 }
 
@@ -742,10 +1083,16 @@ fn push_cell_or_out(table_buf: &mut Option<TableBuf>, out: &mut String, s: &str)
     }
 }
 
+fn numbered_image(img_expr: &str) -> String {
+    format!("#figure([{img_expr}], caption: figure.caption(separator: [])[])")
+}
+
 fn render_image(
     image: &ExportImage,
     source_dir: Option<&Path>,
     assets_out_dir: &Path,
+    inline: bool,
+    options: CompilerOptions<'_>,
     warnings: &mut Vec<String>,
 ) -> String {
     let Some(name) = copy_image_for_typst(&image.src, source_dir, assets_out_dir) else {
@@ -753,22 +1100,52 @@ fn render_image(
             "Skipped unresolvable image in Typst build: {}",
             image.src
         ));
-        return escape_typst_text(&format!("[图片: {}]", image.alt));
+        let label = if options.english { "Image" } else { "图片" };
+        return escape_typst_text(&format!("[{label}: {}]", image.alt));
     };
+    let mut img_args = vec![format!("\"{name}\"")];
+    if let Some(width) = image.width {
+        let points = width as f64 * 0.75;
+        if inline {
+            img_args.push(format!("width: {points}pt"));
+        } else {
+            img_args.push(format!("width: calc.min({points}pt, size.width)"));
+        }
+    }
+    if !image.alt.is_empty() {
+        img_args.push(format!("alt: \"{}\"", escape_typst_string(&image.alt)));
+    }
+    let img_expr = format!("#image({})", img_args.join(", "));
+    if inline {
+        return format!("#box[{img_expr}]");
+    }
     let align = match image.align.as_deref() {
         Some("left") => "left",
         Some("right") => "right",
         _ => "center",
     };
-    let alt = escape_typst_string(&image.alt);
-    if let Some(width) = image.width {
-        // Convert CSS pixels at 96 dpi to points and fit narrow page/table columns.
-        let points = width as f64 * 0.75;
-        format!(
-            "#layout(size => [#align({align})[#image(\"{name}\", width: calc.min({points}pt, size.width), alt: \"{alt}\")]])\n\n"
-        )
+    let trimmed_alt = image.alt.trim();
+    let aligned = if !trimmed_alt.is_empty() || options.number_figures {
+        let fig = if trimmed_alt.is_empty() {
+            numbered_image(&img_expr)
+        } else {
+            format!(
+                "#figure([{img_expr}], caption: [{}])",
+                escape_typst_text(trimmed_alt)
+            )
+        };
+        if align == "center" {
+            format!("#align(center)[{fig}]")
+        } else {
+            format!("#[#show figure: set align({align}); #align({align})[{fig}]]")
+        }
     } else {
-        format!("#align({align})[#image(\"{name}\", width: 88%, alt: \"{alt}\")]\n\n")
+        format!("#align({align})[{img_expr}]")
+    };
+    if image.width.is_some() {
+        format!("#layout(size => [{aligned}])\n\n")
+    } else {
+        format!("{aligned}\n\n")
     }
 }
 
@@ -834,21 +1211,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn comparison_tables_share_spare_width_without_constraining_long_fields() {
+        assert_eq!(
+            compute_table_columns(4, &[8, 14, 20, 8]),
+            ["14fr", "20fr", "26fr", "14fr"]
+        );
+        assert_eq!(compute_table_columns(4, &[14, 14, 14, 14]), ["1fr"; 4]);
+        assert_eq!(compute_table_columns(2, &[8, 14]), ["auto"; 2]);
+        assert_eq!(compute_table_columns(4, &[8, 14, 48, 8]), ["auto"; 4]);
+    }
+
+    #[test]
+    fn wide_tables_and_code_wrap_without_altering_the_source() {
+        use crate::export::typst::{
+            default_metadata_for_doc,
+            runner::{TypstAvailability, compile_typst_to_pdf, detect_typst},
+            templates::{apply_template, list_templates},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = "longIdentifierWithoutSpaces".repeat(8);
+        let md = format!(
+            "Path `{token}`\n\n| ID | Type | Default | Notes |\n|---|---|---|---|\n\
+             | `{token}` | Boolean | 2026-12-15 | use when online |\n\n\
+             ~~~rust\nlet value = \"{token}\";\n\nprintln!(\"{{value}}\");\n~~~"
+        );
+        let compiled = compile_markdown_to_typst(&md, None, dir.path(), false, None);
+        assert!(compiled.body.contains("columns: (auto, auto, auto, auto)"));
+        assert_eq!(compiled.body.matches(&token).count(), 3);
+        let TypstAvailability::Found { path, .. } = detect_typst() else {
+            return;
+        };
+        let mut meta = default_metadata_for_doc(&md, "Code");
+        meta.paper = "a5".into();
+        meta.show_cover = false;
+        meta.show_toc = false;
+        meta.layout.line_numbers = true;
+        let typ = dir.path().join("wrap.typ");
+        let pdf = dir.path().join("wrap.pdf");
+        // Count actual rendered lines through their height. A clipped or
+        // unbreakable long token compiled without warnings before this fix.
+        let body = format!(
+            r#"{}
+
+#context {{
+  let token = "{token}"
+  assert(measure(raw(token), width: 120pt).height > 30pt)
+  assert(measure(raw(token, block: true), width: 120pt).height > 50pt)
+}}
+"#,
+            compiled.body
+        );
+        for template in list_templates(None) {
+            fs::write(&typ, apply_template(&template, &meta, &body)).unwrap();
+            compile_typst_to_pdf(&path, &typ, &pdf)
+                .unwrap_or_else(|error| panic!("{}: {error}", template.id));
+        }
+    }
+
+    #[test]
     fn image_width_and_alignment_work_independently_and_missing_images_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("figure.svg"), "<svg/>").unwrap();
         let md = r#"<img src="figure.svg" width="120" />
 
-<p align="right"><img src="figure.svg" /></p>
+<p align="right"><img src="figure.svg" alt="Diagram" /></p>
 
 <img src="missing.svg" alt="Missing" />"#;
         let result = compile_markdown_to_typst(md, Some(dir.path()), dir.path(), false, None);
-        assert!(result.body.contains("#align(left)"));
-        assert!(result.body.contains("calc.min(90pt, size.width)"));
-        assert!(result.body.contains("#align(right)"));
-        assert!(result.body.contains("Missing"));
+        assert!(result.body.contains("#align(left)"), "{}", result.body);
+        assert!(
+            result.body.contains("calc.min(90pt, size.width)"),
+            "{}",
+            result.body
+        );
+        assert!(result.body.contains("#align(right)"), "{}", result.body);
+        assert!(
+            result.body.contains("caption: [Diagram]"),
+            "{}",
+            result.body
+        );
+        assert!(
+            result.body.contains("\\[Image: Missing\\]"),
+            "{}",
+            result.body
+        );
         assert_eq!(result.warnings.len(), 1);
         assert!(result.warnings[0].contains("missing.svg"));
+
+        let zh = compile_markdown_to_typst_localized(
+            "<img src=\"missing.svg\" alt=\"缺失\" />",
+            Some(dir.path()),
+            dir.path(),
+            None,
+            CompilerOptions {
+                shift_headings: false,
+                english: false,
+                title: OpeningTitle::Keep,
+                number_figures: false,
+            },
+        );
+        assert!(zh.body.contains("\\[图片: 缺失\\]"), "{}", zh.body);
     }
 
     #[test]

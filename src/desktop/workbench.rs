@@ -3,7 +3,10 @@
 
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
-use crate::desktop::export_dialog::{ExportDialogState, ExportFormat, render_export_dialog};
+use crate::desktop::export_dialog::gallery::{GalleryAction, Pane as GalleryPane};
+use crate::desktop::export_dialog::{
+    ExportDialogState, ExportFormat, TemplateChoices, render_export_dialog,
+};
 use crate::desktop::find_bar::{FindState, render_find_bar};
 use crate::desktop::highlight;
 use crate::desktop::math_preview::{rasterize_math_png, render_math_lightbox_body};
@@ -34,10 +37,10 @@ use crate::desktop::updater::{
 use crate::desktop::writer::{Changed, LightboxContent, Writer};
 use crate::export::html::{HtmlExportOptions, export_to_html_with_report};
 use crate::export::typst::{
-    TypstExportRequest, default_metadata_for_doc,
+    TypstExportRequest, default_metadata_for_doc, export_targets_template_dir,
     frontmatter::parse_frontmatter,
-    run_typst_export_localized,
-    templates::{list_templates, user_templates_dir},
+    run_selected_export,
+    templates::{scan_templates, user_templates_dir},
 };
 use crate::i18n::{tr, tr_count, tr_name};
 use crate::mv_core::document::DocumentStats;
@@ -77,56 +80,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-pub(crate) const WELCOME_SAMPLE: &str = r#"---
-title: "MarkType — 落笔如诗，排版成章"
-subtitle: "原生 Rust · GPUI 即时渲染 · Typst 出版级导出"
-author: "MarkType"
----
-
-# 欢迎使用 MarkType
-
-**MarkType** 是一款面向长文写作与技术出版的本地优先原生 Markdown 编辑器。默认采用 **Live Preview（即时渲染）**：光标离开时呈现精致排版，光标所在行自动展开源码标记，按 `Ctrl+Shift+M` 可随时切换纯源码视图。
-
-> [!TIP]
-> 在空行输入 `/` 可唤起双栏斜杠菜单。选中文字后可使用浮动格式条。按 `Ctrl+Shift+P` 或点击左上角主菜单中的“导出 Typst PDF”即可生成 PDF。
-
-## 核心特性概览
-
-| 模块 | 快捷键 | 能力说明 |
-| :--- | :---: | :--- |
-| 全局命令面板 | `Ctrl+P` | 切文档、开文件、跳大纲与切换工作区 |
-| 工作区切换器 | `Ctrl+Alt+O` | Zed 风格模糊切换，按工作区记忆标签页 |
-| 侧边栏 / 文档目录 | `Ctrl+\` / `Ctrl+Shift+L` | 可折叠文件树与可调宽右侧/左侧大纲 |
-| 查找与替换 | `Ctrl+F` / `Ctrl+H` | 正则表达式（支持 `$1`）、选区范围与一步撤销 |
-| 段落聚焦 / 打字机 | `F8` / `F9` | 专注当前段落或光标居中写作 |
-
-## 数学公式与 Mermaid 图表
-
-行内公式 $E = mc^2$ 与原生 2D 排版块级公式：
-
-$$
-\sum_{i=1}^{n} \frac{x_i^2}{\sqrt{n}} = \alpha + \beta
-$$
-
-```mermaid
-flowchart LR
-  A[Markdown 写作] --> B{导出选择}
-  B -->|出版级文档| C[Typst PDF]
-  B -->|离线分享| D[单文件 HTML]
-```
-
-## 待办与代码块
-
-- [x] 纯 Rust + GPUI 原生绘制，单文件启动无 WebView 负担
-- [x] 完整支持 Windows 中文输入法（IME）与剪贴板截图粘贴
-- [ ] 在这里写下你的第一篇技术文章或论文笔记
-
-```rust
-fn main() {
-    println!("Write clearly in Markdown, publish cleanly with Typst.");
-}
-```
-"#;
+const WELCOME_SAMPLE_ZH: &str = include_str!("../../assets/welcome/zh.md");
+const WELCOME_SAMPLE_EN: &str = include_str!("../../assets/welcome/en.md");
 
 const MAX_OPEN_TABS: usize = crate::session::MAX_RECOVERY_DOCS;
 const FOLDER_PAGE: usize = 250;
@@ -276,7 +231,9 @@ pub(crate) struct NewTabArgs {
 
 mod find;
 mod palette;
+mod pdf_preview;
 mod save;
+mod template_gallery;
 mod toc;
 mod workspace;
 
@@ -513,6 +470,8 @@ pub struct Workbench {
     exp_subtitle_input: Entity<InputState>,
     exp_author_input: Entity<InputState>,
     exp_date_input: Entity<InputState>,
+    exp_margin_input: Entity<InputState>,
+    exp_document_id_input: Entity<InputState>,
     font_search_input: Entity<InputState>,
     set_assets_input: Entity<InputState>,
     link_input: Entity<InputState>,
@@ -607,6 +566,8 @@ impl Workbench {
         let exp_subtitle_input = cx.new(|cx| InputState::new(window, cx));
         let exp_author_input = cx.new(|cx| InputState::new(window, cx));
         let exp_date_input = cx.new(|cx| InputState::new(window, cx));
+        let exp_margin_input = cx.new(|cx| InputState::new(window, cx).placeholder("2cm 2.4cm"));
+        let exp_document_id_input = cx.new(|cx| InputState::new(window, cx));
         let font_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if prefs.language.is_english() {
                 "Search system fonts..."
@@ -731,6 +692,8 @@ impl Workbench {
             exp_subtitle_input,
             exp_author_input,
             exp_date_input,
+            exp_margin_input,
+            exp_document_id_input,
             font_search_input,
             set_assets_input,
             link_input,
@@ -829,7 +792,7 @@ impl Workbench {
                     file: None,
                     saved_sha256: None,
                     force_crlf: false,
-                    content: wb.welcome_content(),
+                    content: Self::welcome_content(&wb.prefs),
                     mode: ViewMode::LivePreview,
                     recovered: false,
                 },
@@ -863,7 +826,6 @@ impl Workbench {
             wb.show_toast(FeedbackTone::Warning, msg, cx);
         }
 
-        wb.sync_export_templates();
         wb.apply_prefs_to_tabs(cx);
         wb.focus_tab(wb.active_tab, window, cx);
 
@@ -1025,28 +987,38 @@ impl Workbench {
         self.localized_subs = self.subscribe_localized_inputs(cx);
     }
 
-    fn welcome_content(&self) -> String {
-        let mut out = String::with_capacity(WELCOME_SAMPLE.len());
-        for (i, part) in WELCOME_SAMPLE.split('`').enumerate() {
+    fn welcome_content(prefs: &Preferences) -> String {
+        let sample = if prefs.language.is_english() {
+            WELCOME_SAMPLE_EN
+        } else {
+            WELCOME_SAMPLE_ZH
+        };
+        // include_str! preserves CRLF on Windows. The editor uses LF internally.
+        let sample = sample.replace("\r\n", "\n");
+        let mut out = String::with_capacity(sample.len());
+        for (i, part) in sample.split('`').enumerate() {
             if i > 0 {
                 out.push('`');
             }
-            let id = match part {
-                "Ctrl+Shift+P" => "export_typst",
-                "Ctrl+Shift+M" => "toggle_source",
-                "Ctrl+P" => "command_palette",
-                "Ctrl+Alt+O" => "switch_workspace",
-                "Ctrl+\\" => "toggle_sidebar",
-                "Ctrl+F" => "find_replace",
-                "Ctrl+H" => "open_replace",
-                "F8" => "paragraph_focus",
-                "F9" => "typewriter",
-                _ => {
-                    out.push_str(part);
-                    continue;
-                }
+            let binding = match part {
+                "Ctrl+Shift+P" => prefs.effective_shortcut("export_typst"),
+                "Ctrl+Shift+M" => prefs.effective_shortcut("toggle_source"),
+                "Ctrl+P" => prefs.effective_shortcut("command_palette"),
+                "Ctrl+Alt+O" => prefs.effective_shortcut("switch_workspace"),
+                "Ctrl+\\" => prefs.effective_shortcut("toggle_sidebar"),
+                "Ctrl+F" => prefs.effective_shortcut("find_replace"),
+                "Ctrl+H" => prefs.effective_shortcut("open_replace"),
+                "F8" => prefs.effective_shortcut("paragraph_focus"),
+                "F9" => prefs.effective_shortcut("typewriter"),
+                "Ctrl+Shift+L" => Some("ctrl-shift-l"),
+                "Alt+T" => Some("alt-t"),
+                _ => None,
             };
-            out.push_str(&self.format_shortcut_hint(id));
+            if let Some(raw) = binding {
+                out.push_str(&format_shortcut_display(raw));
+            } else {
+                out.push_str(part);
+            }
         }
         out
     }
@@ -1169,13 +1141,17 @@ impl Workbench {
 
     fn sync_export_templates(&mut self) {
         let custom = (!self.preview).then(|| user_templates_dir(&self.app_data_dir));
-        self.export.templates = list_templates(custom.as_deref());
-        if let Some(template) = crate::export::typst::find_template(
-            &self.export.templates,
-            &self.prefs.default_typst_template,
-        ) {
-            self.export.template_id.clone_from(&template.id);
-        }
+        (self.export.templates, self.export.template_issues) =
+            scan_templates(custom.as_deref(), self.prefs.language.is_english());
+        self.export
+            .template_id
+            .clone_from(&self.prefs.default_typst_template);
+        self.export.template_path = self
+            .export
+            .templates
+            .iter()
+            .find(|t| t.id == self.export.template_id)
+            .and_then(|t| t.source_path.clone());
     }
 
     fn persist_prefs(&mut self) {
@@ -2221,6 +2197,15 @@ impl Workbench {
         }
     }
 
+    fn show_exit_confirm(&mut self, cx: &mut Context<Self>) {
+        // Cancelling exit returns to the editor. Retire the export sheets now
+        // so their asynchronous jobs cannot restore hidden state or steal focus.
+        self.close_pdf_preview(cx);
+        self.close_gallery(cx);
+        self.overlay = OverlayKind::ExitConfirm;
+        cx.notify();
+    }
+
     fn checkpoint_before_exit(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.preview && self.snapshot_current_workspace_tabs() {
             self.persist_prefs();
@@ -2235,7 +2220,7 @@ impl Workbench {
             if self.overlay != OverlayKind::UpdateDialog
                 && !self.tabs.iter().any(|tab| tab.is_dirty(cx))
             {
-                self.overlay = OverlayKind::ExitConfirm;
+                self.show_exit_confirm(cx);
             }
             self.recovery_error(&err, cx);
             return false;
@@ -2294,8 +2279,7 @@ impl Workbench {
         if dirty_count == 0 {
             self.checkpoint_before_exit(cx)
         } else {
-            self.overlay = OverlayKind::ExitConfirm;
-            cx.notify();
+            self.show_exit_confirm(cx);
             false
         }
     }
@@ -2308,8 +2292,7 @@ impl Workbench {
         if dirty_count == 0 {
             self.quit_with_session(cx);
         } else {
-            self.overlay = OverlayKind::ExitConfirm;
-            cx.notify();
+            self.show_exit_confirm(cx);
         }
     }
 
@@ -3112,6 +3095,8 @@ impl Workbench {
     // ---- Export ----
 
     fn open_export_dialog(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
+        self.close_pdf_preview(cx);
+        self.close_gallery(cx);
         if self.export.running {
             self.overlay = OverlayKind::Export;
             cx.notify();
@@ -3120,25 +3105,20 @@ impl Workbench {
         self.sync_export_templates();
         self.export.format = fmt;
         self.export.source_id = None;
-        if self.export.previous_source.is_none()
-            && (self.export.last_output.is_some() || self.export.error.is_some())
-        {
-            self.export.previous_source = Some(self.export.source_label.clone());
-        }
+        self.export.prepare_form();
         self.export.typst_status = crate::export::typst::runner::detect_typst();
         if let Some(tab) = self.tabs.get(self.active_tab) {
             self.export.source_id = Some(tab.id);
             self.export.source_label = tab.document_identity(cx);
             let md = tab.writer.update(cx, |v, _| v.snapshot_markdown());
             let fm = parse_frontmatter(&md);
-            let mut meta = default_metadata_for_doc(&md, &tab.title);
-            if fm.show_cover.is_none() {
-                meta.show_cover = self.prefs.default_show_cover;
-            }
-            if fm.show_toc.is_none() {
-                meta.show_toc = self.prefs.default_show_toc;
-            }
-            self.export.metadata = meta;
+            self.export.metadata = default_metadata_for_doc(&md, &tab.title);
+            self.export.choices = TemplateChoices::for_doc(
+                &fm,
+                self.prefs.default_show_cover,
+                self.prefs.default_show_toc,
+            );
+            self.export.apply_template_defaults();
         }
         self.export_inputs_dirty = true;
         self.overlay = OverlayKind::Export;
@@ -3155,10 +3135,51 @@ impl Workbench {
             .update(cx, |i, cx| i.set_value(m.author.clone(), window, cx));
         self.exp_date_input
             .update(cx, |i, cx| i.set_value(m.date.clone(), window, cx));
+        let margin = match &m.margin {
+            Some(crate::export::typst::frontmatter::PageMargin::Uniform(value)) => value.clone(),
+            _ => String::new(),
+        };
+        self.exp_margin_input
+            .update(cx, |i, cx| i.set_value(margin, window, cx));
+        self.exp_document_id_input.update(cx, |i, cx| {
+            i.set_value(m.layout.document_id.clone(), window, cx)
+        });
+    }
+
+    fn read_export_inputs(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.export.format == ExportFormat::TypstPdf && self.export.selected_template().is_none()
+        {
+            cx.notify();
+            return false;
+        }
+        let margin = self.exp_margin_input.read(cx).value();
+        let valid = self.export.validate_form(&margin, self.prefs.language);
+        // A successful retry clears the error even if the save prompt is cancelled.
+        cx.notify();
+        if !valid {
+            return false;
+        }
+        let meta = &mut self.export.metadata;
+        meta.title = self.exp_title_input.read(cx).value().to_string();
+        meta.subtitle = self.exp_subtitle_input.read(cx).value().to_string();
+        meta.author = self.exp_author_input.read(cx).value().to_string();
+        meta.date = self.exp_date_input.read(cx).value().to_string();
+        if self.export.format == ExportFormat::TypstPdf {
+            meta.layout.document_id = self
+                .exp_document_id_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+        }
+        true
     }
 
     fn run_export(&mut self, typ_only: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.export.running {
+            return;
+        }
+        if !self.read_export_inputs(cx) {
             return;
         }
         let Some(tab) = self
@@ -3166,14 +3187,11 @@ impl Workbench {
             .iter()
             .find(|tab| Some(tab.id) == self.export.source_id)
         else {
-            self.export.error = Some(tr(self.prefs.language, "export.source_closed"));
+            self.export
+                .set_form_error(tr(self.prefs.language, "export.source_closed"));
             cx.notify();
             return;
         };
-        self.export.metadata.title = self.exp_title_input.read(cx).value().to_string();
-        self.export.metadata.subtitle = self.exp_subtitle_input.read(cx).value().to_string();
-        self.export.metadata.author = self.exp_author_input.read(cx).value().to_string();
-        self.export.metadata.date = self.exp_date_input.read(cx).value().to_string();
 
         let ext = match (self.export.format, typ_only) {
             (ExportFormat::Html, _) => "html",
@@ -3199,12 +3217,14 @@ impl Workbench {
         let md_source = tab.writer.update(cx, |v, _| v.snapshot_markdown());
         let doc_dir = tab.writer.read(cx).base_dir.clone();
         let fmt = self.export.format;
-        let meta = self.export.metadata.clone();
+        let mut meta = self.export.metadata.clone();
+        meta.print_friendly = Some(self.export.light_print);
         let template_id = self.export.template_id.clone();
+        let template_path = self.export.template_path.clone();
         let custom_dir = (!self.preview).then(|| user_templates_dir(&self.app_data_dir));
         let palette = self.current_palette(window);
         let inline_imgs = self.export.inline_html_images;
-        let light_print = self.export.light_print;
+        let light_print = self.export.html_light_print;
         let english_export = self.prefs.language.is_english();
         let ent = cx.entity();
 
@@ -3220,7 +3240,12 @@ impl Workbench {
                     if export_overwrites_document(
                         &dest, source_path.as_deref(), wb.tabs.iter().filter_map(|t| t.path.as_deref()),
                     ) {
-                        wb.export.error = Some(tr(wb.prefs.language, "export.destination_open"));
+                        wb.export.set_form_error(tr(wb.prefs.language, "export.destination_open"));
+                        cx.notify();
+                        return false;
+                    }
+                    if export_targets_template_dir(&dest, &user_templates_dir(&wb.app_data_dir)) {
+                        wb.export.set_form_error(tr(wb.prefs.language, "export.destination_template"));
                         cx.notify();
                         return false;
                     }
@@ -3283,7 +3308,7 @@ impl Workbench {
                             logs.push(dest_bg.display().to_string());
                             Ok((logs, count))
                         }
-                        ExportFormat::TypstPdf => run_typst_export_localized(TypstExportRequest {
+                        ExportFormat::TypstPdf => run_selected_export(TypstExportRequest {
                             markdown: &md_source,
                             source_dir: doc_dir.as_deref(),
                             output_pdf_path: &dest_bg,
@@ -3292,7 +3317,7 @@ impl Workbench {
                             custom_templates_dir: custom_dir.as_deref(),
                             metadata: meta,
                             render_mermaid: Some(&mermaid_cb),
-                        }, english_export)
+                        }, english_export, template_path.as_deref())
                         .map(|r| (r.logs, r.warning_count)),
                     }
                 })
@@ -3533,6 +3558,44 @@ impl Workbench {
             return;
         }
 
+        if self.overlay == OverlayKind::Export && self.export.preview.is_some() {
+            use crate::desktop::export_dialog::pdf_preview::PreviewAction;
+            match ev.keystroke.key.as_str() {
+                "escape" => self.pdf_preview(PreviewAction::Back, window, cx),
+                "left" => self.pdf_preview(PreviewAction::Previous, window, cx),
+                "right" => self.pdf_preview(PreviewAction::Next, window, cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.overlay == OverlayKind::Export
+            && let Some(gallery) = &self.export.gallery
+        {
+            if let Some(action) = gallery.key(&ev.keystroke.key, self.export.templates.len()) {
+                self.gallery_action(action, window, cx);
+                cx.stop_propagation();
+            } else if !matches!(
+                gallery.pane,
+                GalleryPane::Create(_) | GalleryPane::Import(_)
+            ) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if (self.overlay == OverlayKind::Settings(SettingsTab::Export)
+            || (self.overlay == OverlayKind::Export
+                && self.export.format == ExportFormat::TypstPdf))
+            && ev.keystroke.key == "t"
+            && ev.keystroke.modifiers.alt
+            && !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.shift
+            && !ev.keystroke.modifiers.platform
+        {
+            self.gallery_action(GalleryAction::Open, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if Self::is_blocking_overlay(&self.overlay) {
             if ev.keystroke.key == "escape" {
                 step_escape_overlay(
@@ -3661,6 +3724,8 @@ impl Workbench {
             &self.exp_subtitle_input,
             &self.exp_author_input,
             &self.exp_date_input,
+            &self.exp_margin_input,
+            &self.exp_document_id_input,
             &self.font_search_input,
             &self.set_assets_input,
             &self.link_input,
@@ -5394,7 +5459,14 @@ impl Render for Workbench {
                 window.focus(&wb.wb_focus, cx);
             }))
             .on_action(cx.listener(|wb, _: &super::Dismiss, window, cx| {
-                if wb.sidebar_resizing.is_some() {
+                if wb.overlay == OverlayKind::Export && wb.export.preview.is_some() {
+                    wb.close_pdf_preview(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if wb.overlay == OverlayKind::Export && wb.export.gallery.is_some() {
+                    wb.gallery_action(GalleryAction::Back, window, cx);
+                    cx.stop_propagation();
+                } else if wb.sidebar_resizing.is_some() {
                     wb.finish_sidebar_resize(cx);
                 } else if wb.toc_resizing.is_some() {
                     wb.finish_toc_resize(cx);
@@ -6127,6 +6199,7 @@ impl Render for Workbench {
                 let ent9 = cx.entity();
                 let ent10 = cx.entity();
                 let ent11 = cx.entity();
+                let ent_library = cx.entity();
                 if self.preview {
                     self.cached_custom_themes.clear();
                     self.cached_custom_themes_dark = Some(pal.dark);
@@ -6164,6 +6237,7 @@ impl Render for Workbench {
                         viewport_size,
                         custom_themes: &custom_themes,
                         templates: &self.export.templates,
+                        export_running: self.export.running,
                         recording_shortcut_id: self.recording_shortcut_id.as_deref(),
                         shortcut_notice: self.shortcut_notice.as_ref(),
                         font_meta: &font_meta,
@@ -6322,6 +6396,10 @@ impl Render for Workbench {
                                 }
                             });
                         }),
+                        on_template_library: Rc::new(move |w, cx| {
+                            ent_library
+                                .update(cx, |wb, cx| wb.gallery_action(GalleryAction::Open, w, cx));
+                        }),
                         on_open_dir: Rc::new(move |target, _, cx| {
                             ent9.update(cx, |wb, cx| {
                                 let dir = match target {
@@ -6381,57 +6459,57 @@ impl Render for Workbench {
                 let ent_sh = ent.clone();
                 let ent_in = ent.clone();
                 let ent_lp = ent.clone();
+                let ent_layout = ent.clone();
                 let ent_go = ent.clone();
+                let ent_preview = ent.clone();
                 let ent_open = ent.clone();
                 let ent_rev = ent.clone();
                 let ent_cl = ent.clone();
                 root.child(render_export_dialog(
                     &self.export,
+                    window,
                     lang,
                     pal,
                     &self.exp_title_input,
                     &self.exp_subtitle_input,
                     &self.exp_author_input,
                     &self.exp_date_input,
+                    &self.exp_margin_input,
+                    &self.exp_document_id_input,
                     Rc::new(move |fmt, _, cx| {
                         ent.update(cx, |wb, cx| {
                             wb.export.format = fmt;
                             cx.notify();
                         });
                     }),
-                    Rc::new(move |tid, _, cx| {
-                        ent_t.update(cx, |wb, cx| {
-                            wb.export.template_id = tid.clone();
-                            if let Some(tpl) = wb.export.templates.iter().find(|t| t.id == tid) {
-                                wb.export.metadata.show_cover = tpl.defaults.show_cover;
-                                wb.export.metadata.show_toc = tpl.defaults.show_toc;
-                                wb.export.metadata.toc_depth = tpl.defaults.toc_depth;
-                                wb.export.metadata.shift_headings = tpl.defaults.shift_headings;
-                            }
-                            cx.notify();
-                        });
+                    Rc::new(move |action, w, cx| {
+                        ent_t.update(cx, |wb, cx| wb.gallery_action(action, w, cx));
                     }),
                     Rc::new(move |v, _, cx| {
                         ent_c.update(cx, |wb, cx| {
                             wb.export.metadata.show_cover = v;
+                            wb.export.choices.cover = Some(v);
                             cx.notify();
                         });
                     }),
                     Rc::new(move |v, _, cx| {
                         ent_toc.update(cx, |wb, cx| {
                             wb.export.metadata.show_toc = v;
+                            wb.export.choices.toc = Some(v);
                             cx.notify();
                         });
                     }),
                     Rc::new(move |d, _, cx| {
                         ent_td.update(cx, |wb, cx| {
                             wb.export.metadata.toc_depth = (d as u8).clamp(1, 5);
+                            wb.export.choices.depth = Some(wb.export.metadata.toc_depth);
                             cx.notify();
                         });
                     }),
                     Rc::new(move |v, _, cx| {
                         ent_sh.update(cx, |wb, cx| {
                             wb.export.metadata.shift_headings = v;
+                            wb.export.choices.shift = Some(v);
                             cx.notify();
                         });
                     }),
@@ -6443,12 +6521,21 @@ impl Render for Workbench {
                     }),
                     Rc::new(move |v, _, cx| {
                         ent_lp.update(cx, |wb, cx| {
-                            wb.export.light_print = v;
+                            wb.export.html_light_print = v;
+                            cx.notify();
+                        });
+                    }),
+                    Rc::new(move |action, cx| {
+                        ent_layout.update(cx, |wb, cx| {
+                            wb.export.update_layout(action);
                             cx.notify();
                         });
                     }),
                     Rc::new(move |typ_only, w, cx| {
                         ent_go.update(cx, |wb, cx| wb.run_export(typ_only, w, cx));
+                    }),
+                    Rc::new(move |action, w, cx| {
+                        ent_preview.update(cx, |wb, cx| wb.pdf_preview(action, w, cx));
                     }),
                     Rc::new(move |path, _, cx| {
                         ent_open.update(cx, |wb, cx| {
@@ -6958,9 +7045,11 @@ impl Render for Workbench {
 #[cfg(test)]
 mod tests {
     use super::{
-        OverlayKind, SettingsTab, WELCOME_SAMPLE, compute_tab_display_labels,
-        resolve_active_toc_heading, step_escape_overlay,
+        OverlayKind, SettingsTab, WELCOME_SAMPLE_EN, WELCOME_SAMPLE_ZH, Workbench,
+        compute_tab_display_labels, resolve_active_toc_heading, step_escape_overlay,
     };
+    use crate::i18n::{UiLanguage, tr};
+    use crate::preferences::{Preferences, format_shortcut_display};
     use crate::prose_engine::ProseEngine;
     use std::path::Path;
 
@@ -7207,19 +7296,49 @@ mod tests {
 
     #[test]
     fn welcome_sample_round_trips_cleanly_in_prose_engine() {
-        let mut engine = ProseEngine::from_markdown(WELCOME_SAMPLE);
-        assert!(
-            engine.load_error().is_none(),
-            "WELCOME_SAMPLE failed to load into ProseEngine: {:?}",
-            engine.load_error()
-        );
-        let headings = engine.headings();
-        assert!(
-            headings.len() >= 4,
-            "expected welcome headings, got {}",
-            headings.len()
-        );
-        let md = engine.to_markdown();
-        assert_eq!(md, WELCOME_SAMPLE);
+        for (language, sample) in [
+            (UiLanguage::ZhCn, WELCOME_SAMPLE_ZH),
+            (UiLanguage::En, WELCOME_SAMPLE_EN),
+        ] {
+            let prefs = Preferences {
+                language,
+                ..Preferences::default()
+            };
+            let content = Workbench::welcome_content(&prefs);
+            assert!(content.contains(&format!("# {}\n", tr(language, "app.welcome"))));
+            assert!(!content.contains('\r'));
+            if !cfg!(target_os = "macos") {
+                assert_eq!(content, sample.replace("\r\n", "\n"));
+            }
+            let mut engine = ProseEngine::from_markdown(&content);
+            assert!(
+                engine.load_error().is_none(),
+                "{language:?} welcome sample failed to load: {:?}",
+                engine.load_error()
+            );
+            assert!(engine.headings().len() >= 4);
+            assert_eq!(engine.to_markdown(), content);
+        }
+    }
+
+    #[test]
+    fn welcome_samples_show_custom_shortcuts_and_template_preview_steps() {
+        for language in [UiLanguage::ZhCn, UiLanguage::En] {
+            let mut prefs = Preferences {
+                language,
+                ..Preferences::default()
+            };
+            prefs
+                .shortcuts
+                .insert("export_typst".into(), "ctrl-alt-e".into());
+            prefs.shortcuts.insert("toggle_source".into(), "f11".into());
+            let content = Workbench::welcome_content(&prefs);
+            for binding in ["ctrl-alt-e", "f11", "alt-t"] {
+                assert!(content.contains(&format!("`{}`", format_shortcut_display(binding))));
+            }
+            assert!(!content.contains(&format_shortcut_display("ctrl-shift-p")));
+            assert!(content.contains(&tr(language, "gallery.apply")));
+            assert!(content.contains(&tr(language, "export.preview_open")));
+        }
     }
 }

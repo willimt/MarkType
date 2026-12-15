@@ -79,6 +79,7 @@ pub(crate) struct SettingsDialogProps<'a> {
     pub viewport_size: Size<Pixels>,
     pub custom_themes: &'a [(String, String, Palette)],
     pub templates: &'a [TemplateConfig],
+    pub export_running: bool,
     pub recording_shortcut_id: Option<&'a str>,
     pub shortcut_notice: Option<&'a (FeedbackTone, String)>,
     pub font_meta: &'a FontSettingsMeta,
@@ -102,6 +103,7 @@ pub(crate) struct SettingsDialogCallbacks {
     pub on_reset_defaults: UiCb,
     pub on_assoc_action: BoolCb,
     pub on_open_dir: SettingsDirCb,
+    pub on_template_library: UiCb,
     pub on_check_updates: UiCb,
     pub on_open_update_dialog: UiCb,
     pub on_close: UiCb,
@@ -118,6 +120,7 @@ pub(crate) fn render_settings_dialog(
         viewport_size,
         custom_themes,
         templates,
+        export_running,
         recording_shortcut_id,
         shortcut_notice,
         font_meta,
@@ -141,6 +144,7 @@ pub(crate) fn render_settings_dialog(
         on_reset_defaults,
         on_assoc_action,
         on_open_dir,
+        on_template_library,
         on_check_updates,
         on_open_update_dialog,
         on_close,
@@ -1239,45 +1243,36 @@ pub(crate) fn render_settings_dialog(
             let u_toc = on_update_prefs.clone();
             let open_tpl_dir = on_open_dir.clone();
 
-            let mut tpl_wrap = div()
+            let selected = templates
+                .iter()
+                .find(|t| t.id == prefs.default_typst_template);
+            let tpl_wrap = div()
                 .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap(px(6.0))
-                .max_w(px(330.0));
-            for (idx, tpl) in templates.iter().enumerate() {
-                let upd = on_update_prefs.clone();
-                let tid = tpl.id.clone();
-                let selected = prefs.default_typst_template == tpl.id;
-                let bg: Hsla = if selected {
-                    rgb(fp.nav_selected_bg(false)).into()
-                } else {
-                    rgb(base.rail()).into()
-                };
-                tpl_wrap = tpl_wrap.child(
-                    Button::new(("set-def-tpl", idx))
-                        .ghost()
-                        .h(px(32.0))
-                        .px(px(12.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(if selected {
-                            rgb(fp.accent)
-                        } else {
-                            rgb(fp.edge())
-                        })
-                        .bg(bg)
-                        .text_color(rgb(if selected { fp.ink } else { fp.muted }))
+                .flex_col()
+                .items_end()
+                .max_w(px(260.))
+                .gap(px(6.))
+                .child(
+                    div()
                         .text_size(px(13.5))
-                        .font_weight(FontWeight::NORMAL)
-                        .cursor_pointer()
-                        .label(tpl.display_name(english).to_owned())
-                        .on_click(move |_, w, cx| {
-                            let id_c = tid.clone();
-                            upd(Box::new(move |p| p.default_typst_template = id_c), w, cx);
-                        }),
+                        .text_color(rgb(if selected.is_some() {
+                            fp.ink
+                        } else {
+                            fp.danger
+                        }))
+                        .truncate()
+                        .child(
+                            selected
+                                .map(|t| t.display_name(english).to_owned())
+                                .unwrap_or_else(|| tr(lang, "gallery.missing")),
+                        ),
+                )
+                .child(
+                    UiButton::new("settings-template-library", tr(lang, "gallery.browse"), fp)
+                        .tone(ButtonTone::Secondary)
+                        .disabled(export_running)
+                        .on_click(move |_, w, cx| on_template_library(w, cx)),
                 );
-            }
 
             body = body
                 .child(

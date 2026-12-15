@@ -19,7 +19,7 @@ function Get-Sha256Hex {
 }
 
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-Set-Location $Root
+Set-Location -LiteralPath $Root
 
 if (-not $SkipBuild) {
     cargo build --locked --release --bin marktype
@@ -27,7 +27,7 @@ if (-not $SkipBuild) {
 }
 
 $ReleaseExe = Join-Path $Root "target\release\marktype.exe"
-if (-not (Test-Path $ReleaseExe)) {
+if (-not (Test-Path -LiteralPath $ReleaseExe)) {
     Write-Error "Release binary not found at $ReleaseExe"
     exit 1
 }
@@ -35,18 +35,24 @@ if (-not (Test-Path $ReleaseExe)) {
 $StageDir = Join-Path $Root "dist\MarkType"
 $ZipPath = Join-Path $Root "dist\MarkType-windows-x64.zip"
 
-$verMatch = Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+$verMatch = Select-String -LiteralPath (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
 if (-not $verMatch) { throw "Missing MarkType version in Cargo.toml" }
 $version = $verMatch.Matches[0].Groups[1].Value
 if ((Get-Item -LiteralPath $ReleaseExe).VersionInfo.ProductVersion -cne $version) {
     throw "Rebuild marktype.exe before packaging version $version."
 }
-$packageFiles = @('marktype.exe', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
-New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+# Keep ZIP entry names relative to marktype.exe, using forward slashes so
+# the README and the PDF guide retain their links after extraction.
+$packageFiles = @(
+    'marktype.exe', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
+    'docs/PDF_EXPORT.md', 'docs/template-gallery.png'
+)
 
 foreach ($name in $packageFiles) {
     $source = if ($name -eq 'marktype.exe') { $ReleaseExe } else { Join-Path $Root $name }
-    Copy-Item -LiteralPath $source -Destination (Join-Path $StageDir $name) -Force
+    $target = Join-Path $StageDir $name
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target))
+    Copy-Item -LiteralPath $source -Destination $target -Force
 }
 
 # Only include files in the manifest. Use maximum Deflate compression on
@@ -72,7 +78,7 @@ try {
         foreach ($name in $packageFiles) {
             $entry = $check.GetEntry($name)
             $expected = (Get-Item -LiteralPath (Join-Path $StageDir $name)).Length
-            if (-not $entry -or $expected -eq 0 -or $entry.Length -ne $expected) {
+            if ($name.Contains('\') -or -not $entry -or $expected -eq 0 -or $entry.Length -ne $expected) {
                 throw "Missing or incomplete portable package file: $name"
             }
         }
@@ -89,7 +95,7 @@ try {
 $zipHash = Get-Sha256Hex $ZipPath
 [System.IO.File]::WriteAllText("$ZipPath.sha256", "$zipHash  MarkType-windows-x64.zip`n")
 
-$sizeMb = [Math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
+$sizeMb = [Math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 2)
 Write-Host "Portable package created: $ZipPath ($sizeMb MB)"
 Write-Host "Portable SHA-256 file  : $ZipPath.sha256"
 exit 0

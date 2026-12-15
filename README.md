@@ -30,7 +30,7 @@
 | **原生极速 & 零 `unsafe` 核心** | 纯 Rust 2024 + GPU 加速 GPUI 桌面渲染；核心层强制 `unsafe_code = "forbid"`，系统调用隔离于独立 crate，无浏览器壳体与遥测开销。 |
 | **三视图编辑** | 在 **即时渲染 / 纯源码 / 只读阅读** 间切换。未编辑的块尽量沿用原文，支持 YAML、TOML Frontmatter 和原始 HTML。 |
 | **Zed 级多项目工作区体验** | `Ctrl+Alt+O` 瞬时模糊切换工作区，两键来回跳；按工作区记忆各自标签页与激活文档，切换时自动保留所有未保存草稿。 |
-| **学术与出版双引擎直出** | 原生 2D 公式与 Mermaid 矢量图；支持 **Typst PDF** 与 **离线单文件 HTML5** 一键导出，内置 3 套双语模板与自定义扩展。 |
+| **PDF 与 HTML 导出** | 支持原生 2D 公式与 Mermaid 矢量图，可导出 **Typst PDF** 与 **离线单文件 HTML5**。PDF 模板库提供 6 套双语样张和自定义模板。 |
 
 ---
 
@@ -70,8 +70,22 @@
 </p>
 
 - **12 套双色主题 + 自定义 TOML**：内置 6 大配色家族（**原纸 Paper** · **羊皮纸 Parchment** · **樱粉 Sakura** · **青瓷 Celadon** · **松林 Forest** · **钴蓝 Cobalt**），每套均提供浅/深双配色且支持跟随系统切换与自定义 `.toml` 主题、独立字体与字号缩放。
-- **Typst PDF 出版导出**（`Ctrl+Shift+P`）会读取 Frontmatter 元数据。三套内置模板（`tech-doc` / `formal-spec` / `brief-report`）的固定文字随界面语言切换。支持 Mermaid 矢量嵌图、自定义模板和仅导出源码。单文件模板和目录模板都需包含 `{{BODY}}`。
+- **Typst PDF 导出**（`Ctrl+Shift+P`）支持逐页预览、紧凑排版、双面装订、代码行号、图表与公式交叉引用。文档可以用 YAML 指定排版选项。
 - **离线单文件 HTML5（`Ctrl+Shift+E`）**：内嵌主题 CSS、高亮代码块、原生 MathML 公式、SVG 图表、折叠目录与可选 Base64 本地图片打包。
+
+---
+
+## 选一套适合内容的 PDF 模板
+
+按 `Ctrl+Shift+P` 后点击「选择模板」或按 `Alt+T`。六套内置模板都能离线查看封面与正文。点击样张可以放大，按 `Esc` 返回，确认「使用此模板」后再用「页面预览」查看自己的文档。
+
+![六套模板的实际首页，依次为现代技术文档、正式规格书、简洁汇报、墨韵随笔、学术论文、自然手记](docs/template-gallery.png)
+
+- **创建副本**　选择内置模板，点击「基于此模板新建」，填写名称，选择强调色和默认的封面、目录设置。创建后可直接预览或继续编辑。
+- **导入本地模板**　选择含一个 `{{BODY}}` 的独立 `.typ` 文件，或选择模板包内的 `template.json`。仅导入清单和入口文件。请使用可信来源的模板。
+- **保存默认模板**　在「设置 → 导出」中进入同一个模板库，点击「设为默认模板」。导出窗口中的选择只影响本次任务。
+
+生成 PDF、预览当前文档和自定义示例需要 Typst CLI。没有安装 Typst 也能浏览内置样张及导出 `.typ` 源码。详见 [PDF 排版、自定义模板和示例](docs/PDF_EXPORT.md)。
 
 ---
 
@@ -93,14 +107,17 @@
 MarkType/
 ├── assets/
 │   ├── icons/                 # 应用图标 (marktype.svg / .ico) 与编辑器 SVG 图标集
-│   └── templates/             # 内置 Typst 模板 (tech-doc / formal-spec / brief-report)
+│   ├── template-samples/      # 中英文示例文稿与离线样张
+│   └── templates/             # 六套 Typst 模板及共享排版规则
 ├── crates/marktype-win/       # Windows Win32 原生集成隔离 crate
 ├── docs/
 │   ├── ARCHITECTURE.md        # 分层架构说明
+│   ├── PDF_EXPORT.md          # 排版选项与模板制作指南
 │   ├── PERFORMANCE.md         # 编辑性能与发布体积基准说明
 │   └── images/                # README 图文展示插图 (5 张高分辨率 SVG)
 ├── examples/
-│   └── editor_perf.rs         # 无界面核心编辑性能基准程序
+│   ├── editor_perf.rs         # 无界面核心编辑性能基准程序
+│   └── render_template_samples.rs  # 重新渲染模板库样张
 ├── locales/                   # 简体中文 (zh-CN.yml) 与英文 (en.yml) 本地化词条
 ├── packaging/windows/         # Inno Setup 安装脚本与 Windows 资源清单 (marktype.rc)
 ├── scripts/                   # 构建、便携包、安装包与质量门禁脚本

@@ -181,7 +181,7 @@
       <text x="530" y="278">出版级 PDF 导出</text>
       <rect x="670" y="264" width="84" height="20" rx="5" fill="#F2F6F6" stroke="#D4DCDD" />
       <text x="712" y="278" text-anchor="middle" font-family="'Consolas', monospace" font-size="11.5" fill="#366D6B">Ctrl+Shift+P</text>
-      <text x="822" y="278">YAML 同步、3 套双语模板与 SVG 矢量</text>
+      <text x="822" y="278">YAML 同步、6 套双语模板与 SVG 矢量</text>
     </g>
 
     <!-- 2D Math Block Card -->

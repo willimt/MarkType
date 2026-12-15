@@ -2,10 +2,10 @@
 
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::{
-    BoolCb, ButtonScale, ButtonTone, FeedbackTone, PathCb, StringCb, UiButton, UiCb, UiDialog,
+    BoolCb, ButtonScale, ButtonTone, FeedbackTone, PathCb, UiButton, UiCb, UiDialog,
     UiInlineNotice, UiSegmented, UiSwitch, UiTextField,
 };
-use crate::export::typst::frontmatter::DocumentMetadata;
+use crate::export::typst::frontmatter::{DocumentMetadata, FrontmatterData};
 use crate::export::typst::runner::{TypstAvailability, detect_typst};
 use crate::export::typst::templates::TemplateConfig;
 use crate::i18n::{UiLanguage, tr};
@@ -18,6 +18,12 @@ use gpui_kit::{
 use std::path::PathBuf;
 use std::rc::Rc;
 
+pub(crate) mod gallery;
+mod layout;
+pub(crate) mod pdf_preview;
+use layout::{LayoutCb, layout_controls};
+use pdf_preview::{PreviewAction, PreviewCb, PreviewState};
+
 pub(crate) type ExportFormatCb = Rc<dyn Fn(ExportFormat, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,22 +33,52 @@ pub(crate) enum ExportFormat {
     Html,
 }
 
+/// Choices explicitly set in frontmatter or edited during this export survive
+/// template switches. Only unset values follow the active template.
+#[derive(Default)]
+pub(crate) struct TemplateChoices {
+    pub cover: Option<bool>,
+    pub toc: Option<bool>,
+    pub depth: Option<u8>,
+    pub shift: Option<bool>,
+}
+
+impl TemplateChoices {
+    pub fn for_doc(fm: &FrontmatterData, cover: bool, toc: bool) -> Self {
+        Self {
+            cover: fm.show_cover.or((!cover).then_some(false)),
+            toc: fm.show_toc.or((!toc).then_some(false)),
+            depth: fm.toc_depth,
+            shift: fm.shift_headings,
+        }
+    }
+}
+
 pub(crate) struct ExportDialogState {
     pub source_id: Option<usize>,
     pub source_label: String,
     pub format: ExportFormat,
     pub template_id: String,
+    pub template_path: Option<PathBuf>,
     pub templates: Vec<TemplateConfig>,
+    pub template_issues: Vec<String>,
+    pub gallery: Option<gallery::Gallery>,
     pub metadata: DocumentMetadata,
+    pub choices: TemplateChoices,
     pub inline_html_images: bool,
     pub light_print: bool,
+    pub html_light_print: bool,
+    pub expanded: bool,
     pub running: bool,
+    // A failed validation belongs to this form, never to the last export result.
+    form_error: Option<(ExportFormat, String)>,
     pub previous_source: Option<String>,
     pub logs: Vec<String>,
     pub warning: Option<String>,
     pub error: Option<String>,
     pub last_output: Option<PathBuf>,
     pub typst_status: TypstAvailability,
+    pub preview: Option<PreviewState>,
 }
 
 impl Default for ExportDialogState {
@@ -52,50 +88,136 @@ impl Default for ExportDialogState {
             source_label: String::new(),
             format: ExportFormat::TypstPdf,
             template_id: "tech-doc".into(),
+            template_path: None,
             templates: Vec::new(),
+            template_issues: Vec::new(),
+            gallery: None,
             metadata: DocumentMetadata::default(),
+            choices: TemplateChoices::default(),
             inline_html_images: true,
             light_print: false,
+            html_light_print: false,
+            expanded: false,
             running: false,
+            form_error: None,
             previous_source: None,
             logs: Vec::new(),
             warning: None,
             error: None,
             last_output: None,
             typst_status: detect_typst(),
+            preview: None,
         }
+    }
+}
+
+impl ExportDialogState {
+    pub fn prepare_form(&mut self) {
+        self.form_error = None;
+        if self.previous_source.is_none() && (self.last_output.is_some() || self.error.is_some()) {
+            self.previous_source = Some(self.source_label.clone());
+        }
+    }
+
+    pub fn set_form_error(&mut self, message: String) {
+        self.form_error = Some((self.format, message));
+    }
+
+    fn current_form_error(&self) -> Option<&str> {
+        self.form_error
+            .as_ref()
+            .filter(|(format, _)| *format == self.format)
+            .map(|(_, message)| message.as_str())
+    }
+
+    pub fn validate_form(&mut self, margin: &str, lang: UiLanguage) -> bool {
+        use crate::export::typst::frontmatter::PageMargin;
+
+        self.form_error = None;
+        if self.format == ExportFormat::TypstPdf {
+            self.metadata.margin = if margin.trim().is_empty() {
+                None
+            } else if let Some(value) = PageMargin::parse_shorthand(margin) {
+                Some(value)
+            } else {
+                self.expanded = true;
+                self.set_form_error(tr(lang, "export.margin_error"));
+                return false;
+            };
+        }
+        true
+    }
+
+    pub fn selected_template(&self) -> Option<&TemplateConfig> {
+        self.templates
+            .iter()
+            .find(|t| t.id == self.template_id && t.source_path == self.template_path)
+    }
+
+    pub fn apply_template_defaults(&mut self) {
+        let Some(tpl) = self.selected_template() else {
+            return;
+        };
+        let defaults = tpl.defaults.clone();
+        let m = &mut self.metadata;
+        m.show_cover = self.choices.cover.unwrap_or(defaults.show_cover);
+        m.show_toc = self.choices.toc.unwrap_or(defaults.show_toc);
+        m.toc_depth = self.choices.depth.unwrap_or(defaults.toc_depth.clamp(1, 5));
+        m.shift_headings = self.choices.shift.unwrap_or(defaults.shift_headings);
+        self.light_print = m.print_friendly.unwrap_or(defaults.print_friendly);
+        // Leave chapter_break as None for an automatic, template-specific choice.
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_export_dialog(
     state: &ExportDialogState,
+    window: &Window,
     lang: UiLanguage,
     palette: Palette,
     title_input: &Entity<InputState>,
     subtitle_input: &Entity<InputState>,
     author_input: &Entity<InputState>,
     date_input: &Entity<InputState>,
+    margin_input: &Entity<InputState>,
+    document_id_input: &Entity<InputState>,
     on_format: ExportFormatCb,
-    on_select_template: StringCb,
+    on_gallery: gallery::GalleryCb,
     on_toggle_cover: BoolCb,
     on_toggle_toc: BoolCb,
     on_set_toc_depth: crate::desktop::ui::UsizeCb,
     on_toggle_shift: BoolCb,
     on_toggle_inline_imgs: BoolCb,
     on_toggle_light_print: BoolCb,
+    on_layout: LayoutCb,
     on_export: BoolCb,
+    on_preview: PreviewCb,
     on_open_output: PathCb,
     on_reveal_output: PathCb,
     on_close: UiCb,
 ) -> impl IntoElement {
+    if let Some(preview) = &state.preview {
+        return preview.dialog(
+            lang,
+            palette,
+            on_preview,
+            state.gallery.is_none().then_some(on_export),
+        );
+    }
+    if let Some(gallery) = &state.gallery {
+        return gallery.dialog(state, lang, palette, window, on_gallery);
+    }
     let english = lang.is_english();
     let f1 = on_format.clone();
     let f2 = on_format;
     let c1 = on_close.clone();
 
     let mut dlg = UiDialog::new("export-dialog", tr(lang, "export.title"), palette)
-        .width(660.0)
+        .width(if state.format == ExportFormat::TypstPdf {
+            760.0
+        } else {
+            660.0
+        })
         .on_dismiss(move |w, cx| c1(w, cx))
         .child(
             div()
@@ -115,6 +237,13 @@ pub(crate) fn render_export_dialog(
                     .tone(ButtonTone::Secondary)
                     .on_click(move |_, w, cx| on_close(w, cx)),
             );
+    }
+    if let Some(message) = state.current_form_error() {
+        dlg = dlg.child(UiInlineNotice::new(
+            FeedbackTone::Error,
+            message.to_owned(),
+            palette,
+        ));
     }
     let with_notice = |mut dialog: UiDialog| {
         if let Some(err) = &state.error {
@@ -168,53 +297,12 @@ pub(crate) fn render_export_dialog(
             }
         }
 
-        // Template picker cards (wrap nicely if custom templates are installed)
-        let mut tpl_row = div().flex().flex_wrap().gap(px(8.0));
-        for (idx, tpl) in state.templates.iter().enumerate() {
-            let active = tpl.id == state.template_id;
-            let tid = tpl.id.clone();
-            let cb = on_select_template.clone();
-            tpl_row = tpl_row.child(
-                div()
-                    .id(("tpl-card", idx))
-                    .flex_1()
-                    .min_w(px(170.0))
-                    .p(px(12.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(Palette::hsla(if active {
-                        palette.accent
-                    } else {
-                        palette.border
-                    }))
-                    .bg(Palette::hsla(if active {
-                        palette.accent_soft
-                    } else {
-                        palette.surface
-                    }))
-                    .cursor_pointer()
-                    .on_click(move |_, w, cx| cb(tid.clone(), w, cx))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::hsla(palette.ink))
-                            .child(tpl.display_name(english).to_owned()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .line_height(px(19.0))
-                            .text_color(Palette::hsla(palette.muted))
-                            .child(tpl.display_description(english).to_owned()),
-                    ),
-            );
-        }
-        dlg = dlg.child(tpl_row);
+        dlg = dlg.child(gallery::template_picker(state, lang, palette, on_gallery));
 
+        let compact = state.metadata.compact == Some(true)
+            && state
+                .selected_template()
+                .is_some_and(|t| t.layout_family().is_some());
         // Metadata fields
         dlg = dlg
             .child(
@@ -247,13 +335,21 @@ pub(crate) fn render_export_dialog(
                 let depth_val = state.metadata.toc_depth.clamp(1, 5) as usize;
                 let depth_dec = on_set_toc_depth.clone();
                 let depth_inc = on_set_toc_depth;
-                div()
+                let row = div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap(px(12.0))
-                    .pt(px(2.0))
-                    .child(
+                    .pt(px(2.0));
+                let row = if compact {
+                    row.child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(Palette::hsla(palette.muted))
+                            .child(tr(lang, "export.compact_hint")),
+                    )
+                } else {
+                    row.child(
                         UiSwitch::new("exp-cover", state.metadata.show_cover)
                             .label(tr(lang, "export.show_cover"))
                             .on_toggle(move |v, w, cx| on_toggle_cover(v, w, cx)),
@@ -301,12 +397,21 @@ pub(crate) fn render_export_dialog(
                                     }),
                             ),
                     )
-                    .child(
-                        UiSwitch::new("exp-shift", state.metadata.shift_headings)
-                            .label(tr(lang, "export.shift_headings"))
-                            .on_toggle(move |v, w, cx| on_toggle_shift(v, w, cx)),
-                    )
-            });
+                };
+                row.child(
+                    UiSwitch::new("exp-shift", state.metadata.shift_headings)
+                        .label(tr(lang, "export.shift_headings"))
+                        .on_toggle(move |v, w, cx| on_toggle_shift(v, w, cx)),
+                )
+            })
+            .child(layout_controls(
+                state,
+                lang,
+                palette,
+                margin_input,
+                document_id_input,
+                on_layout,
+            ));
     } else {
         dlg = dlg
             .child(labeled_field(
@@ -325,7 +430,7 @@ pub(crate) fn render_export_dialog(
                             .on_toggle(move |v, w, cx| on_toggle_inline_imgs(v, w, cx)),
                     )
                     .child(
-                        UiSwitch::new("exp-html-light", state.light_print)
+                        UiSwitch::new("exp-html-light", state.html_light_print)
                             .label(tr(lang, "export.light_print"))
                             .on_toggle(move |v, w, cx| on_toggle_light_print(v, w, cx)),
                     ),
@@ -416,12 +521,23 @@ pub(crate) fn render_export_dialog(
         dlg = dlg.footer_action(
             UiButton::new("exp-typ-src", tr(lang, "export.export_typ_only"), palette)
                 .tone(ButtonTone::Secondary)
+                .disabled(state.selected_template().is_none())
                 .on_click(move |_, w, cx| exp_typ(true, w, cx)),
         );
     }
 
     let pdf_disabled = state.format == ExportFormat::TypstPdf
-        && matches!(state.typst_status, TypstAvailability::Missing);
+        && (state.selected_template().is_none()
+            || matches!(state.typst_status, TypstAvailability::Missing));
+
+    if state.format == ExportFormat::TypstPdf {
+        dlg = dlg.footer_action(
+            UiButton::new("exp-preview", tr(lang, "export.preview_open"), palette)
+                .tone(ButtonTone::Secondary)
+                .disabled(pdf_disabled)
+                .on_click(move |_, w, cx| on_preview(PreviewAction::Open, w, cx)),
+        );
+    }
 
     dlg.footer_action(
         UiButton::new("exp-run", tr(lang, "export.export_btn"), palette)
@@ -445,4 +561,89 @@ fn labeled_field(label: String, input: &Entity<InputState>, palette: Palette) ->
                 .child(label),
         )
         .child(UiTextField::new(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::typst::{
+        default_metadata_for_doc, frontmatter::parse_frontmatter, templates::list_templates,
+    };
+
+    #[test]
+    fn invalid_margin_on_another_document_keeps_previous_export_attribution() {
+        let output = PathBuf::from("A.pdf");
+        let mut state = ExportDialogState {
+            source_label: "A.md".into(),
+            last_output: Some(output.clone()),
+            warning: Some("A warning".into()),
+            logs: vec!["A log".into()],
+            ..Default::default()
+        };
+        state.prepare_form();
+        state.source_label = "B.md".into();
+        assert!(!state.validate_form("bad", UiLanguage::En));
+        assert!(state.expanded);
+        assert!(state.current_form_error().is_some());
+        assert!(state.error.is_none());
+        assert_eq!(state.previous_source.as_deref(), Some("A.md"));
+        state.format = ExportFormat::Html;
+        assert!(state.current_form_error().is_none());
+        state.format = ExportFormat::TypstPdf;
+        assert!(state.validate_form("2cm 3cm", UiLanguage::En));
+        assert!(state.current_form_error().is_none());
+        assert!(state.metadata.margin.is_some());
+        state.set_form_error("Destination already open".into());
+        state.prepare_form();
+        assert!(state.current_form_error().is_none());
+        assert_eq!(state.previous_source.as_deref(), Some("A.md"));
+        assert_eq!(state.last_output.as_ref(), Some(&output));
+        assert_eq!(state.warning.as_deref(), Some("A warning"));
+        assert_eq!(state.logs, ["A log"]);
+    }
+
+    #[test]
+    fn form_errors_do_not_create_or_overwrite_export_failures() {
+        let mut state = ExportDialogState {
+            source_label: "A.md".into(),
+            ..Default::default()
+        };
+        assert!(!state.validate_form("3pt invalid", UiLanguage::En));
+        state.prepare_form();
+        assert!(state.previous_source.is_none());
+        state.error = Some("A export failed".into());
+        state.prepare_form();
+        state.source_label = "B.md".into();
+        state.set_form_error("Source closed".into());
+        assert!(state.validate_form("", UiLanguage::En));
+        assert_eq!(state.previous_source.as_deref(), Some("A.md"));
+        assert_eq!(state.error.as_deref(), Some("A export failed"));
+        assert!(state.current_form_error().is_none());
+    }
+
+    #[test]
+    fn switching_templates_keeps_only_explicit_overrides() {
+        let md = "---\nshowCover: false\nchapterBreak: false\nprintFriendly: true\n---\n# Demo";
+        let mut state = ExportDialogState {
+            metadata: default_metadata_for_doc(md, ""),
+            choices: TemplateChoices::for_doc(&parse_frontmatter(md), true, true),
+            templates: list_templates(None),
+            ..Default::default()
+        };
+        state.apply_template_defaults();
+        assert_eq!(state.metadata.toc_depth, 3);
+        assert!(state.metadata.show_toc);
+        state.template_id = "brief-report".into();
+        state.apply_template_defaults();
+        assert_eq!(state.metadata.toc_depth, 2);
+        assert!(!state.metadata.show_toc);
+        state.choices.depth = Some(4);
+        state.choices.toc = Some(false);
+        state.template_id = "formal-spec".into();
+        state.apply_template_defaults();
+        assert_eq!(state.metadata.toc_depth, 4);
+        assert!(!state.metadata.show_cover && !state.metadata.show_toc);
+        assert!(state.light_print);
+        assert_eq!(state.metadata.chapter_break, Some(false));
+    }
 }

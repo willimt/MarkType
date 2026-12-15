@@ -110,7 +110,7 @@
   <!-- Output 1: Typst PDF -->
   <rect x="796" y="106" width="276" height="106" rx="10" fill="#EEF5F4" stroke="#366D6B" stroke-opacity="0.55" />
   <text x="814" y="130" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#182121">Typst PDF  (Ctrl+Shift+P)</text>
-  <text x="814" y="150" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#465454">内置 3 套中英双语模板 + 自定义模板目录</text>
+  <text x="814" y="150" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="12" fill="#465454">6 套双语模板 · 离线样张与自定义模板</text>
   <g transform="translate(814, 166)">
     <rect width="78" height="24" rx="6" fill="#FFFFFF" stroke="#B7CECD" />
     <text x="39" y="16" text-anchor="middle" font-family="'Segoe UI', 'Microsoft YaHei', sans-serif" font-size="11" fill="#366D6B">现代技术文档</text>

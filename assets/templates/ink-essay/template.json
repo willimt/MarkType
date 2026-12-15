@@ -1,0 +1,53 @@
+{
+  "id": "ink-essay",
+  "name": "墨韵随笔",
+  "nameEn": "Ink Essays",
+  "description": "水墨山湖与朱砂点缀，搭配居中章题和疏朗的衬线正文，适合散文与长篇阅读。",
+  "descriptionEn": "Misty ridges, a vermilion sun and centered chapter titles for essays and long-form reading.",
+  "version": "1.0.0",
+  "author": "MarkType",
+  "tags": ["水墨山景", "随笔", "衬线正文"],
+  "tagsEn": ["Ink landscape", "Essays", "Serif"],
+  "entry": "template.typ",
+  "defaults": {
+    "showCover": true,
+    "showToc": false,
+    "tocDepth": 2,
+    "shiftHeadings": true,
+    "chapterBreak": false,
+    "printFriendly": false,
+    "paper": "a4",
+    "margin": {
+      "top": "2.4cm",
+      "bottom": "2.4cm",
+      "left": "2.7cm",
+      "right": "2.7cm"
+    }
+  },
+  "labels": {
+    "toc": "目录",
+    "note": "说明",
+    "tip": "提示",
+    "important": "重要",
+    "warning": "注意",
+    "caution": "警告",
+    "author": "作者：",
+    "date": "日期：",
+    "version": "版本：",
+    "organization": "单位：",
+    "status": "状态："
+  },
+  "labelsEn": {
+    "toc": "Table of Contents",
+    "note": "Note",
+    "tip": "Tip",
+    "important": "Important",
+    "warning": "Warning",
+    "caution": "Caution",
+    "author": "Author: ",
+    "date": "Date: ",
+    "version": "Version: ",
+    "organization": "Organization: ",
+    "status": "Status: "
+  }
+}

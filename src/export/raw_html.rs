@@ -219,7 +219,7 @@ pub(crate) fn parse_element_color(el: &HtmlEl) -> Option<u32> {
 /// Pulldown emits separate HTML tokens for individual lines. Parse a complete
 /// block at a time so that children, multiline tags and comments stay together.
 /// Preserve the starting byte for diagnostics on the original Markdown.
-pub(super) fn coalesce_html(parser: Parser<'_>) -> impl Iterator<Item = (Event<'_>, usize)> {
+pub(crate) fn coalesce_html(parser: Parser<'_>) -> impl Iterator<Item = (Event<'_>, usize)> {
     let mut parser = parser.into_offset_iter();
     std::iter::from_fn(move || {
         let (event, range) = parser.next()?;
@@ -241,7 +241,7 @@ pub(super) fn coalesce_html(parser: Parser<'_>) -> impl Iterator<Item = (Event<'
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     Html(&'a html::RelativeLinks),
-    Typst,
+    Typst(&'a std::collections::HashMap<String, usize>),
 }
 
 impl Target<'_> {
@@ -263,7 +263,7 @@ impl Target<'_> {
     fn text(self, value: &str) -> String {
         match self {
             Self::Html(_) => html::escape_html(value),
-            Self::Typst => compiler::escape_typst_text(value),
+            Self::Typst(_) => compiler::escape_typst_text(value),
         }
     }
 
@@ -296,7 +296,7 @@ impl Target<'_> {
                     "</span>".into(),
                 )
             }
-            Self::Typst => {
+            Self::Typst(_) => {
                 let mut open = String::new();
                 let mut close = String::new();
                 if let Some(color) = color {
@@ -332,24 +332,30 @@ impl Target<'_> {
                         format!("<a href=\"{}\">", html::escape_html(&href)),
                         "</a>".into(),
                     ),
-                    Self::Typst => (
-                        format!("#link(\"{}\")[", compiler::escape_typst_string(&href)),
-                        "]".into(),
-                    ),
+                    Self::Typst(anchors) => {
+                        let open = if let Some(slug) = href.strip_prefix('#')
+                            && let Some(&idx) = anchors.get(slug)
+                        {
+                            format!("#link(<mt-h-{idx}>)[")
+                        } else {
+                            format!("#link(\"{}\")[", compiler::escape_typst_string(&href))
+                        };
+                        (open, "]".into())
+                    }
                 });
             }
             _ => return None,
         };
         Some(match self {
             Self::Html(_) => (format!("<{tag}>"), format!("</{tag}>")),
-            Self::Typst => (format!("#{func}["), "]".into()),
+            Self::Typst(_) => (format!("#{func}["), "]".into()),
         })
     }
 
     fn br(self) -> &'static str {
         match self {
             Self::Html(_) => "<br />\n",
-            Self::Typst => "\\\n",
+            Self::Typst(_) => "\\\n",
         }
     }
 
@@ -419,10 +425,22 @@ impl Target<'_> {
                         .attr("type")
                         .is_some_and(|ty| ty.eq_ignore_ascii_case("checkbox")) =>
                 {
-                    out.push_str(if el.attr("checked").is_some() {
-                        "☑ "
-                    } else {
-                        "☐ "
+                    let checked = el.attr("checked").is_some();
+                    out.push_str(match self {
+                        Self::Html(_) => {
+                            if checked {
+                                "☑ "
+                            } else {
+                                "☐ "
+                            }
+                        }
+                        Self::Typst(_) => {
+                            if checked {
+                                "#mt-task(true) "
+                            } else {
+                                "#mt-task(false) "
+                            }
+                        }
                     });
                     continue;
                 }

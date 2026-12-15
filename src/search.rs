@@ -120,6 +120,9 @@ pub fn compile_pattern(query: &str, opts: SearchOptions) -> Result<Regex, String
     RegexBuilder::new(&pattern)
         .case_insensitive(!opts.case_sensitive)
         .multi_line(true)
+        // Source mode searches the original bytes. End a line before the
+        // whole CRLF pair so a dot or end anchor cannot consume its CR.
+        .crlf(true)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -487,6 +490,27 @@ mod tests {
         let (out, _, n) = replace_scoped_text(src, &re, "[$1]", true, scope).unwrap();
         assert_eq!(n, 1);
         assert_eq!(out, "pre[12]\nok\n34");
+    }
+
+    #[test]
+    fn source_regex_line_matches_preserve_windows_terminators() {
+        let source = "事项 1\r\n事项 2\n事项 3\r\n";
+        let opts = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        let pattern = r"^事项 (\d+)$";
+        let found = find_matches(source, pattern, opts.clone(), None);
+        assert_eq!(found.matches.len(), 3);
+        let re = compile_pattern(pattern, opts.clone()).unwrap();
+        assert_eq!(
+            expand_scoped_match(&re, source, None, &found.matches[0], "任务 $1", true).as_deref(),
+            Some("任务 1")
+        );
+        let whole_line = compile_pattern("^.+$", opts).unwrap();
+        let (out, _, count) = replace_scoped_text(source, &whole_line, "完成", true, None).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(out, "完成\r\n完成\n完成\r\n");
     }
 
     #[test]

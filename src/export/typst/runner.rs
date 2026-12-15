@@ -1,7 +1,9 @@
 //! Typst CLI detection and headless PDF compilation runner.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -95,4 +97,32 @@ pub fn compile_typst_to_pdf(
         notes.extend(stderr_str.lines().map(ToOwned::to_owned));
     }
     Ok(notes)
+}
+
+pub fn installed_typst_fonts() -> Option<&'static HashSet<String>> {
+    static FONTS: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let TypstAvailability::Found { path, .. } = detect_typst() else {
+                return None;
+            };
+            let mut cmd = Command::new(path);
+            cmd.arg("fonts")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let output = cmd.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let set: HashSet<String> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| line.trim().to_ascii_lowercase())
+                .filter(|line| !line.is_empty())
+                .collect();
+            (!set.is_empty()).then_some(set)
+        })
+        .as_ref()
 }

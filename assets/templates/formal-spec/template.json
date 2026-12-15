@@ -2,17 +2,47 @@
   "id": "formal-spec",
   "name": "正式规格书 / 手册",
   "nameEn": "Formal Spec / Manual",
-  "description": "经典工程规范与手册版式：宋体正文 + 黑体层级标题、双线庄重封面、目录与标准三线表。",
-  "descriptionEn": "Classic engineering manual layout: serif body, bold sans headings, double-rule cover, TOC, and three-line tables.",
-  "version": "1.0.0",
+  "description": "藏蓝双线封面与轴测图，搭配宋体正文和三线表，适合工程规范与手册。",
+  "descriptionEn": "A navy isometric cover, serif text and three-line tables for engineering specifications and manuals.",
+  "version": "1.2.0",
   "author": "MarkType",
   "tags": ["双线封面", "黑体标题", "工程规范"],
-  "tagsEn": ["Double-Rule Cover", "Spec Manual", "Three-Line Table"],
+  "tagsEn": ["Blueprint", "Manual", "Three-line table"],
   "entry": "template.typ",
   "defaults": {
     "showCover": true,
     "showToc": true,
     "tocDepth": 2,
-    "shiftHeadings": true
+    "shiftHeadings": true,
+    "chapterBreak": true,
+    "printFriendly": false,
+    "paper": "a4",
+    "margin": "2.5cm"
+  },
+  "labels": {
+    "toc": "目 录",
+    "note": "说明",
+    "tip": "提示",
+    "important": "重要",
+    "warning": "注意",
+    "caution": "警告",
+    "author": "编写：",
+    "date": "日期：",
+    "version": "版本：",
+    "organization": "单位：",
+    "status": "状态："
+  },
+  "labelsEn": {
+    "toc": "Table of Contents",
+    "note": "Note",
+    "tip": "Tip",
+    "important": "Important",
+    "warning": "Warning",
+    "caution": "Caution",
+    "author": "Author: ",
+    "date": "Date: ",
+    "version": "Version: ",
+    "organization": "Organization: ",
+    "status": "Status: "
   }
 }

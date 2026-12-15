@@ -2,9 +2,9 @@
   "id": "brief-report",
   "name": "简洁汇报 / 纪要",
   "nameEn": "Brief Report / Minutes",
-  "description": "克制紧凑的高扫读性简报版式：默认无封面，题头信息卡 + 黛青点缀 + 细线表格，适合周报与会议纪要。",
-  "descriptionEn": "Compact high-scannability briefing layout without cover by default, featuring header card and slate-teal accents.",
-  "version": "1.0.0",
+  "description": "黛青几何题头与细线表格，默认在首页直接进入正文，适合周报和会议纪要。",
+  "descriptionEn": "A teal geometric masthead and fine table rules for weekly reports and minutes. No separate cover by default.",
+  "version": "1.2.0",
   "author": "MarkType",
   "tags": ["黛青简报", "无封面", "会议纪要"],
   "tagsEn": ["Slate Briefing", "No Cover", "Minutes"],
@@ -13,6 +13,41 @@
     "showCover": false,
     "showToc": false,
     "tocDepth": 2,
-    "shiftHeadings": true
+    "shiftHeadings": true,
+    "chapterBreak": false,
+    "printFriendly": false,
+    "paper": "a4",
+    "margin": {
+      "top": "1.9cm",
+      "bottom": "1.9cm",
+      "left": "2.1cm",
+      "right": "2.1cm"
+    }
+  },
+  "labels": {
+    "toc": "目录",
+    "note": "要点",
+    "tip": "建议",
+    "important": "关键",
+    "warning": "提醒",
+    "caution": "风险",
+    "author": "编写：",
+    "date": "日期：",
+    "version": "版本：",
+    "organization": "单位：",
+    "status": "状态："
+  },
+  "labelsEn": {
+    "toc": "Table of Contents",
+    "note": "Note",
+    "tip": "Tip",
+    "important": "Important",
+    "warning": "Warning",
+    "caution": "Caution",
+    "author": "Author: ",
+    "date": "Date: ",
+    "version": "Version: ",
+    "organization": "Organization: ",
+    "status": "Status: "
   }
 }

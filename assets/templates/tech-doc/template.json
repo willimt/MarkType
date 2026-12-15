@@ -2,17 +2,52 @@
   "id": "tech-doc",
   "name": "现代技术文档",
   "nameEn": "Modern Tech Doc",
-  "description": "暖纸衬线阅读排版与克制赤陶点缀，适合长篇技术指南、架构设计文档与个人知识出版。",
-  "descriptionEn": "Warm parchment editorial typography with restrained terracotta accents for technical guides and architecture docs.",
-  "version": "1.0.0",
+  "description": "暖纸、赤陶色曲线封面与衬线正文，适合技术指南和架构设计文档。",
+  "descriptionEn": "Warm paper, a terracotta wave cover and serif text for technical guides and design documents.",
+  "version": "1.2.0",
   "author": "MarkType",
-  "tags": ["暖纸衬线", "编辑留白", "现代代码卡片"],
-  "tagsEn": ["Warm Parchment", "Editorial", "Code Cards"],
+  "tags": ["暖纸衬线", "赤陶曲线", "深色代码块"],
+  "tagsEn": ["Warm paper", "Waves", "Dark code blocks"],
   "entry": "template.typ",
   "defaults": {
     "showCover": true,
     "showToc": true,
     "tocDepth": 3,
-    "shiftHeadings": true
+    "shiftHeadings": true,
+    "chapterBreak": true,
+    "printFriendly": false,
+    "paper": "a4",
+    "margin": {
+      "top": "2.3cm",
+      "bottom": "2.3cm",
+      "left": "2.4cm",
+      "right": "2.4cm"
+    }
+  },
+  "labels": {
+    "toc": "目录",
+    "note": "说明 · NOTE",
+    "tip": "提示 · TIP",
+    "important": "重要 · IMPORTANT",
+    "warning": "注意 · WARNING",
+    "caution": "警告 · CAUTION",
+    "author": "编写：",
+    "date": "日期：",
+    "version": "版本：",
+    "organization": "单位：",
+    "status": "状态："
+  },
+  "labelsEn": {
+    "toc": "Table of Contents",
+    "note": "Note",
+    "tip": "Tip",
+    "important": "Important",
+    "warning": "Warning",
+    "caution": "Caution",
+    "author": "Author: ",
+    "date": "Date: ",
+    "version": "Version: ",
+    "organization": "Organization: ",
+    "status": "Status: "
   }
 }

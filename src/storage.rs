@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -198,18 +198,23 @@ fn document_lock_file(path: &Path) -> io::Result<File> {
         .open(dir.join(format!("{stripe:02x}.lock")))
 }
 
+fn lock_destination(path: &Path) -> Result<File, StorageError> {
+    let guard = document_lock_file(path)?;
+    guard.lock()?;
+    if path.is_symlink() {
+        return Err(StorageError::SymlinkRejected(path.to_owned()));
+    }
+    Ok(guard)
+}
+
 fn commit_file(
     path: &Path,
     bytes: &[u8],
     verify: impl FnOnce() -> Result<(), StorageError>,
 ) -> Result<FileSnapshot, StorageError> {
     let hash = sha256_hex(bytes);
-    stage_and_commit(path, bytes, |tmp| {
-        let guard = document_lock_file(path)?;
-        guard.lock()?;
-        if path.is_symlink() {
-            return Err(StorageError::SymlinkRejected(path.to_owned()));
-        }
+    stage_and_commit(path, bytes, |tmp, _| {
+        let _guard = lock_destination(path)?;
         verify()?;
         fs::rename(tmp, path)?;
         Ok(FileSnapshot {
@@ -223,13 +228,28 @@ fn commit_file(
 
 /// Recovery and preferences need a durable replacement, but no conflict hash.
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    stage_and_commit(path, bytes, |tmp| Ok(fs::rename(tmp, path)?))
+    stage_and_commit(path, bytes, |tmp, _| Ok(fs::rename(tmp, path)?))
+}
+
+/// Stage large exports on the destination volume without buffering them in memory.
+pub(crate) fn copy_atomic_file(
+    path: &Path,
+    source: impl Read,
+    expected_len: u64,
+) -> Result<(), StorageError> {
+    stage_and_commit(path, source, |tmp, written| {
+        if written != expected_len {
+            return Err(StorageError::Io("Export size changed during copy".into()));
+        }
+        let _guard = lock_destination(path)?;
+        Ok(fs::rename(tmp, path)?)
+    })
 }
 
 fn stage_and_commit<T>(
     path: &Path,
-    bytes: &[u8],
-    commit: impl FnOnce(&Path) -> Result<T, StorageError>,
+    mut source: impl Read,
+    commit: impl FnOnce(&Path, u64) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
     let parent = document_parent(path);
     fs::create_dir_all(parent)?;
@@ -241,21 +261,19 @@ fn stage_and_commit<T>(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("document.md");
-    let tmp_path = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+    // The destination name may already use the entire filesystem component
+    // limit. Keep the staging name short and in the same directory.
+    let tmp_path = parent.join(format!(".marktype-{pid}-{nanos}-{seq}.tmp"));
 
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp_path)?;
     let result = (|| {
-        f.write_all(bytes)?;
+        let written = io::copy(&mut source, &mut f)?;
         f.sync_all()?;
         drop(f);
-        commit(&tmp_path)
+        commit(&tmp_path, written)
     })();
 
     if result.is_err() {
@@ -357,7 +375,25 @@ pub(crate) fn is_managed_image_name(name: &str) -> bool {
 /// Rediscover images produced by MarkType, including after re-opening a file.
 /// A document may contain unrelated local image links or examples in code.
 fn managed_images(content: &str) -> Vec<String> {
+    use crate::export::raw_html::{HtmlNode, coalesce_html, parse_html_fragment};
     use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    // The editor may resize only standalone images. Save As also needs
+    // images in captions, tables or a row of images in one HTML block.
+    fn html_images(nodes: &[HtmlNode], remember: &mut impl FnMut(&str)) {
+        for node in nodes {
+            let HtmlNode::Element(el) = node else {
+                continue;
+            };
+            if el.tag == "img"
+                && let Some(src) = el.attr("src")
+            {
+                remember(src);
+            }
+            html_images(&el.children, remember);
+        }
+    }
+
     if !content.contains("img-") {
         return Vec::new();
     }
@@ -377,15 +413,11 @@ fn managed_images(content: &str) -> Vec<String> {
         }
     };
     let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
-    for event in Parser::new_ext(content, options) {
+    for (event, _) in coalesce_html(Parser::new_ext(content, options)) {
         match event {
             Event::Start(Tag::Image { dest_url, .. }) => remember(&dest_url),
-            Event::Html(html) | Event::InlineHtml(html) => {
-                if let Some(attrs) = crate::rich_editor::formats::markdown::parse_html_image(&html)
-                    && let Some(src) = attrs.get("src").and_then(serde_json::Value::as_str)
-                {
-                    remember(src);
-                }
+            Event::Html(html) | Event::InlineHtml(html) if html.contains("img-") => {
+                html_images(&parse_html_fragment(&html), &mut remember);
             }
             _ => {}
         }
@@ -753,6 +785,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_and_short_copies_leave_the_destination_and_no_staging_file() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read interrupted"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pdf");
+        fs::write(&path, "previous").unwrap();
+        let partial = b"partial".as_slice();
+        assert!(copy_atomic_file(&path, partial.chain(Broken), 100).is_err());
+        assert!(copy_atomic_file(&path, partial, 100).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_saves_accept_long_valid_document_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.md", "a".repeat(230)));
+        fs::write(&path, "opening text").unwrap();
+        let original = read_markdown_file(&path).unwrap().snapshot;
+        let updated = save_markdown_guarded(&path, "changed", Some(&original)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
+        assert_eq!(updated.path, path);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn competing_writers_recheck_the_snapshot_inside_the_commit_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("race.md");
@@ -889,6 +951,29 @@ mod tests {
         ));
         assert_eq!(fs::read_to_string(&copy).unwrap(), md);
         assert_eq!(fs::read(base.join(&svg)).unwrap(), b"xxx");
+    }
+
+    #[test]
+    fn save_as_copies_all_managed_images_in_mixed_html() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("notes/A.md");
+        let copy = root.path().join("copies/B.md");
+        let (_, a) = save_image_asset(Some(&original), "my images", b"first").unwrap();
+        let (_, b) = save_image_asset(Some(&original), "assets", b"second").unwrap();
+        let (_, hidden) = save_image_asset(Some(&original), "assets", b"hidden").unwrap();
+        let md = format!(
+            "<div>对比 <img src=\"{}\"><span><img\n src=\"{b}\"></span></div>\n\n\
+             <!--\n<img src=\"{hidden}\">\n-->\n",
+            crate::export::encode_url_path(&a),
+        );
+        save_as_new_file(&original, &md, false).unwrap();
+        let loaded = read_markdown_file(&original).unwrap();
+        save_document_as(&copy, &loaded.text, Some(&original), &[], false).unwrap();
+        let base = copy.parent().unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), md);
+        assert_eq!(fs::read(base.join(&a)).unwrap(), b"first");
+        assert_eq!(fs::read(base.join(&b)).unwrap(), b"second");
+        assert!(!base.join(&hidden).exists());
     }
 
     #[test]
