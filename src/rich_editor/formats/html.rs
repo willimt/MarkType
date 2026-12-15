@@ -618,7 +618,7 @@ fn attrs_from_dom(
 
 /// The body of `html` as an owned tree. Clipboard HTML of Windows
 /// (`CF_HTML`) starts with a header before the markup, dropped here.
-fn read_body(html: &str) -> DomElement {
+pub(super) fn read_body(html: &str) -> DomElement {
     // Only a header's lines (`Version:0.9`, `StartHTML:...`): text before
     // the first tag is content otherwise.
     let html = match html.trim_start().starts_with("Version:") {

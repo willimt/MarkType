@@ -2,8 +2,10 @@
 use marktype::export::{
     html::{HtmlExportOptions, export_to_html_with_report, latex_to_mathml},
     typst::{
+        TypstExportRequest,
         compiler::{compile_markdown_to_typst, latex_to_typst_math},
-        default_metadata_for_doc,
+        default_metadata_for_doc, run_typst_export, run_typst_export_localized,
+        runner::{TypstAvailability, detect_typst},
         templates::{apply_template, list_templates},
     },
 };
@@ -173,4 +175,279 @@ fn standalone_templates_require_a_body_and_can_coexist_with_manifests() {
     assert!(apply_template(single, &meta, "CONTENT").contains("20mm)\nCONTENT"));
     assert!(!templates.iter().any(|t| t.name == "exported"));
     assert!(templates.iter().any(|t| t.name == "custom"));
+}
+
+fn request<'a>(md: &'a str, template_id: &'a str, output: &'a Path) -> TypstExportRequest<'a> {
+    TypstExportRequest {
+        markdown: md,
+        source_dir: output.parent(),
+        output_pdf_path: output,
+        output_typ_only: output.extension().is_some_and(|ext| ext == "typ"),
+        template_id,
+        custom_templates_dir: output.parent(),
+        metadata: default_metadata_for_doc(md, "Report"),
+        render_mermaid: None,
+    }
+}
+
+#[test]
+fn invalidated_package_cannot_replace_output_or_fall_back_to_a_builtin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let package = dir.join("memo");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("template.json"), r#"{"id":"memo"}"#).unwrap();
+    let template = package.join("template.typ");
+    fs::write(&template, "Cover\n{{BODY}}").unwrap();
+    let is_listed = || list_templates(Some(dir)).iter().any(|t| t.id == "memo");
+    assert!(is_listed());
+    let out = dir.join("previous.typ");
+    fs::write(&out, "previous").unwrap();
+    let req = request("Keep my text", "memo", &out);
+    fs::write(&template, "Cover only").unwrap();
+    assert!(!is_listed());
+    assert!(run_typst_export(req).unwrap_err().contains("{{BODY}}"));
+    assert_eq!(fs::read_to_string(out).unwrap(), "previous");
+}
+
+#[test]
+fn all_callout_kinds_compile_in_minimal_and_styled_templates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("memo.typ"),
+        "#set page(margin: 20mm)\n#let title = \"{{DOC_TITLE}}\"\n#align(center)[#strong[#title]]\n{{BODY}}\n",
+    ).unwrap();
+    let package = dir.join("package");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("template.json"), r#"{"id":"styled"}"#).unwrap();
+    fs::write(
+        package.join("template.typ"),
+        "#let callout(kind: \"note\", body) = [CUSTOM #kind #body]\n{{BODY}}",
+    )
+    .unwrap();
+    let kinds = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"];
+    let md = kinds
+        .map(|kind| format!("> [!{kind}]\n> **Keep{kind}**"))
+        .join("\n\n");
+    let installed = matches!(detect_typst(), TypstAvailability::Found { .. });
+    for (i, template) in [
+        "file:memo",
+        "styled",
+        "tech-doc",
+        "formal-spec",
+        "brief-report",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ext = if installed { "pdf" } else { "typ" };
+        let out = dir.join(format!("callouts-{i}.{ext}"));
+        let result = run_typst_export_localized(request(&md, template, &out), true).unwrap();
+        let source = result.typ_source;
+        assert_eq!(source.matches("#let callout(").count(), 1, "{source}");
+        assert_eq!(source.contains("CUSTOM #kind"), *template == "styled");
+        assert_eq!(source.contains("let labels = ("), *template == "file:memo");
+        for kind in kinds {
+            assert!(source.contains(&format!(r#"#callout(kind: "{}")"#, kind.to_lowercase())));
+            assert!(source.contains(&format!("#strong[Keep{kind}]")));
+        }
+        if installed {
+            assert!(fs::read(out).unwrap().starts_with(b"%PDF-"));
+        }
+    }
+    let plain = run_typst_export(request("plain", "file:memo", &dir.join("plain.typ"))).unwrap();
+    assert!(!plain.typ_source.contains("#let callout"));
+}
+
+#[test]
+fn mermaid_fallback_identifies_diagram_and_original_line_in_both_formats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let md = "---\ntitle: Test\n---\n\n~~~json\n{}\n~~~\n\n~~~Mermaid\nvalid\n~~~\n\n~~~mermaid\ngraph TD; A-->B\n~~~\n\n~~~mermaid\nempty\n~~~\n".replace('\n', "\r\n");
+    let render = |code: &str| {
+        match code.trim() {
+        "valid" => Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_owned()),
+        "empty" => Some(" ".to_owned()),
+        _ => None,
+    }
+    };
+    let opts = HtmlExportOptions {
+        render_mermaid: Some(&render),
+        ..options(dir)
+    };
+    let html = export_to_html_with_report(&md, opts, &dir.join("index.html"));
+    let typ = compile_markdown_to_typst(&md, Some(dir), dir, false, Some(&render));
+    assert_eq!(html.warnings, typ.warnings);
+    assert_eq!(html.warnings.len(), 2);
+    for (warning, location) in html
+        .warnings
+        .iter()
+        .zip(["diagram 2 (line 13)", "diagram 3 (line 17)"])
+    {
+        assert!(
+            warning.contains(location) && warning.contains("no SVG"),
+            "{warning}"
+        );
+    }
+    assert!(html.html.contains("mermaid-card") && html.html.contains("graph TD; A--&gt;B"));
+    assert!(typ.body.contains("#image(") && typ.body.contains("graph TD; A-->B"));
+    let out = dir.join("diagram.typ");
+    let mut req = request(&md, "tech-doc", &out);
+    req.render_mermaid = Some(&render);
+    let result = run_typst_export_localized(req, false).unwrap();
+    assert_eq!(result.warning_count, 2);
+    assert!(result.logs[0].contains("第 13 行") && result.logs[0].contains("已保留源码"));
+}
+
+#[test]
+fn local_links_follow_the_document_in_markdown_and_raw_html() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs = tmp.path().join("my docs#1");
+    let share = tmp.path().join("share");
+    fs::create_dir(&docs).unwrap();
+    fs::create_dir(&share).unwrap();
+    fs::write(docs.join("b.md"), "# Test").unwrap();
+    let md = r#"[B](b.md) [C](c%20d.md?a=b:c&x=2#Intro) [directory](assets/)
+<a href="inline.md">inline</a>
+
+<div><a href="block.html#test">block</a></div>
+
+[fragment](#Heading) [query](?x=2) [root](/site) [remote](//example.com/x)
+[web](https://example.org) [email](mailto:test@example.org) [bad](javascript:alert(1))"#;
+    let html = export_to_html_with_report(md, options(&docs), &share.join("a.html")).html;
+    for suffix in [
+        "b.md",
+        "c%20d.md?a=b:c&amp;x=2#Intro",
+        "assets/",
+        "inline.md",
+        "block.html#test",
+    ] {
+        assert!(
+            html.contains(&format!(r#"href="../my%20docs%231/{suffix}""#)),
+            "{html}"
+        );
+    }
+    for href in [
+        "#heading",
+        "?x=2",
+        "/site",
+        "//example.com/x",
+        "https://example.org",
+        "mailto:test@example.org",
+        "#",
+    ] {
+        assert!(html.contains(&format!(r#"href="{href}""#)), "{html}");
+    }
+    assert!(!html.contains("javascript:"));
+    let same = export_to_html_with_report(md, options(&docs), &docs.join("a.html")).html;
+    assert!(same.contains(r#"href="b.md""#));
+    let unavailable = share.join("missing/index.html");
+    let fallback = export_to_html_with_report("[B](b.md)", options(&docs), &unavailable);
+    assert!(fallback.html.contains(r#"href="b.md""#));
+    assert_eq!(fallback.warnings.len(), 1);
+    let external =
+        export_to_html_with_report("[B](https://example.org)", options(&docs), &unavailable);
+    assert!(external.warnings.is_empty());
+}
+
+#[test]
+fn nested_ordered_lists_keep_their_own_counters_and_parent_marker_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    // In Markdown, a list starting above 1 needs a blank line to interrupt
+    // the preceding paragraph.
+    for md in [
+        "3. foo\n4. bar",
+        "9. first\n\n   3. a\n   4. b\n10. second\n\n    7. c\n    8. d\n11. third",
+        "0. first\n1. next\n   - bullet\n\n     5. fifth\n     6. sixth",
+    ] {
+        let compiled = compile_markdown_to_typst(md, None, tmp.path(), false, None);
+        let nonempty = |text: &str| {
+            text.lines()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(nonempty(&compiled.body), nonempty(md));
+    }
+}
+
+#[test]
+fn math_operators_and_display_math_keep_their_cells_in_both_formats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let md =
+        "| Sets | Formula | Value |\n| --- | --- | --- |\n| $A \\cup B \\cap C$ | $$y$$ | 42 |";
+    let html = export_to_html_with_report(md, options(dir), &dir.join("a.html")).html;
+    assert!(html.contains("<mo>∪</mo>") && html.contains("<mo>∩</mo>"));
+    let cells: Vec<_> = html.split("<td>").skip(1).collect();
+    assert_eq!(cells.len(), 3);
+    assert!(cells[1].contains("<mi>y</mi>"));
+    let compiled = compile_markdown_to_typst(md, None, dir, false, None);
+    assert!(compiled.body.starts_with("#table("));
+    assert!(compiled.body.contains("union") && compiled.body.contains("inter"));
+    assert!(
+        compiled.body.contains("[$ y $],   [42],"),
+        "{}",
+        compiled.body
+    );
+    if let TypstAvailability::Found { .. } = detect_typst() {
+        run_typst_export(request(md, "tech-doc", &dir.join("math.pdf"))).unwrap();
+    }
+}
+
+#[test]
+fn builtin_templates_use_the_selected_publishing_language() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = matches!(detect_typst(), TypstAvailability::Found { .. });
+    let md = "---\nauthor: Morgan\n---\n\n# Intro\n\n> [!WARNING]\n> Check\n";
+    for id in ["tech-doc", "brief-report", "formal-spec"] {
+        for english in [false, true] {
+            let extension = if installed { "pdf" } else { "typ" };
+            let path = tmp.path().join(format!("{id}-{english}.{extension}"));
+            let result = run_typst_export_localized(request(md, id, &path), english).unwrap();
+            let source = result.typ_source;
+            assert!(!source.contains("{{"));
+            if english {
+                assert!(source.contains(r#"lang: "en""#));
+                assert!(source.contains("[Table of Contents]"));
+                assert!(source.contains(r#""Warning""#));
+                if id == "formal-spec" {
+                    assert!(
+                        source.contains("Author: #doc-author")
+                            && source.contains("Date: #doc-date")
+                    );
+                }
+            } else {
+                assert!(source.contains(r#"lang: "zh""#));
+                assert!(source.contains("[目录]") || source.contains("[目 录]"));
+            }
+            if installed {
+                assert!(fs::read(path).unwrap().starts_with(b"%PDF-"));
+            }
+        }
+    }
+}
+
+#[test]
+fn typst_warning_count_includes_diagnostics_but_not_their_context_lines() {
+    if !matches!(detect_typst(), TypstAvailability::Found { .. }) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("warn.typ"),
+        "#set text(font: \"MarkTypeNonexistentFontForWarningTest\")\n{{BODY}}",
+    )
+    .unwrap();
+    let result = run_typst_export(request(
+        "![x](missing.png)",
+        "file:warn",
+        &dir.join("warn.pdf"),
+    ))
+    .unwrap();
+    assert_eq!(result.warning_count, 2, "{:?}", result.logs);
+    assert!(result.logs[0].contains("missing.png"));
+    assert!(result.logs[1].starts_with("warning:"));
 }

@@ -84,6 +84,7 @@ export:
   background: "转到后台"
   running: "正在后台导出"
   source_closed: "源文档已关闭，请重新打开导出窗口。"
+  destination_open: "导出目标是源文档或已打开的文件，请选择其他路径。"
   title: "出版级导出"
   format_typst: "Typst PDF"
   format_html: "离线单文件 HTML"

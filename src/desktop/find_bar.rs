@@ -22,12 +22,25 @@ pub(crate) struct FindState {
     pub scope: Option<(u64, bool, Range<usize>)>,
     /// Tab id, canvas kind and document revision used to compute the ranges.
     pub match_version: Option<(usize, bool, u64)>,
-    pub matches: Vec<Range<usize>>,
+    pub matches: std::sync::Arc<Vec<Range<usize>>>,
+    pub pending: Option<std::sync::Arc<()>>,
+    pub reveal_when_ready: bool,
+    pub step_when_ready: Option<bool>,
     pub active_match: Option<usize>,
     pub regex_error: Option<String>,
 }
 
 impl FindState {
+    pub fn clear_results(&mut self) {
+        self.pending = None;
+        self.reveal_when_ready = false;
+        self.step_when_ready = None;
+        self.matches = Default::default();
+        self.active_match = None;
+        self.match_version = None;
+        self.regex_error = None;
+    }
+
     /// Replacements are entirely inside the scope. The unchanged suffix has
     /// the same length in source bytes or in visual document positions.
     pub fn after_replace(&mut self, before: usize, after: usize, revision: u64) {
@@ -73,6 +86,8 @@ pub(crate) fn render_find_bar(
 ) -> impl IntoElement {
     let count_text = if state.query.is_empty() {
         String::new()
+    } else if state.pending.is_some() {
+        "…".to_owned()
     } else if state.matches.is_empty() {
         "0 / 0".to_owned()
     } else {
@@ -238,6 +253,23 @@ pub(crate) fn render_find_bar(
 mod tests {
     use super::*;
     use crate::search::{compile_pattern, find_matches, replace_scoped_text};
+
+    #[test]
+    fn changing_query_cancels_previous_worker_and_discards_queued_navigation() {
+        let mut state = FindState {
+            pending: Some(std::sync::Arc::new(())),
+            match_version: Some((7, true, 1)),
+            reveal_when_ready: true,
+            step_when_ready: Some(false),
+            ..Default::default()
+        };
+        let worker = std::sync::Arc::downgrade(state.pending.as_ref().unwrap());
+        state.clear_results();
+        assert!(worker.upgrade().is_none());
+        assert_eq!(state.match_version, None);
+        assert!(!state.reveal_when_ready);
+        assert_eq!(state.step_when_ready, None);
+    }
 
     #[test]
     fn replacing_one_then_all_never_touches_the_suffix() {

@@ -10,6 +10,15 @@ use crate::rich_editor::{
 use serde_json::{Value, json};
 
 impl ProseEngine {
+    // An open slice across cells would merge their contents and shift the
+    // remaining columns. Keep every cell and isolate the paste for undo.
+    fn paste_across_cells(&mut self, text: &str) -> bool {
+        self.close_history();
+        let pasted = self.delete_cross_cell_text_selection(Some(text));
+        self.close_history();
+        pasted
+    }
+
     /// Smart paste: URL over selection becomes a link; Markdown (from another tab or
     /// external `.md` file, including Windows `\r\n`) parses into full ProseMirror blocks/marks.
     pub fn paste_text(&mut self, text: &str) -> bool {
@@ -26,6 +35,9 @@ impl ProseEngine {
         } else {
             text.to_owned()
         };
+        if self.is_cross_cell_text_selection() {
+            return self.paste_across_cells(&normalized);
+        }
         let sel_empty = self.state.selection().empty();
         let sel_head = self.state.selection().head();
         let trimmed = normalized.trim();
@@ -244,7 +256,7 @@ impl ProseEngine {
             text.to_owned()
         };
         if self.is_cross_cell_text_selection() {
-            return self.delete_cross_cell_text_selection(Some(&normalized));
+            return self.paste_across_cells(&normalized);
         }
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Paste);

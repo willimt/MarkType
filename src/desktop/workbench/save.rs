@@ -125,7 +125,13 @@ impl Workbench {
             let path = tab.path.clone()?;
             let raw = tab.writer.update(cx, |v, _| v.snapshot_markdown());
             let text = self.format_content_for_save(raw);
-            let result = save_markdown_guarded(&path, &text, tab.file.as_ref());
+            let result = crate::storage::save_named_document(
+                &path,
+                &text,
+                tab.file.as_ref(),
+                &self.draft_images_dir(),
+                &tab.writer.read(cx).draft_assets,
+            );
             Some(result.map(|snapshot| {
                 self.tabs[idx].mark_saved(snapshot, text, cx);
                 self.dirty_since = Some(Instant::now());
@@ -287,11 +293,12 @@ impl Workbench {
         let raw = tab.writer.update(cx, |v, _| v.snapshot_markdown());
         let content = self.format_content_for_save(raw);
         // The native dialog confirmed only the Markdown file, never its images.
-        let snapshot = crate::storage::save_document_as(
+        let snapshot = crate::storage::save_document_as_in(
             dest,
             &content,
             tab.path.as_deref(),
-            &tab.draft_assets,
+            &self.draft_images_dir(),
+            &tab.writer.read(cx).draft_assets,
             true,
         )?;
         let tab = &mut self.tabs[idx];
@@ -311,7 +318,7 @@ impl Workbench {
         if let Some(root) = self.folder_root.as_deref()
             && dest.starts_with(root)
         {
-            self.folder_entries = scan_workspace_folder(root);
+            self.refresh_folder(cx);
         }
         Ok(())
     }

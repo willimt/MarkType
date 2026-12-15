@@ -1,13 +1,20 @@
 ; MarkType Windows Inno Setup Script
 
 #ifndef AppVersion
-  #define AppVersion "0.3.1"
+  #define AppVersion "0.3.2"
+#endif
+#ifndef AppNumericVersion
+  #define AppNumericVersion AppVersion
 #endif
 
 [Setup]
 AppId={{8F6C2C4E-42A1-4F3B-9B9A-6E1C4C0D2026}
 AppName=MarkType
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductVersion={#AppNumericVersion}
+VersionInfoProductTextVersion={#AppVersion}
 AppPublisher=MarkType
 DefaultDirName={localappdata}\Programs\MarkType
 DefaultGroupName=MarkType
@@ -31,6 +38,8 @@ Name: "assocmd"; Description: "Associate .md and .markdown files with MarkType";
 [Files]
 Source: "..\..\dist\MarkType\marktype.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\MarkType"; Filename: "{app}\marktype.exe"

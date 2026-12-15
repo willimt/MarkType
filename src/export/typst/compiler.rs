@@ -132,10 +132,12 @@ fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
                 "sum" => out.push_str("sum "),
                 "prod" => out.push_str("product "),
                 "int" => out.push_str("integral "),
+                "cup" => out.push_str("union "),
+                "cap" => out.push_str("inter "),
                 "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "theta" | "lambda" | "mu"
                 | "pi" | "sigma" | "omega" | "Delta" | "Sigma" | "Omega" | "forall" | "exists"
-                | "in" | "subset" | "cup" | "cap" | "partial" | "nabla" | "sin" | "cos" | "tan"
-                | "log" | "ln" | "lim" | "max" | "min" | "exp" => {
+                | "in" | "subset" | "partial" | "nabla" | "sin" | "cos" | "tan" | "log" | "ln"
+                | "lim" | "max" | "min" | "exp" => {
                     out.push_str(&cmd);
                     out.push(' ');
                 }
@@ -323,10 +325,10 @@ fn read_raw_math_group(chars: &[char], mut i: usize, end: usize) -> (String, usi
     (chars[start..end].iter().collect(), end)
 }
 
-#[derive(Clone, Copy)]
-enum ListFrame {
-    Bullet,
-    Ordered,
+struct ListFrame {
+    next_number: Option<u64>,
+    indent: usize,
+    child_indent: usize,
 }
 
 struct TableBuf {
@@ -346,7 +348,27 @@ pub fn compile_markdown_to_typst(
     shift_headings: bool,
     render_mermaid: Option<MermaidHook<'_>>,
 ) -> CompiledTypst {
+    compile_markdown_to_typst_localized(
+        markdown,
+        source_dir,
+        assets_out_dir,
+        shift_headings,
+        render_mermaid,
+        true,
+    )
+}
+
+pub(super) fn compile_markdown_to_typst_localized(
+    markdown: &str,
+    source_dir: Option<&Path>,
+    assets_out_dir: &Path,
+    shift_headings: bool,
+    render_mermaid: Option<MermaidHook<'_>>,
+    english: bool,
+) -> CompiledTypst {
     let body_md = strip_frontmatter(markdown);
+    let body_start = markdown.len() - body_md.len();
+    let mut mermaid = crate::export::MermaidRenderer::new(markdown, render_mermaid, english);
     let md_opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -379,7 +401,7 @@ pub fn compile_markdown_to_typst(
 
     let mut tags = InlineTags::default();
     let mut html_block = 0;
-    for event in coalesce_html(Parser::new_ext(body_md, md_opts)) {
+    for (event, start) in coalesce_html(Parser::new_ext(body_md, md_opts)) {
         if let Some((lang, mut code)) = in_code.take() {
             match event {
                 Event::Text(t) | Event::Code(t) => {
@@ -388,20 +410,17 @@ pub fn compile_markdown_to_typst(
                     continue;
                 }
                 Event::End(TagEnd::CodeBlock) => {
-                    if lang.eq_ignore_ascii_case("mermaid")
-                        && let Some(render) = render_mermaid
-                        && let Some(svg) = render(&code)
-                    {
-                        match write_asset(assets_out_dir, "mermaid", "svg", svg.as_bytes()) {
+                    if lang.eq_ignore_ascii_case("mermaid") {
+                        match mermaid.render(&code, body_start + start, |svg| {
+                            write_asset(assets_out_dir, "mermaid", "svg", svg.as_bytes())
+                        }) {
                             Ok(fname) => {
                                 out.push_str(&format!(
                                     "#align(center)[#image(\"{fname}\", width: 92%)]\n\n"
                                 ));
                                 continue;
                             }
-                            Err(err) => {
-                                warnings.push(format!("Could not export Mermaid SVG: {err}"))
-                            }
+                            Err(warning) => warnings.push(warning),
                         }
                     }
                     let lang_arg = if lang.trim().is_empty() {
@@ -493,12 +512,12 @@ pub fn compile_markdown_to_typst(
                 in_code = Some((lang, String::new()));
             }
             Event::Start(Tag::List(start_num)) => {
-                let frame = if start_num.is_some() {
-                    ListFrame::Ordered
-                } else {
-                    ListFrame::Bullet
-                };
-                list_stack.push(frame);
+                let indent = list_stack.last().map_or(0, |frame| frame.child_indent);
+                list_stack.push(ListFrame {
+                    next_number: start_num,
+                    indent,
+                    child_indent: indent,
+                });
             }
             Event::End(TagEnd::List(_)) => {
                 list_stack.pop();
@@ -510,12 +529,21 @@ pub fn compile_markdown_to_typst(
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
-                let indent = "  ".repeat(list_stack.len().saturating_sub(1));
-                let marker = match list_stack.last().copied().unwrap_or(ListFrame::Bullet) {
-                    ListFrame::Bullet => "-",
-                    ListFrame::Ordered => "+",
-                };
-                out.push_str(&format!("{indent}{marker} "));
+                if let Some(frame) = list_stack.last_mut() {
+                    // Typst aligns nested items with the text after the parent
+                    // marker. Its width changes at 10., 100., and so on.
+                    let marker = match &mut frame.next_number {
+                        Some(n) => {
+                            let marker = format!("{n}. ");
+                            *n += 1;
+                            marker
+                        }
+                        None => "- ".to_owned(),
+                    };
+                    frame.child_indent = frame.indent + marker.len();
+                    out.push_str(&" ".repeat(frame.indent));
+                    out.push_str(&marker);
+                }
             }
             Event::End(TagEnd::Item) => {
                 if !out.ends_with('\n') {
@@ -677,7 +705,7 @@ pub fn compile_markdown_to_typst(
             }
             Event::DisplayMath(latex) => {
                 let expr = latex_to_typst_math(&latex);
-                out.push_str(&format!("$ {expr} $\n\n"));
+                push_cell_or_out(&mut table_buf, &mut out, &format!("$ {expr} $\n\n"));
             }
             Event::SoftBreak => push_cell_or_out(&mut table_buf, &mut out, " "),
             Event::HardBreak => push_cell_or_out(&mut table_buf, &mut out, "\\\n"),

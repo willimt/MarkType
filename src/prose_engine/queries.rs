@@ -2,12 +2,14 @@
 
 use super::ProseEngine;
 use super::selection::pm_offset_to_text_byte;
+use crate::mv_core::document::native_text_range;
 use crate::rich_editor::{
     formats::DocFormat,
     model::Fragment,
     tables::{CellSelection, TableRole, cell_around, table_role},
 };
 use serde_json::Value;
+use std::ops::Range;
 
 impl ProseEngine {
     /// Serialize the standalone block at `node_pos` to Markdown (for copying a selected image block).
@@ -37,16 +39,38 @@ impl ProseEngine {
         )
     }
 
-    /// Return the current textblock's plain text and caret's UTF-16 offset within it (for IME).
+    /// Absolute document positions of the native input buffer, excluding block boundaries.
+    pub fn active_textblock_range(&self) -> Option<Range<usize>> {
+        let head = self.selection().resolved_head();
+        head.parent()
+            .is_textblock()
+            .then(|| head.start(head.depth)..head.end(head.depth))
+    }
+
+    /// The IME needs one UTF-16 unit per document position, including inline
+    /// objects. Keep object markers out of clipboard text and serialization.
     pub fn active_textblock_snapshot(&self) -> Option<(usize, usize, String)> {
-        let sel = self.state.selection();
-        let rpos = self.state.doc().resolve(sel.head()).ok()?;
-        if !rpos.parent().is_textblock() {
-            return None;
+        let range = self.active_textblock_range()?;
+        let block = self.selection().resolved_head().parent();
+        let mut text = String::with_capacity(range.len());
+        for child in block.content().children() {
+            if let Some(s) = child.text() {
+                text.push_str(s);
+            } else if child.ty().name() == "hardBreak" {
+                text.push('\n');
+            } else {
+                text.extend(std::iter::repeat_n('\u{fffc}', child.node_size()));
+            }
         }
-        let start = rpos.start(rpos.depth);
-        let end = rpos.end(rpos.depth);
-        Some((start, end, rpos.parent().text_content()))
+        debug_assert_eq!(text.encode_utf16().count(), range.len());
+        Some((range.start, range.end, text))
+    }
+
+    /// Translate a block-local platform range without splitting a UTF-16 surrogate pair.
+    pub fn ime_document_range(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let (start, _, text) = self.active_textblock_snapshot()?;
+        let (_, actual) = native_text_range(&text, range);
+        Some(start + actual.start..start + actual.end)
     }
     /// Insert a fresh paragraph directly after the block at `node_pos` and focus it.
     /// Document position of the top-level block containing the current caret/selection.

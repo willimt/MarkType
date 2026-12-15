@@ -34,7 +34,7 @@ pub const MIN_TOC_WIDTH: f32 = 168.0;
 pub const MAX_TOC_WIDTH: f32 = 460.0;
 
 pub const MAX_RECENT_WORKSPACES: usize = 20;
-pub const MAX_WORKSPACE_SAVED_TABS: usize = 24;
+pub const MAX_WORKSPACE_SAVED_TABS: usize = crate::session::MAX_RECOVERY_DOCS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +42,22 @@ pub struct WorkspaceSession {
     pub path: PathBuf,
     pub open_tabs: Vec<PathBuf>,
     pub active_file: Option<PathBuf>,
+}
+
+impl WorkspaceSession {
+    fn limit_tabs(&mut self) {
+        self.open_tabs.truncate(MAX_WORKSPACE_SAVED_TABS);
+        // Older preferences could remember the active file outside the first 24 tabs.
+        if let Some(active) = &self.active_file
+            && !self
+                .open_tabs
+                .iter()
+                .any(|p| same_workspace_path(p, active))
+        {
+            self.open_tabs.truncate(MAX_WORKSPACE_SAVED_TABS - 1);
+            self.open_tabs.push(active.clone());
+        }
+    }
 }
 
 /// Normalize a workspace or file path for display and cross-session matching.
@@ -92,19 +108,22 @@ pub fn normalize_workspace_path(path: &Path) -> PathBuf {
     }
 }
 
-pub fn same_workspace_path(a: &Path, b: &Path) -> bool {
-    let na = normalize_workspace_path(a);
-    let nb = normalize_workspace_path(b);
+pub fn workspace_path_key(path: &Path) -> PathBuf {
+    let normalized = normalize_workspace_path(path);
     #[cfg(windows)]
     {
-        let sa = na.to_string_lossy().replace('/', r"\");
-        let sb = nb.to_string_lossy().replace('/', r"\");
-        sa.eq_ignore_ascii_case(&sb)
+        let mut key = normalized.to_string_lossy().replace('/', r"\");
+        key.make_ascii_lowercase();
+        PathBuf::from(key)
     }
     #[cfg(not(windows))]
     {
-        na == nb
+        normalized
     }
+}
+
+pub fn same_workspace_path(a: &Path, b: &Path) -> bool {
+    workspace_path_key(a) == workspace_path_key(b)
 }
 
 fn subsequence_gap_penalty(haystack: &str, needle: &str) -> Option<u32> {
@@ -236,6 +255,7 @@ pub struct Preferences {
     pub default_show_toc: bool,
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
+    pub last_update_attempt_epoch: u64,
     pub last_update_check_epoch: u64,
     pub recent_workspaces: Vec<WorkspaceSession>,
     pub shortcuts: BTreeMap<String, String>,
@@ -276,6 +296,7 @@ impl Default for Preferences {
             default_show_toc: true,
             auto_check_updates: true,
             skipped_update_version: None,
+            last_update_attempt_epoch: 0,
             last_update_check_epoch: 0,
             recent_workspaces: Vec::new(),
             shortcuts: BTreeMap::new(),
@@ -315,7 +336,7 @@ impl Preferences {
             .filter(|s| !s.is_empty());
         self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
         for ws in &mut self.recent_workspaces {
-            ws.open_tabs.truncate(MAX_WORKSPACE_SAVED_TABS);
+            ws.limit_tabs();
         }
         self
     }
@@ -374,11 +395,12 @@ impl Preferences {
             }
         }
         let norm_active = active_file.map(|p| normalize_workspace_path(&p));
-        let new_entry = WorkspaceSession {
+        let mut new_entry = WorkspaceSession {
             path: normalized_dir.clone(),
             open_tabs: deduped_tabs,
             active_file: norm_active,
         };
+        new_entry.limit_tabs();
         if let Some(pos) = self
             .recent_workspaces
             .iter()
@@ -419,21 +441,117 @@ pub fn preferences_path(base_dir: &Path) -> PathBuf {
 }
 
 pub fn load_preferences(base_dir: &Path) -> Preferences {
-    let path = preferences_path(base_dir);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Preferences::default();
+    read_preferences(base_dir).unwrap_or_default()
+}
+
+pub fn read_preferences(base_dir: &Path) -> Result<Preferences, String> {
+    let raw = match fs::read_to_string(preferences_path(base_dir)) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
+        Err(err) => return Err(err.to_string()),
     };
     let mut prefs = serde_json::from_str::<Preferences>(&raw)
-        .unwrap_or_default()
+        .map_err(|e| e.to_string())?
         .clamped();
     prefs.shortcuts.retain(|_, v| valid_shortcut_binding(v));
-    prefs
+    Ok(prefs)
+}
+
+// Atomic replacement changes the JSON file's identity. Lock a stable sibling
+// over the entire read/merge/write operation, including between processes.
+fn lock_preferences(base_dir: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base_dir.join("preferences.lock"))
+        .map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
 }
 
 pub fn save_preferences(base_dir: &Path, prefs: &Preferences) -> Result<(), String> {
+    let _guard = lock_preferences(base_dir)?;
+    write_preferences(base_dir, prefs)
+}
+
+fn write_preferences(base_dir: &Path, prefs: &Preferences) -> Result<(), String> {
     let path = preferences_path(base_dir);
     let json = serde_json::to_vec_pretty(&prefs.clone().clamped()).map_err(|e| e.to_string())?;
     write_atomic_bytes(&path, &json).map_err(|e| e.to_string())
+}
+
+/// Apply only this window's edits to the latest state. A window must advance
+/// its baseline to its own current values only after a successful write.
+pub fn save_preference_changes(
+    base_dir: &Path,
+    baseline: &Preferences,
+    current: &Preferences,
+) -> Result<(), String> {
+    if current == baseline {
+        return Ok(());
+    }
+    let _guard = lock_preferences(base_dir)?;
+    let mut latest = read_preferences(base_dir)?;
+    if baseline.shortcuts != current.shortcuts {
+        for key in baseline.shortcuts.keys() {
+            if !current.shortcuts.contains_key(key) {
+                latest.shortcuts.remove(key);
+            }
+        }
+        for (key, value) in &current.shortcuts {
+            if baseline.shortcuts.get(key) != Some(value) {
+                latest.shortcuts.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if baseline.recent_workspaces != current.recent_workspaces {
+        latest.recent_workspaces.retain(|ws| {
+            baseline.workspace_session(&ws.path).is_none()
+                || current.workspace_session(&ws.path).is_some()
+        });
+        for (index, ws) in current.recent_workspaces.iter().enumerate().rev() {
+            let previous = baseline.workspace_session(&ws.path);
+            if previous != Some(ws) {
+                latest.save_workspace_tabs(&ws.path, ws.open_tabs.clone(), ws.active_file.clone());
+            } else if index == 0 && baseline.recent_workspaces.first() != Some(ws) {
+                latest.record_workspace(&ws.path);
+            }
+        }
+    }
+    // Field-level merge also covers new scalar settings added in the future.
+    let as_json = |p: &Preferences| serde_json::to_value(p).map_err(|e| e.to_string());
+    let before = as_json(baseline)?;
+    let after = as_json(current)?;
+    let mut merged = as_json(&latest)?;
+    for (key, value) in after
+        .as_object()
+        .expect("preferences serialize as an object")
+    {
+        if !matches!(key.as_str(), "recent_workspaces" | "shortcuts") && before[key] != *value {
+            merged[key] = value.clone();
+        }
+    }
+    let prefs = serde_json::from_value(merged).map_err(|e| e.to_string())?;
+    write_preferences(base_dir, &prefs)
+}
+
+/// Reserve the check before any network request. Even a failed request consumes
+/// the automatic interval, and two windows cannot both claim the same interval.
+pub fn reserve_update_check(base_dir: &Path, manual: bool, now: u64) -> Result<bool, String> {
+    let _guard = lock_preferences(base_dir)?;
+    let mut prefs = read_preferences(base_dir)?;
+    let last = prefs
+        .last_update_attempt_epoch
+        .max(prefs.last_update_check_epoch);
+    if !manual && !crate::updater::should_auto_check(prefs.auto_check_updates, last, now) {
+        return Ok(false);
+    }
+    prefs.last_update_attempt_epoch = now;
+    write_preferences(base_dir, &prefs)?;
+    Ok(true)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -870,6 +988,111 @@ mod tests {
             assert_eq!(format_shortcut_display("f8"), "F8");
             assert_eq!(format_shortcut_display("ctrl-,"), "Ctrl+,");
         }
+    }
+
+    #[test]
+    fn workspaces_keep_the_active_tab_at_capacity_and_repair_legacy_sessions() {
+        let root = Path::new("project");
+        let dir = tempfile::tempdir().unwrap();
+        for count in [25, 100, 101] {
+            let tabs: Vec<_> = (0..count)
+                .map(|i| root.join(format!("file{i}.md")))
+                .collect();
+            let active = tabs.last().cloned();
+            let mut prefs = Preferences::default();
+            prefs.save_workspace_tabs(root, tabs.clone(), active.clone());
+            save_preferences(dir.path(), &prefs).unwrap();
+            let saved = load_preferences(dir.path());
+            let ws = saved.workspace_session(root).unwrap();
+            assert_eq!(ws.open_tabs.len(), count.min(MAX_WORKSPACE_SAVED_TABS));
+            assert_eq!(ws.open_tabs.last(), active.as_ref());
+            assert_eq!(ws.active_file, active);
+            if count == 25 {
+                prefs.recent_workspaces[0].open_tabs.truncate(24);
+                fs::write(
+                    preferences_path(dir.path()),
+                    serde_json::to_vec(&prefs).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    load_preferences(dir.path()).recent_workspaces[0].open_tabs,
+                    tabs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stale_window_close_preserves_external_settings_and_per_key_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut baseline = Preferences::default();
+        baseline.shortcuts.insert("new_doc".into(), "ctrl-1".into());
+        baseline.record_workspace(Path::new("old"));
+        save_preferences(dir.path(), &baseline).unwrap();
+        let mut a = baseline.clone();
+        let mut b = baseline.clone();
+        a.shortcuts.remove("new_doc");
+        a.shortcuts.insert("open_doc".into(), "ctrl-2".into());
+        a.theme_family = "sakura".into();
+        a.record_workspace(Path::new("project-a"));
+        b.window_width = 975.0;
+        b.shortcuts.insert("save".into(), "ctrl-3".into());
+        b.record_workspace(Path::new("project-b"));
+        save_preference_changes(dir.path(), &baseline, &a).unwrap();
+        save_preference_changes(dir.path(), &baseline, &b).unwrap();
+        let saved = read_preferences(dir.path()).unwrap();
+        assert_eq!(saved.theme_family, "sakura");
+        assert_eq!(saved.window_width, 975.0);
+        assert!(!saved.shortcuts.contains_key("new_doc"));
+        assert_eq!(saved.shortcuts["open_doc"], "ctrl-2");
+        assert_eq!(saved.shortcuts["save"], "ctrl-3");
+        assert!(saved.workspace_session(Path::new("project-a")).is_some());
+        assert_eq!(saved.recent_workspaces[0].path, Path::new("project-b"));
+    }
+
+    #[test]
+    fn invalid_preferences_are_reported_and_left_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = preferences_path(dir.path());
+        fs::write(&path, "broken JSON").unwrap();
+        let a = Preferences::default();
+        let mut b = a.clone();
+        b.tab_size = 4;
+        assert!(read_preferences(dir.path()).is_err());
+        assert!(save_preference_changes(dir.path(), &a, &b).is_err());
+        assert!(reserve_update_check(dir.path(), false, 1000).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "broken JSON");
+    }
+
+    #[test]
+    fn concurrent_update_attempts_share_backoff_even_after_failure() {
+        use crate::updater::AUTO_CHECK_INTERVAL_SECS;
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let attempt = || {
+                barrier.wait();
+                reserve_update_check(dir.path(), false, now).unwrap()
+            };
+            let first = scope.spawn(attempt);
+            let second = scope.spawn(attempt);
+            assert_ne!(first.join().unwrap(), second.join().unwrap());
+        });
+        let prefs = read_preferences(dir.path()).unwrap();
+        assert_eq!(prefs.last_update_attempt_epoch, now);
+        assert_eq!(prefs.last_update_check_epoch, 0);
+        assert!(
+            !reserve_update_check(dir.path(), false, now + AUTO_CHECK_INTERVAL_SECS - 1).unwrap()
+        );
+        assert!(reserve_update_check(dir.path(), false, now + AUTO_CHECK_INTERVAL_SECS).unwrap());
+        let prefs = Preferences {
+            auto_check_updates: false,
+            ..Default::default()
+        };
+        save_preferences(dir.path(), &prefs).unwrap();
+        assert!(!reserve_update_check(dir.path(), false, now).unwrap());
+        assert!(reserve_update_check(dir.path(), true, now).unwrap());
     }
 
     #[test]

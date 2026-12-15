@@ -46,6 +46,149 @@ pub(super) struct StyledSpan {
     pub(super) bg_override: Option<u32>,
 }
 
+/// Matches are sorted and disjoint. Clip them to a visible row and advance
+/// through the UTF-8 text once, even when every character is a match.
+fn row_search_hits<'a>(
+    text: &'a str,
+    row: Range<usize>,
+    hits: &'a [Range<usize>],
+) -> impl Iterator<Item = (&'a Range<usize>, Range<usize>)> + 'a {
+    let first = hits.partition_point(|hit| hit.end <= row.start);
+    let mut byte = 0;
+    let mut pos = row.start;
+    let mut advance = move |target: usize| {
+        byte += u16_to_byte(&text[byte..], target.saturating_sub(pos));
+        pos = target;
+        byte
+    };
+    let end = row.end;
+    hits[first..]
+        .iter()
+        .take_while(move |hit| hit.start < end)
+        .map(move |hit| {
+            let bytes = advance(hit.start.max(row.start))..advance(hit.end.min(end));
+            (hit, bytes)
+        })
+}
+
+impl TextBlockElement {
+    fn paint_search_hits(&self, segs: &[ShapedSegment], writer: &Writer, window: &mut Window) {
+        let hits = writer.search_highlights.as_slice();
+        if hits.is_empty() {
+            return;
+        }
+        let clip = window.content_mask().bounds;
+        let first = segs.partition_point(|seg| seg.origin.y + seg.height <= clip.top());
+        let p = writer.palette;
+        let normal = p.highlight_bg_alpha(false);
+        let active = p.accent_soft_alpha(if p.dark { 0.42 } else { 0.36 });
+        for seg in segs[first..]
+            .iter()
+            .take_while(|seg| seg.origin.y < clip.bottom())
+        {
+            let start = self.content_start + seg.u16_range.start;
+            let end = self.content_start + seg.u16_range.end;
+            let first_hit = hits.partition_point(|hit| hit.end <= start);
+            if start >= end || hits.get(first_hit).is_none_or(|hit| hit.start >= end) {
+                continue;
+            }
+            let text = &self.text[seg.byte_range.clone()];
+            let shape = &seg.shape;
+            let layout = &shape.unwrapped_layout;
+            // Wrap boundaries are the first glyphs on subsequent visual rows.
+            let boundary = |row: usize| {
+                let wrap = shape.wrap_boundaries.get(row.checked_sub(1)?)?;
+                layout.runs.get(wrap.run_ix)?.glyphs.get(wrap.glyph_ix)
+            };
+            let first_row = (f32::from(clip.top() - seg.origin.y) / f32::from(self.line_height))
+                .floor()
+                .max(0.) as usize;
+            let mut byte = boundary(first_row).map_or(0, |g| text.floor_char_boundary(g.index));
+            let mut pos = start + utf16_len(&text[..byte]);
+            // GPUI's x_for_index scans from the first glyph on every call.
+            // All endpoints here are ordered, so reuse one forward iterator.
+            let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs).peekable();
+            let mut x_for_index = |index: usize| {
+                while glyphs.peek().is_some_and(|g| g.index < index) {
+                    glyphs.next();
+                }
+                glyphs.peek().map_or(layout.width, |g| g.position.x)
+            };
+            for row in first_row..=shape.wrap_boundaries.len() {
+                let y = self.line_height * row as f32;
+                if seg.origin.y + y >= clip.bottom() {
+                    break;
+                }
+                let left = boundary(row).map_or(px(0.), |g| g.position.x);
+                let next_byte = boundary(row + 1)
+                    .map_or(text.len(), |g| text.floor_char_boundary(g.index))
+                    .max(byte);
+                let line = &text[byte..next_byte];
+                let next_pos = if next_byte == text.len() {
+                    end
+                } else {
+                    pos + utf16_len(line)
+                };
+                for (hit, bytes) in row_search_hits(line, pos..next_pos, &hits[first_hit..]) {
+                    let a = x_for_index(byte + bytes.start) - left;
+                    if seg.origin.x + a >= clip.right() {
+                        break;
+                    }
+                    let b = x_for_index(byte + bytes.end) - left;
+                    if seg.origin.x + b <= clip.left() {
+                        continue;
+                    }
+                    let color = if writer.active_search_match.as_ref() == Some(hit) {
+                        active
+                    } else {
+                        normal
+                    };
+                    crate::desktop::ui::paint_wrapped_line_range_selection(
+                        shape,
+                        seg.origin,
+                        point(a, y),
+                        point(b, y),
+                        self.font_size,
+                        self.line_height,
+                        color,
+                        window,
+                    );
+                }
+                byte = next_byte;
+                pos = next_pos;
+            }
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn search_hits_clip_to_visible_rows_without_losing_active_match_identity() {
+    let mut hits: Vec<_> = (0..10_000).map(|n| n..n + 1).collect();
+    hits.extend([
+        10_000..10_003,
+        10_004..10_005,
+        10_005..10_008,
+        10_008..10_009,
+    ]);
+    let row = "🙂\u{2002}甲乙";
+    let selected: Vec<_> = row_search_hits(row, 10_001..10_006, &hits)
+        .map(|(hit, bytes)| (hit.clone(), &row[bytes]))
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            (10_000..10_003, "🙂"),
+            (10_004..10_005, "甲"),
+            (10_005..10_008, "乙")
+        ]
+    );
+    assert!(
+        row_search_hits("甲", 10_009..10_010, &hits)
+            .next()
+            .is_none()
+    );
+}
+
 impl Element for TextBlockElement {
     type RequestLayoutState = Rc<RefCell<Vec<ShapedSegment>>>;
     type PrepaintState = Vec<ShapedSegment>;
@@ -445,7 +588,7 @@ impl Element for TextBlockElement {
         let caret_visible = sel.empty()
             && !is_cell_selection
             && writer.caret_placed
-            && writer.selected_image.is_none()
+            && writer.selected_card_pos().is_none()
             && writer.blink_on
             && !writer.read_only
             && focus.is_focused(window);
@@ -514,7 +657,8 @@ impl Element for TextBlockElement {
             }
         }
 
-        // 2. Paint selection highlights intersecting this textblock (shared selection geometry).
+        // 2. Paint matches beneath the selection, text, and IME decorations.
+        self.paint_search_hits(segs, writer, window);
         if !is_cell_selection
             && sel_from < sel_to
             && sel_to > self.content_start

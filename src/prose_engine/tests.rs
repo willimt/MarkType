@@ -2,6 +2,159 @@ use super::*;
 use crate::rich_editor::tables::CellSelection;
 
 #[test]
+fn excessive_visual_replace_leaves_document_and_selection_unchanged() {
+    let mut prose = ProseEngine::from_markdown("xx");
+    let selection = (prose.selection().from(), prose.selection().to());
+    let rep = "x".repeat(crate::storage::MAX_DOC_BYTES as usize / 2 + 1);
+    let ranges = [1..2, 2..3];
+    let result = prose.try_replace_visual_matches(
+        &ranges,
+        &rep,
+        None,
+        crate::preferences::LineEndingPref::Preserve,
+    );
+    assert!(result.is_err());
+    assert_eq!(prose.to_markdown(), "xx");
+    assert_eq!(
+        (prose.selection().from(), prose.selection().to()),
+        selection
+    );
+    assert!(!prose.undo());
+}
+
+#[test]
+fn visual_replacement_preserves_the_link_covering_the_match() {
+    for (md, query, replacement, expected) in [
+        (
+            "a [alpha](url \"title\") b",
+            "alpha",
+            "beta",
+            "a [beta](url \"title\") b",
+        ),
+        ("[alpha](url)", "pha", "🙂", "[al🙂](url)"),
+        ("[alpha](url)", "al", "面", "[面pha](url)"),
+        (
+            "[alpha](a)[alpha](b)",
+            "alpha",
+            "beta",
+            "[beta](a)[beta](b)",
+        ),
+        ("[alpha](a)[beta](b)", "habe", "x", "[alp](a)x[ta](b)"),
+        (
+            "[alpha][id]\n\n[id]: url",
+            "alpha",
+            "beta",
+            "[beta][id]\n\n[id]: url",
+        ),
+        (
+            "[alpha][]\n\n[alpha]: url",
+            "pha",
+            "t",
+            "[alt][alpha]\n\n[alpha]: url",
+        ),
+        (
+            "[alpha]\n\n[alpha]: url",
+            "alpha",
+            "beta",
+            "[beta][alpha]\n\n[alpha]: url",
+        ),
+    ] {
+        let mut editor = ProseEngine::from_markdown(md);
+        let mut ranges = editor
+            .find_visual_matches(&Default::default(), false, query)
+            .unwrap();
+        if md.contains("[alpha]:") {
+            ranges.truncate(1); // Only the displayed label, not the definition.
+        }
+        assert!(editor.replace_visual_matches(&ranges, replacement));
+        assert_eq!(editor.to_markdown().trim_end(), expected);
+        assert!(editor.undo());
+        assert_eq!(editor.to_markdown(), md);
+    }
+}
+
+#[test]
+fn mixed_html_stays_raw_and_single_image_wrappers_remain_editable() {
+    for html in [
+        r#"<div><p>Intro</p><img src="foo.png"></div>"#,
+        r#"<p><strong>Intro</strong><img src="foo.png"></p>"#,
+        r#"<div><img src="foo.png"><img src="other.png"></div>"#,
+        r#"<div><!-- keep --><img src="foo.png"></div>"#,
+    ] {
+        let mut editor = ProseEngine::from_markdown(html);
+        assert!(!editor.set_image_width(1, Some(333)));
+        assert_eq!(editor.doc().text_content(), html);
+        assert_eq!(editor.to_markdown(), html);
+    }
+    let html = r#"<p align="center"> <img alt='x &amp; y' src='a/b.png'> </p>"#;
+    let mut editor = ProseEngine::from_markdown(html);
+    assert!(editor.set_image_width(1, Some(333)));
+    assert_eq!(
+        editor.to_markdown().trim(),
+        r#"<p align="center"><img src="a/b.png" alt="x &amp; y" width="333" /></p>"#
+    );
+}
+
+#[test]
+fn editing_frontmatter_preserves_format_and_line_endings() {
+    for (fence, sep, lang) in [("+++", " =", "toml"), ("---", ":", "yaml")] {
+        for eol in ["\n", "\r\n"] {
+            let md = format!("{fence}{eol}title{sep} \"old\"{eol}{fence}{eol}{eol}Body{eol}");
+            let mut editor = ProseEngine::from_markdown(&md);
+            assert_eq!(editor.code_language_at(0).as_deref(), Some(lang));
+            let ranges = editor
+                .find_visual_matches(&Default::default(), false, "old")
+                .unwrap();
+            assert!(editor.replace_visual_matches(&ranges, "new"));
+            assert_eq!(editor.to_markdown(), md.replace("old", "new"));
+            assert!(editor.undo());
+            assert_eq!(editor.to_markdown(), md);
+        }
+    }
+}
+
+#[test]
+fn enter_never_discards_an_inline_image_beside_a_rule_marker() {
+    for md in ["![img](a.jpg)---", "***![img](a.jpg)"] {
+        let mut editor = ProseEngine::from_markdown(md);
+        let end = editor.doc().child(0).content().size() + 1;
+        assert!(editor.set_text_selection(end, end));
+        assert!(editor.handle_key("Enter"));
+        assert_eq!(editor.to_markdown().trim_end(), md);
+    }
+}
+
+#[test]
+fn paste_over_cross_cell_text_keeps_rows_and_columns_and_undoes_once() {
+    let md = "| A | B | C |\n|---|---|---|\n| abc | def | ghi |\n| jkl | mno | pqr |\n";
+    for (first, last, expected) in [
+        ("bc", "de", "| aok | f | ghi |\n| jkl | mno | pqr |"),
+        ("hi", "jk", "| abc | def | gok |\n| l | mno | pqr |"),
+    ] {
+        for reverse in [true, false] {
+            let mut editor = ProseEngine::from_markdown(md);
+            let find = |s| {
+                editor
+                    .find_visual_matches(&Default::default(), false, s)
+                    .unwrap()[0]
+                    .clone()
+            };
+            let (from, to) = (find(first).start, find(last).end);
+            let (anchor, head) = if reverse { (to, from) } else { (from, to) };
+            assert!(editor.set_text_selection(anchor, head));
+            assert!(editor.paste_text("ok"));
+            assert!(editor.to_markdown().contains(expected));
+            assert_eq!(editor.selection().head(), from + 2);
+            assert!(editor.insert_text("!"));
+            assert!(editor.undo());
+            assert!(editor.to_markdown().contains(expected));
+            assert!(editor.undo());
+            assert_eq!(editor.to_markdown(), md);
+        }
+    }
+}
+
+#[test]
 fn paired_typing_keeps_selection_marks_and_undo() {
     let mut engine = ProseEngine::from_markdown("**甲🙂**");
     engine.set_text_selection(4, 1);
@@ -737,6 +890,58 @@ fn backspace_and_caret_step_cleanly_in_paragraph_with_hard_break_and_inline_imag
 }
 
 #[test]
+fn ime_inline_objects_breaks_and_surrogates_keep_document_positions() {
+    use crate::mv_core::document::native_text_range;
+
+    let md = "甲![图](a.png)乙🙂\\\n尾![末](b.png)";
+    let mut engine = ProseEngine::from_markdown(md);
+    let (start, end, text) = engine.active_textblock_snapshot().unwrap();
+    assert_eq!(text, "甲\u{fffc}乙🙂\n尾\u{fffc}");
+    assert_eq!(end - start, 8);
+    assert_eq!(engine.active_textblock_range(), Some(start..end));
+    for (request, units, expected) in [
+        (1..2, 1..2, "\u{fffc}"),
+        (2..3, 2..3, "乙"),
+        (3..4, 3..5, "🙂"),
+        (4..4, 3..3, ""),
+        (4..6, 3..6, "🙂\n"),
+        (6..7, 6..7, "尾"),
+        (7..usize::MAX, 7..8, "\u{fffc}"),
+        (usize::MAX..usize::MAX, 8..8, ""),
+    ] {
+        let (bytes, actual) = native_text_range(&text, request.clone());
+        assert_eq!(actual, units);
+        assert_eq!(&text[bytes], expected);
+        assert_eq!(
+            engine.ime_document_range(request),
+            Some(start + units.start..start + units.end)
+        );
+    }
+    let replace = engine.ime_document_range(2..3).unwrap();
+    engine.set_text_selection(replace.start, replace.end);
+    engine.set_preedit("ni");
+    let marked = engine.preedit().unwrap();
+    assert_eq!(marked.from..marked.to, start + 2..start + 4);
+    assert_eq!(engine.selection().head(), start + 4);
+    assert_eq!(
+        engine.active_textblock_snapshot().unwrap().2,
+        "甲\u{fffc}ni🙂\n尾\u{fffc}"
+    );
+    assert!(engine.commit_preedit("你"));
+    assert_eq!(engine.doc().text_content(), "甲你🙂\n尾");
+    assert!(engine.to_markdown().contains("甲![图](a.png)你🙂"));
+    assert!(engine.undo());
+    assert_eq!(engine.to_markdown().trim(), md);
+
+    engine.set_text_selection(end, end);
+    engine.set_preedit("hao");
+    assert_eq!(engine.preedit().unwrap().from, end);
+    assert!(engine.commit_preedit("好"));
+    assert!(engine.to_markdown().trim_end().ends_with("![末](b.png)好"));
+    assert_eq!(engine.selection().head(), end + 1);
+}
+
+#[test]
 fn ime_commit_adds_one_step_and_cancelling_preserves_redo() {
     let mut eng = ProseEngine::from_markdown("foo");
     assert!(eng.insert_text("A"));
@@ -756,6 +961,27 @@ fn ime_commit_adds_one_step_and_cancelling_preserves_redo() {
     assert_eq!(eng.doc().text_content(), "Afoo");
     assert!(eng.redo());
     assert_eq!(eng.doc().text_content(), "拼");
+}
+
+#[test]
+fn visual_replace_does_not_apply_preedit_offsets_to_the_original_document() {
+    let mut engine = ProseEngine::from_markdown("abcdef\n");
+    engine.set_text_selection(1, 1);
+    engine.set_preedit("x");
+    let ranges = engine
+        .find_visual_matches(&Default::default(), false, "b")
+        .unwrap();
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0], 3..4);
+    assert!(!engine.replace_visual_matches(&ranges, "B"));
+    assert!(engine.preedit().is_some());
+    engine.cancel_preedit();
+    assert_eq!(engine.markdown(), "abcdef\n");
+    let ranges = engine
+        .find_visual_matches(&Default::default(), false, "b")
+        .unwrap();
+    assert!(engine.replace_visual_matches(&ranges, "B"));
+    assert_eq!(engine.markdown(), "aBcdef\n");
 }
 
 #[test]

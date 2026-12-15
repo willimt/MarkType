@@ -39,6 +39,8 @@ pub(crate) struct SidebarProps<'a> {
     pub recent_paths: &'a [PathBuf],
     pub folder_root: Option<&'a Path>,
     pub entries: &'a [FolderEntry],
+    pub scanning: bool,
+    pub visible_limit: usize,
     pub collapsed_folders: &'a HashSet<PathBuf>,
     pub active_file: Option<&'a Path>,
     pub filter_input: &'a Entity<InputState>,
@@ -66,6 +68,7 @@ pub(crate) struct SidebarCallbacks {
     pub on_close_doc_tab: UsizeCb,
     pub on_open_folder: UiCb,
     pub on_refresh_folder: UiCb,
+    pub on_more_files: UiCb,
     pub on_new_file: UiCb,
     pub on_open_entry: PathCb,
     pub on_toggle_subdir: PathCb,
@@ -84,6 +87,8 @@ pub(crate) fn render_sidebar(
         recent_paths,
         folder_root,
         entries,
+        scanning,
+        visible_limit,
         collapsed_folders,
         active_file,
         filter_input,
@@ -111,6 +116,7 @@ pub(crate) fn render_sidebar(
         on_close_doc_tab,
         on_open_folder,
         on_refresh_folder,
+        on_more_files,
         on_new_file,
         on_open_entry,
         on_toggle_subdir,
@@ -538,6 +544,16 @@ pub(crate) fn render_sidebar(
                     .py(px(4.0))
                     .child(UiTextField::new(filter_input).small()),
             );
+            if scanning {
+                body = body.child(div().px(px(10.)).text_color(rgb(palette.muted)).child(
+                    if lang.is_english() {
+                        "Scanning files…"
+                    } else {
+                        "正在扫描文件…"
+                    },
+                ));
+            }
+            let mut visible = 0;
             let mut collapsed_at_depth: Option<usize> = None;
             for (idx, entry) in entries.iter().enumerate() {
                 if !q.is_empty() {
@@ -561,6 +577,21 @@ pub(crate) fn render_sidebar(
                         collapsed_at_depth = None;
                     }
                 }
+                if visible >= visible_limit {
+                    body = body.child(
+                        Button::new("sb-more-files")
+                            .ghost()
+                            .w_full()
+                            .child(if lang.is_english() {
+                                "Show more files"
+                            } else {
+                                "显示更多文件"
+                            })
+                            .on_click(move |_, w, cx| on_more_files(w, cx)),
+                    );
+                    break;
+                }
+                visible += 1;
                 let is_dir_collapsed = entry.is_dir
                     && q.is_empty()
                     && collapsed_folders
@@ -573,7 +604,7 @@ pub(crate) fn render_sidebar(
                 let is_active = !entry.is_dir
                     && active_file.is_some_and(|p| same_workspace_path(p, &entry.path));
                 let indent = if q.is_empty() {
-                    (entry.depth as f32) * 12.0
+                    (entry.depth.min(10) as f32) * 12.0
                 } else {
                     0.0
                 };

@@ -3,7 +3,45 @@
 use super::*;
 
 impl Workbench {
-    pub(super) fn open_workspace_folder(&mut self, dir: PathBuf) {
+    pub(super) fn refresh_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.folder_root.clone() else {
+            return;
+        };
+        // Only the current scan has a strong handle. A subsequent refresh,
+        // workspace switch or closed window cancels the worker and its result.
+        let ticket = std::sync::Arc::new(());
+        let current = std::sync::Arc::downgrade(&ticket);
+        self.folder_scan = Some(ticket);
+        cx.spawn(async move |this, cx| {
+            let worker = current.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::storage::scan_workspace(&root, || worker.strong_count() == 0)
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if current.strong_count() == 0 {
+                    return;
+                }
+                wb.folder_scan = None;
+                wb.folder_entries = result.entries;
+                if result.unreadable > 0 {
+                    let count = result.unreadable;
+                    let msg = if wb.prefs.language.is_english() {
+                        format!("Skipped {count} unreadable workspace entries. Refresh to retry.")
+                    } else {
+                        format!("工作区有 {count} 个条目无法读取，请刷新重试。")
+                    };
+                    wb.show_toast(FeedbackTone::Warning, msg, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_workspace_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let dir = normalize_workspace_path(&dir);
         let changed = self
             .folder_root
@@ -11,9 +49,11 @@ impl Workbench {
             .is_none_or(|cur| !same_workspace_path(cur, &dir));
         if changed {
             self.collapsed_folders.clear();
+            self.folder_entries.clear();
+            self.folder_visible = FOLDER_PAGE;
         }
-        self.folder_entries = scan_workspace_folder(&dir);
         self.folder_root = Some(dir.clone());
+        self.refresh_folder(cx);
         self.sidebar_open = true;
         self.sidebar_folder_expanded = true;
         if self.prefs.record_workspace(&dir) && !self.preview {
@@ -105,7 +145,7 @@ impl Workbench {
             .as_deref()
             .is_some_and(|cur| same_workspace_path(cur, &target))
         {
-            self.folder_entries = scan_workspace_folder(&target);
+            self.refresh_folder(cx);
             self.sidebar_open = true;
             self.sidebar_folder_expanded = true;
             self.overlay = OverlayKind::None;
@@ -115,7 +155,7 @@ impl Workbench {
         }
 
         self.snapshot_current_workspace_tabs();
-        let (saved_tabs, saved_active) = self
+        let (mut saved_tabs, saved_active) = self
             .prefs
             .workspace_session(&target)
             .map(|s| (s.open_tabs.clone(), s.active_file.clone()))
@@ -128,10 +168,25 @@ impl Workbench {
             }
         }
         let kept_dirty = self.tabs.len();
+        // Reserve a slot for the saved selection if retained edits limit capacity.
+        let capacity = MAX_OPEN_TABS.saturating_sub(kept_dirty);
+        if capacity > 0
+            && saved_tabs.len() > capacity
+            && let Some(active) = saved_active.as_ref()
+            && let Some(pos) = saved_tabs
+                .iter()
+                .position(|p| same_workspace_path(p, active))
+            && pos >= capacity
+        {
+            let active = saved_tabs.remove(pos);
+            saved_tabs.insert(capacity - 1, active);
+        }
 
         self.folder_root = Some(target.clone());
         self.collapsed_folders.clear();
-        self.folder_entries = scan_workspace_folder(&target);
+        self.folder_entries.clear();
+        self.folder_visible = FOLDER_PAGE;
+        self.refresh_folder(cx);
         self.sidebar_open = true;
         self.sidebar_folder_expanded = true;
         self.sidebar_filter_input
@@ -139,10 +194,8 @@ impl Workbench {
 
         let mut restored_existing: Vec<PathBuf> = Vec::new();
         let mut first_restored_idx: Option<usize> = None;
+        let mut reached_limit = false;
         for p in saved_tabs {
-            if self.tabs.len() >= MAX_OPEN_TABS {
-                break;
-            }
             if self.tabs.iter().any(|t| {
                 t.path
                     .as_deref()
@@ -152,6 +205,11 @@ impl Workbench {
                 continue;
             }
             if !p.is_file() {
+                continue;
+            }
+            if self.tabs.len() >= MAX_OPEN_TABS {
+                reached_limit = true;
+                restored_existing.push(p);
                 continue;
             }
             if let Ok(loaded) = read_markdown_file(&p) {
@@ -241,7 +299,16 @@ impl Workbench {
         } else {
             tr_name(self.prefs.language, "workspace.switched_toast", &ws_name)
         };
-        self.show_toast(FeedbackTone::Info, msg, cx);
+        if reached_limit {
+            let message = if self.prefs.language.is_english() {
+                format!("{msg} Some tabs could not be opened at the {MAX_OPEN_TABS}-tab limit.")
+            } else {
+                format!("{msg} 已达到 {MAX_OPEN_TABS} 个标签页上限，部分文件未打开。")
+            };
+            self.show_toast(FeedbackTone::Warning, message, cx);
+        } else {
+            self.show_toast(FeedbackTone::Info, msg, cx);
+        }
         cx.notify();
     }
 
@@ -250,6 +317,7 @@ impl Workbench {
             self.persist_prefs();
         }
         self.folder_root = None;
+        self.folder_scan = None;
         self.folder_entries.clear();
         self.collapsed_folders.clear();
         self.sidebar_filter_input

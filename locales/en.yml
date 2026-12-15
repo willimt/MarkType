@@ -84,6 +84,7 @@ export:
   background: "Run in Background"
   running: "Export in progress"
   source_closed: "The source document was closed. Reopen Export to continue."
+  destination_open: "The export would overwrite the source or an open document. Choose a different path."
   title: "Publishing Export"
   format_typst: "Typst PDF"
   format_html: "Standalone HTML"

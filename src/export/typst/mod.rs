@@ -10,7 +10,7 @@ use frontmatter::{DocumentMetadata, infer_first_heading, parse_frontmatter};
 use runner::{TypstAvailability, compile_typst_to_pdf, detect_typst};
 use std::fs;
 use std::path::{Path, PathBuf};
-use templates::{TemplateConfig, apply_template, list_templates};
+use templates::{TemplateConfig, apply_template_localized, list_templates};
 
 #[derive(Clone)]
 pub struct TypstExportRequest<'a> {
@@ -28,7 +28,7 @@ pub struct TypstExportRequest<'a> {
 pub struct TypstExportResult {
     pub output_path: PathBuf,
     pub typ_source: String,
-    /// The first warning_count entries in logs describe conversion issues.
+    /// The first warning_count entries in logs are conversion and compiler warnings.
     pub warning_count: usize,
     pub logs: Vec<String>,
 }
@@ -67,12 +67,36 @@ impl Drop for TempDirGuard {
 }
 
 pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult, String> {
+    run_typst_export_localized(req, false)
+}
+
+/// Use the selected publishing language for the template's fixed labels.
+pub fn run_typst_export_localized(
+    req: TypstExportRequest<'_>,
+    english: bool,
+) -> Result<TypstExportResult, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TYPST_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let all_templates = list_templates(req.custom_templates_dir);
-    let template = find_template(&all_templates, req.template_id)
-        .ok_or_else(|| "No Typst templates available".to_string())?;
+    // The selected template may have changed after the dialog opened.
+    // Do not silently substitute a different template when exporting.
+    let template = all_templates
+        .iter()
+        .find(|t| t.id == req.template_id && t.entry_source.contains("{{BODY}}"))
+        .ok_or_else(|| {
+            if english {
+                format!(
+                    "Typst template '{}' is unavailable or missing {{{{BODY}}}}.",
+                    req.template_id
+                )
+            } else {
+                format!(
+                    "Typst 模板「{}」不可用或缺少 {{{{BODY}}}}。",
+                    req.template_id
+                )
+            }
+        })?;
 
     if let Some(parent) = req.output_pdf_path.parent()
         && !parent.as_os_str().is_empty()
@@ -81,7 +105,6 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
             .map_err(|e| format!("Failed to create export parent directory: {e}"))?;
     }
 
-    let mut logs = Vec::new();
     let (work_dir, _temp_guard) = if req.output_typ_only {
         let dir = req
             .output_pdf_path
@@ -102,19 +125,20 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
         (dir, guard)
     };
 
-    let compiled = compiler::compile_markdown_to_typst(
+    let compiled = compiler::compile_markdown_to_typst_localized(
         req.markdown,
         req.source_dir,
         &work_dir,
         req.metadata.shift_headings,
         req.render_mermaid,
+        english,
     );
-    let warning_count = compiled.warnings.len();
-    logs.extend(compiled.warnings);
+    let mut logs = compiled.warnings;
 
-    let full_typ = apply_template(template, &req.metadata, &compiled.body);
+    let full_typ = apply_template_localized(template, &req.metadata, &compiled.body, english);
 
     if req.output_typ_only {
+        let warning_count = logs.len();
         crate::storage::write_atomic_file(req.output_pdf_path, full_typ.as_bytes())
             .map_err(|e| format!("Failed to write .typ file: {e}"))?;
         logs.push(format!(
@@ -138,14 +162,21 @@ pub fn run_typst_export(req: TypstExportRequest<'_>) -> Result<TypstExportResult
             "Typst CLI (typst.exe) not found. Install Typst or export .typ source directly.".into(),
         );
     };
-    logs.push(format!("Using {version} ({})", typst_bin.display()));
-
     let main_typ = work_dir.join("main.typ");
     fs::write(&main_typ, full_typ.as_bytes())
         .map_err(|e| format!("Failed to write temporary main.typ: {e}"))?;
 
     let compiler_logs = compile_typst_to_pdf(&typst_bin, &main_typ, req.output_pdf_path)?;
-    logs.extend(compiler_logs);
+    // Typst prints the source location and hints on separate lines. Keep them
+    // with their warning so the UI counts diagnostics rather than lines.
+    let (warnings, notes): (Vec<_>, Vec<_>) = compiler_logs
+        .chunk_by(|_, next| !next.starts_with("warning:"))
+        .map(|block| block.join("\n"))
+        .partition(|block| block.starts_with("warning:"));
+    logs.extend(warnings);
+    let warning_count = logs.len();
+    logs.push(format!("Using {version} ({})", typst_bin.display()));
+    logs.extend(notes);
     logs.push(format!("Exported PDF: {}", req.output_pdf_path.display()));
 
     Ok(TypstExportResult {

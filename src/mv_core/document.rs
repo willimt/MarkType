@@ -392,18 +392,37 @@ pub fn validate_range(text: &str, range: &Range<usize>) -> Result<(), EditError>
 /// Platform UTF-16 offsets may fall inside a surrogate pair. Snap down for a
 /// start/caret and up for a range end, so no operation splits an emoji.
 pub fn utf16_to_byte(text: &str, offset: usize, round_up: bool) -> usize {
+    utf16_position(text, offset, round_up).0
+}
+
+fn utf16_position(text: &str, offset: usize, round_up: bool) -> (usize, usize) {
     let mut units = 0;
     for (byte, ch) in text.char_indices() {
         if units == offset {
-            return byte;
+            return (byte, units);
         }
         let next = units + ch.len_utf16();
         if next > offset {
-            return if round_up { byte + ch.len_utf8() } else { byte };
+            return if round_up {
+                (byte + ch.len_utf8(), next)
+            } else {
+                (byte, units)
+            };
         }
         units = next;
     }
-    text.len()
+    (text.len(), units)
+}
+
+/// Resolve a native request to both its byte span and actual UTF-16 span.
+/// Clamp invalid offsets, keeping a caret inside a surrogate pair collapsed.
+pub(crate) fn native_text_range(text: &str, range: Range<usize>) -> (Range<usize>, Range<usize>) {
+    let (start, from) = utf16_position(text, range.start, false);
+    if range.is_empty() {
+        return (start..start, from..from);
+    }
+    let (bytes, units) = utf16_position(&text[start..], range.end - from, true);
+    (start..start + bytes, from..from + units)
 }
 
 pub fn byte_to_utf16(text: &str, byte: usize) -> Result<usize, EditError> {

@@ -36,7 +36,7 @@ use crate::export::html::{HtmlExportOptions, export_to_html_with_report};
 use crate::export::typst::{
     TypstExportRequest, default_metadata_for_doc,
     frontmatter::parse_frontmatter,
-    run_typst_export,
+    run_typst_export_localized,
     templates::{list_templates, user_templates_dir},
 };
 use crate::i18n::{tr, tr_count, tr_name};
@@ -44,16 +44,16 @@ use crate::mv_core::document::DocumentStats;
 use crate::preferences::{
     AppearanceMode, CUSTOMIZABLE_SHORTCUTS, DEFAULT_SIDEBAR_WIDTH, DEFAULT_TOC_WIDTH,
     LineEndingPref, MAX_SIDEBAR_WIDTH, MAX_TOC_WIDTH, MIN_SIDEBAR_WIDTH, MIN_TOC_WIDTH,
-    Preferences, TocPosition, WorkspaceSession, format_shortcut_display, load_preferences,
-    match_workspace_query, normalize_workspace_path, same_workspace_path, save_preferences,
+    Preferences, TocPosition, WorkspaceSession, format_shortcut_display, match_workspace_query,
+    normalize_workspace_path, read_preferences, reserve_update_check, same_workspace_path,
+    save_preference_changes,
 };
 use crate::projection::ViewMode;
 use crate::search::{compile_pattern, find_matches};
 use crate::session::{RecoveryDoc, RecoveryJournal, default_app_data_dir};
 use crate::storage::{
-    FileSnapshot, FolderEntry, StorageError, display_path, read_markdown_file,
-    save_image_with_extension, save_markdown_guarded, scan_workspace_folder,
-    unsaved_assets_base_dir, write_atomic_file,
+    FileSnapshot, FolderEntry, StorageError, display_path, read_markdown_file, save_image_in,
+    write_atomic_file,
 };
 use crate::updater::{
     CURRENT_VERSION, GITHUB_REPO, InstallKind, RELEASES_PAGE_URL, ReleaseInfo, should_auto_check,
@@ -128,7 +128,8 @@ fn main() {
 ```
 "#;
 
-const MAX_OPEN_TABS: usize = 100;
+const MAX_OPEN_TABS: usize = crate::session::MAX_RECOVERY_DOCS;
+const FOLDER_PAGE: usize = 250;
 
 fn menu_origin(anchor: f32, viewport: f32, size: f32) -> f32 {
     let limit = (viewport - size - 8.0).max(8.0);
@@ -150,6 +151,28 @@ fn local_link_target(link: &str) -> (PathBuf, Option<&str>) {
         crate::export::percent_decode_path(path).into(),
         fragment.filter(|s| !s.is_empty()),
     )
+}
+
+fn resolve_link_path(candidate: PathBuf) -> Option<PathBuf> {
+    if candidate.is_dir() || candidate.is_file() {
+        return Some(candidate);
+    }
+    if candidate.extension().is_none() {
+        let markdown = candidate.with_extension("md");
+        return markdown.is_file().then_some(markdown);
+    }
+    None
+}
+
+fn export_overwrites_document<'a>(
+    dest: &Path,
+    source: Option<&'a Path>,
+    open_paths: impl Iterator<Item = &'a Path>,
+) -> bool {
+    source
+        .into_iter()
+        .chain(open_paths)
+        .any(|path| Workbench::same_file_path(dest, path))
 }
 
 fn draft_title<'a>(prefix: &str, titles: impl IntoIterator<Item = &'a str>) -> String {
@@ -251,6 +274,7 @@ pub(crate) struct NewTabArgs {
     pub recovered: bool,
 }
 
+mod find;
 mod palette;
 mod save;
 mod toc;
@@ -296,7 +320,6 @@ pub(crate) struct TabState {
     pub conflict: bool,
     pub recovered: bool,
     pub is_initial_welcome: bool,
-    draft_assets: Vec<String>,
     pub writer: Entity<Writer>,
     _sub: Subscription,
 }
@@ -360,6 +383,8 @@ impl TabState {
 
     fn mark_saved(&mut self, snap: FileSnapshot, content: String, cx: &mut App) {
         self.writer.update(cx, |v, cx| {
+            v.draft_assets
+                .retain(|rel| !crate::storage::draft_image_referenced(&content, rel));
             if v.accept_saved_markdown(&content) {
                 cx.emit(Changed::Text);
                 cx.notify();
@@ -370,7 +395,6 @@ impl TabState {
         self.conflict = false;
         self.recovered = false;
         self.is_initial_welcome = false;
-        self.draft_assets.clear();
     }
 
     pub fn is_dirty(&self, cx: &App) -> bool {
@@ -426,6 +450,8 @@ pub struct Workbench {
     preview: bool,
     app_data_dir: PathBuf,
     prefs: Preferences,
+    prefs_at_last_save: Preferences,
+    prefs_error: Option<String>,
     tabs: Vec<TabState>,
     active_tab: usize,
     next_tab_id: usize,
@@ -444,6 +470,8 @@ pub struct Workbench {
     toc_collapsed: HashSet<usize>,
     folder_root: Option<PathBuf>,
     folder_entries: Vec<FolderEntry>,
+    folder_scan: Option<std::sync::Arc<()>>,
+    folder_visible: usize,
     collapsed_folders: HashSet<PathBuf>,
     recent_paths: Vec<PathBuf>,
     overlay: OverlayKind,
@@ -508,11 +536,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let app_data_dir = default_app_data_dir();
-        let mut prefs = if preview {
-            Preferences::default()
+        let (mut prefs, prefs_error) = if preview {
+            (Preferences::default(), None)
         } else {
-            load_preferences(&app_data_dir)
+            match read_preferences(&app_data_dir) {
+                Ok(prefs) => (prefs, None),
+                Err(error) => (Preferences::default(), Some(error)),
+            }
         };
+        let prefs_at_last_save = prefs.clone();
         crate::i18n::set_language(prefs.language);
         crate::desktop::editor_i18n::set_english(prefs.language.is_english());
         let palette = resolve_palette(
@@ -636,6 +668,8 @@ impl Workbench {
         let mut wb = Self {
             preview,
             app_data_dir: app_data_dir.clone(),
+            prefs_at_last_save,
+            prefs_error,
             prefs,
             tabs: Vec::new(),
             active_tab: 0,
@@ -655,6 +689,8 @@ impl Workbench {
             toc_collapsed: HashSet::new(),
             folder_root: None,
             folder_entries: Vec::new(),
+            folder_scan: None,
+            folder_visible: FOLDER_PAGE,
             collapsed_folders: HashSet::new(),
             recent_paths: Vec::new(),
             overlay: OverlayKind::None,
@@ -720,8 +756,8 @@ impl Workbench {
                 && folder.is_dir()
             {
                 let normalized = normalize_workspace_path(&folder);
-                wb.folder_entries = scan_workspace_folder(&normalized);
                 wb.folder_root = Some(normalized.clone());
+                wb.refresh_folder(cx);
                 if wb.prefs.record_workspace(&normalized) && !preview {
                     wb.persist_prefs();
                 }
@@ -766,8 +802,8 @@ impl Workbench {
                         recovery
                             .note_restored(tab.id, tab.writer.read(cx).editor.document.revision());
                     }
-                    tab.draft_assets = rdoc.draft_assets;
                     tab.writer.update(cx, |v, cx| {
+                        v.draft_assets = rdoc.draft_assets;
                         let cursor = if v.uses_prose_canvas() {
                             rdoc.cursor_prose.unwrap_or(rdoc.cursor_byte)
                         } else {
@@ -855,7 +891,10 @@ impl Workbench {
 
         if !preview {
             let auto_check = wb.prefs.auto_check_updates;
-            let last_check = wb.prefs.last_update_check_epoch;
+            let last_check = wb
+                .prefs
+                .last_update_check_epoch
+                .max(wb.prefs.last_update_attempt_epoch);
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .spawn(async move {
@@ -882,8 +921,9 @@ impl Workbench {
 
     fn subscribe_localized_inputs(&self, cx: &mut Context<Self>) -> Vec<Subscription> {
         vec![
-            cx.subscribe(&self.sidebar_filter_input, |_, _, ev: &InputEvent, cx| {
+            cx.subscribe(&self.sidebar_filter_input, |wb, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    wb.folder_visible = FOLDER_PAGE;
                     cx.notify();
                 }
             }),
@@ -1034,8 +1074,7 @@ impl Workbench {
         if self.find.open {
             self.refresh_find_matches(cx);
         } else {
-            self.find.matches.clear();
-            self.find.active_match = None;
+            self.find.clear_results();
             for (i, t) in self.tabs.iter().enumerate() {
                 if i != self.active_tab {
                     t.writer.update(cx, |v, cx| v.clear_search_highlights(cx));
@@ -1139,9 +1178,16 @@ impl Workbench {
         }
     }
 
-    fn persist_prefs(&self) {
-        if !self.preview {
-            let _ = save_preferences(&self.app_data_dir, &self.prefs);
+    fn persist_prefs(&mut self) {
+        if self.preview || self.prefs == self.prefs_at_last_save {
+            return;
+        }
+        match save_preference_changes(&self.app_data_dir, &self.prefs_at_last_save, &self.prefs) {
+            Ok(()) => {
+                self.prefs_at_last_save.clone_from(&self.prefs);
+                self.prefs_error = None;
+            }
+            Err(error) => self.prefs_error = Some(error),
         }
     }
 
@@ -1244,11 +1290,12 @@ impl Workbench {
         let prose_preset = ProseFontPreset::from_pref(&self.prefs.prose_font);
         let english = self.prefs.language.is_english();
         let allow_remote = self.prefs.allow_remote_images;
+        let draft_images_dir = self.draft_images_dir();
         let base_dir = path
             .as_deref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
-            .or_else(|| Some(unsaved_assets_base_dir()));
+            .or_else(|| Some(draft_images_dir.clone()));
         let img_cache = self.image_cache.clone();
         let writer = cx.new(|cx| {
             let mut v = Writer::new(initial_content, pal, cx);
@@ -1256,6 +1303,7 @@ impl Workbench {
                 v.prose.set_crlf(true);
             }
             v.base_dir = base_dir;
+            v.draft_images_dir = Some(draft_images_dir);
             v.image_cache = img_cache;
             v.load_remote_images = allow_remote;
             v.input_blocked = input_blocked;
@@ -1359,7 +1407,6 @@ impl Workbench {
             conflict: false,
             recovered,
             is_initial_welcome: false,
-            draft_assets: Vec::new(),
             writer,
             _sub: sub,
         });
@@ -1368,14 +1415,25 @@ impl Workbench {
         self.on_active_tab_changed(cx);
     }
 
+    fn draft_images_dir(&self) -> PathBuf {
+        if self.preview {
+            std::env::temp_dir().join("marktype-preview-images")
+        } else {
+            crate::storage::recovery_assets_dir(&self.app_data_dir)
+        }
+    }
+
     fn save_image_payload_for_tab(
         &self,
         doc_path: Option<&Path>,
         bytes: &[u8],
         format: MediaFormat,
     ) -> Result<String, StorageError> {
-        let (_, rel) =
-            save_image_with_extension(doc_path, &self.prefs.assets_subdir, bytes, format.ext())?;
+        let base = doc_path
+            .and_then(Path::parent)
+            .map(Path::to_owned)
+            .unwrap_or_else(|| self.draft_images_dir());
+        let (_, rel) = save_image_in(&base, &self.prefs.assets_subdir, bytes, format.ext())?;
         Ok(rel)
     }
 
@@ -1396,18 +1454,18 @@ impl Workbench {
         let doc_path = self.tabs[pos].path.clone();
         match self.save_image_payload_for_tab(doc_path.as_deref(), &payload.bytes, payload.format) {
             Ok(rel) => {
-                if doc_path.is_none() {
-                    self.tabs[pos].draft_assets.push(rel.clone());
-                }
-                let url = rel.replace(' ', "%20");
+                let url = crate::export::encode_url_path(&rel);
                 let alt = if payload.alt.is_empty() {
                     "image"
                 } else {
                     payload.alt.as_str()
                 };
-                self.tabs[pos]
-                    .writer
-                    .update(cx, |v, cx| v.insert_image_markdown(alt, &url, window, cx));
+                self.tabs[pos].writer.update(cx, |v, cx| {
+                    if doc_path.is_none() {
+                        v.draft_assets.push(rel);
+                    }
+                    v.insert_image_markdown(alt, &url, window, cx);
+                });
             }
             Err(err) => self.show_toast(FeedbackTone::Error, err.to_string(), cx),
         }
@@ -1438,14 +1496,14 @@ impl Workbench {
             };
             match self.save_image_payload_for_tab(doc_path.as_deref(), &bytes, fmt) {
                 Ok(rel) => {
-                    if doc_path.is_none() {
-                        self.tabs[pos].draft_assets.push(rel.clone());
-                    }
-                    let url = rel.replace(' ', "%20");
+                    let url = crate::export::encode_url_path(&rel);
                     let alt = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-                    self.tabs[pos]
-                        .writer
-                        .update(cx, |v, cx| v.insert_image_markdown(alt, &url, window, cx));
+                    self.tabs[pos].writer.update(cx, |v, cx| {
+                        if doc_path.is_none() {
+                            v.draft_assets.push(rel);
+                        }
+                        v.insert_image_markdown(alt, &url, window, cx);
+                    });
                 }
                 Err(err) => self.show_toast(FeedbackTone::Error, err.to_string(), cx),
             }
@@ -1543,14 +1601,11 @@ impl Workbench {
             .map(Path::to_path_buf);
         let (rel_path, fragment) = local_link_target(trimmed);
         let candidate = base_dir.unwrap_or_default().join(rel_path);
-        let resolved = if candidate.is_file() {
-            Some(candidate)
-        } else if candidate.extension().is_none() && candidate.with_extension("md").is_file() {
-            Some(candidate.with_extension("md"))
-        } else {
-            None
-        };
-        if let Some(file_path) = resolved {
+        if let Some(file_path) = resolve_link_path(candidate) {
+            if file_path.is_dir() {
+                cx.open_with_system(&system_open_path(&file_path));
+                return;
+            }
             let ext = file_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1593,7 +1648,7 @@ impl Workbench {
             return true;
         }
         match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(ca), Ok(cb)) => ca == cb,
+            (Ok(ca), Ok(cb)) => same_workspace_path(&ca, &cb),
             _ => {
                 #[cfg(windows)]
                 {
@@ -1640,7 +1695,7 @@ impl Workbench {
                 if !has_files {
                     self.switch_to_workspace(p, window, cx);
                 } else {
-                    self.open_workspace_folder(p);
+                    self.open_workspace_folder(p, cx);
                 }
             } else if p.is_file() {
                 match self.open_file_in_batch(
@@ -2067,11 +2122,11 @@ impl Workbench {
             seq += 1;
         };
         let initial = "# 新笔记\n\n";
-        if let Err(err) = write_atomic_file(&path, initial.as_bytes()) {
+        if let Err(err) = crate::storage::save_as_new_file(&path, initial, false) {
             self.show_toast(FeedbackTone::Error, err.to_string(), cx);
             return;
         }
-        self.folder_entries = scan_workspace_folder(&root);
+        self.refresh_folder(cx);
         let _ = self.open_file_sync(&path, false, window, cx);
         cx.notify();
     }
@@ -2102,7 +2157,7 @@ impl Workbench {
                     line_ending_crlf: c.is_crlf(),
                     cursor_byte: c.editor.document.selection().head,
                     cursor_prose: c.uses_prose_canvas().then(|| c.prose.selection().head()),
-                    draft_assets: tab.draft_assets.clone(),
+                    draft_assets: c.draft_assets.clone(),
                     scroll_y_bits: c.scroll_offset_y().to_bits(),
                     view_mode: mode.into(),
                 }
@@ -2222,10 +2277,15 @@ impl Workbench {
         self.prefs.window_width = f32::from(b.size.width).clamp(800.0, 2400.0);
         self.prefs.window_height = f32::from(b.size.height).clamp(560.0, 1600.0);
         self.snapshot_current_workspace_tabs();
+        let already_warned = self.prefs_error.is_some();
         self.persist_prefs();
 
         if self.force_quit_confirmed {
             return true;
+        }
+        if !already_warned && self.prefs_error.is_some() {
+            cx.notify();
+            return false;
         }
         if self.save_prompt_open {
             return false;
@@ -2302,6 +2362,23 @@ impl Workbench {
             return;
         }
 
+        if !self.preview {
+            let now = now_epoch_secs();
+            match reserve_update_check(&self.app_data_dir, manual, now) {
+                Ok(false) => return,
+                Ok(true) => {
+                    self.prefs.last_update_attempt_epoch = now;
+                    self.prefs_at_last_save.last_update_attempt_epoch = now;
+                }
+                Err(error) => {
+                    self.prefs_error = Some(error);
+                    cx.notify();
+                    if !manual {
+                        return;
+                    }
+                }
+            }
+        }
         self.update_state = UpdateState::Checking { manual };
         if manual {
             self.update_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -3032,270 +3109,6 @@ impl Workbench {
         dlg
     }
 
-    // ---- Find & Replace ----
-
-    fn open_find(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.find.open {
-            self.find.scope = None;
-        }
-        self.find.open = true;
-        self.find.show_replace = with_replace;
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            let w = tab.writer.read(cx);
-            let selected = w.selected_plain_text();
-            if self.find.scope.is_none() && !selected.is_empty() && !selected.contains('\n') {
-                self.find.query = selected.clone();
-                self.find_query_input
-                    .update(cx, |inp, cx| inp.set_value(selected, window, cx));
-            } else if selected.contains('\n') && self.find.scope.is_none() {
-                if w.uses_prose_canvas() {
-                    let s = w.prose.selection();
-                    self.find.scope = Some((w.prose.revision(), true, s.from()..s.to()));
-                } else {
-                    let r = w.editor.selection().range();
-                    self.find.scope = Some((w.editor.document.revision(), false, r));
-                }
-            }
-        }
-        self.refresh_find_matches(cx);
-        self.reveal_find_match(cx);
-        Self::focus_input(&self.find_query_input, window, cx);
-        cx.notify();
-    }
-
-    fn refresh_find_matches(&mut self, cx: &mut Context<Self>) {
-        for (i, t) in self.tabs.iter().enumerate() {
-            if i != self.active_tab {
-                t.writer.update(cx, |v, cx| v.clear_search_highlights(cx));
-            }
-        }
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let writer_ref = tab.writer.read(cx);
-        let version = tab.search_version(cx);
-        self.find.match_version = Some(version);
-        let (_, is_prose, cur_rev) = version;
-        if self
-            .find
-            .stale_scope(is_prose, cur_rev, tab.search_extent(cx))
-        {
-            self.find.matches.clear();
-            self.find.active_match = None;
-            self.find.regex_error = Some(tr(self.prefs.language, "find.stale_scope"));
-            tab.writer.update(cx, |v, cx| v.clear_search_highlights(cx));
-            cx.notify();
-            return;
-        }
-        if is_prose {
-            let scope_range = self.find.scope.as_ref().map(|(_, _, r)| r.clone());
-            match writer_ref.find_visual_matches_in_scope(
-                &self.find.options,
-                scope_range.is_some(),
-                &self.find.query,
-                scope_range,
-            ) {
-                Ok(matches) => {
-                    self.find.regex_error = None;
-                    self.find.matches = matches;
-                }
-                Err(err) => {
-                    self.find.regex_error = Some(err);
-                    self.find.matches.clear();
-                    self.find.active_match = None;
-                }
-            }
-        } else {
-            let scope_r = self.find.scope.as_ref().map(|(_, _, r)| r.clone());
-            let src = writer_ref.markdown_source();
-            let res = find_matches(
-                src,
-                &self.find.query,
-                self.find.options.clone(),
-                scope_r.as_ref(),
-            );
-            self.find.regex_error = res.error;
-            self.find.matches = res.matches;
-        }
-        self.refresh_find_selection(true, cx);
-        cx.notify();
-    }
-
-    fn refresh_find_selection(&mut self, ranges_changed: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let writer = tab.writer.read(cx);
-        let matches = &self.find.matches;
-        if writer.uses_prose_canvas() {
-            let sel = writer.prose.selection();
-            self.find.active_match =
-                selected_or_next_match(matches, sel.from()..sel.to(), sel.head());
-            return;
-        }
-        let sel = writer.editor.selection();
-        self.find.active_match = selected_or_next_match(matches, sel.range(), sel.head);
-        let active = self.find.active_match.map(|i| matches[i].clone());
-        if ranges_changed || active != writer.active_search_match {
-            tab.writer.update(cx, |writer, cx| {
-                if ranges_changed {
-                    writer.search_highlights.clone_from(matches);
-                }
-                writer.active_search_match = active;
-                cx.notify();
-            });
-        }
-    }
-
-    fn matches_are_current(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(tab) = self.tabs.get(self.active_tab)
-            && self.find.match_version == Some(tab.search_version(cx))
-        {
-            return true;
-        }
-        self.refresh_find_matches(cx);
-        false
-    }
-
-    fn step_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if !self.matches_are_current(cx) {
-            return;
-        }
-        if self.find.matches.is_empty() {
-            return;
-        }
-        let cur = self.find.active_match.unwrap_or(0);
-        let next = if forward {
-            (cur + 1) % self.find.matches.len()
-        } else if cur == 0 {
-            self.find.matches.len() - 1
-        } else {
-            cur - 1
-        };
-        self.find.active_match = Some(next);
-        self.reveal_find_match(cx);
-    }
-
-    fn reveal_find_match(&self, cx: &mut Context<Self>) {
-        if !self.find.open {
-            return;
-        }
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        let Some(target) = self
-            .find
-            .active_match
-            .and_then(|index| self.find.matches.get(index))
-            .cloned()
-        else {
-            return;
-        };
-        tab.writer.update(cx, |v, cx| {
-            if v.uses_prose_canvas() {
-                v.select_visual_match_cx(target, cx);
-            } else {
-                v.select_source_highlight(Some(target), cx);
-            }
-        });
-        cx.notify();
-    }
-
-    fn replace_current_match(&mut self, cx: &mut Context<Self>) {
-        if !self.matches_are_current(cx) {
-            return;
-        }
-        let Some(m) = self
-            .find
-            .active_match
-            .and_then(|i| self.find.matches.get(i))
-            .cloned()
-        else {
-            return;
-        };
-        let Ok(re) = compile_pattern(&self.find.query, self.find.options.clone()) else {
-            return;
-        };
-        let rep = &self.find.replacement;
-        let regex = self.find.options.regex;
-        let scope = self.find.scope.as_ref().map(|(_, _, r)| r);
-        let tab = &self.tabs[self.active_tab];
-        let before = tab.search_extent(cx);
-        tab.writer.update(cx, |v, cx| {
-            if v.read_only {
-                return;
-            }
-            if v.uses_prose_canvas() {
-                let ranges = std::slice::from_ref(&m);
-                if regex {
-                    if let Some(expanded) = v.prose.expand_visual_matches(&re, ranges, rep) {
-                        v.replace_visual_ranges_cx(ranges, &expanded[0], cx);
-                    }
-                } else {
-                    v.replace_visual_ranges_cx(ranges, rep, cx);
-                }
-            } else if let Some(expanded) =
-                crate::search::expand_scoped_match(&re, v.markdown_source(), scope, &m, rep, regex)
-            {
-                v.replace_source_range_cx(m, &expanded, cx);
-            }
-        });
-        self.find
-            .after_replace(before, tab.search_extent(cx), tab.search_version(cx).2);
-        self.refresh_find_matches(cx);
-        self.reveal_find_match(cx);
-    }
-
-    fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
-        if !self.matches_are_current(cx) || self.find.matches.is_empty() {
-            return;
-        }
-        let Ok(re) = compile_pattern(&self.find.query, self.find.options.clone()) else {
-            return;
-        };
-        let rep = &self.find.replacement;
-        let regex = self.find.options.regex;
-        let matches = &self.find.matches;
-        let scope = self.find.scope.as_ref().map(|(_, _, r)| r);
-        let mut replaced_n = 0usize;
-        let tab = &self.tabs[self.active_tab];
-        let before = tab.search_extent(cx);
-        tab.writer.update(cx, |v, cx| {
-            if v.read_only {
-                return;
-            }
-            if v.uses_prose_canvas() {
-                if regex {
-                    if let Some(expanded) = v.prose.expand_visual_matches(&re, matches, rep)
-                        && v.prose.replace_visual_matches_expanded(matches, &expanded)
-                    {
-                        replaced_n = matches.len();
-                        v.finish_visual_replace_cx(cx);
-                    }
-                } else if v.replace_visual_ranges_cx(matches, rep, cx) {
-                    replaced_n = matches.len();
-                }
-            } else if let Some((out, _, count)) =
-                crate::search::replace_scoped_text(v.markdown_source(), &re, rep, regex, scope)
-            {
-                let source = v.editor.snapshot();
-                v.replace_source_all_with_baseline_cx(&source.source, &out, cx);
-                replaced_n = count;
-            }
-        });
-        self.find
-            .after_replace(before, tab.search_extent(cx), tab.search_version(cx).2);
-        self.refresh_find_matches(cx);
-        if replaced_n > 0 {
-            let msg = if self.prefs.language.is_english() {
-                format!("Replaced {replaced_n} matches")
-            } else {
-                format!("已替换 {replaced_n} 处")
-            };
-            self.show_toast(FeedbackTone::Success, msg, cx);
-        }
-    }
-
     // ---- Export ----
 
     fn open_export_dialog(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
@@ -3382,6 +3195,7 @@ impl Workbench {
             .unwrap_or_else(default_user_dir);
 
         let rx = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+        let source_path = tab.path.clone();
         let md_source = tab.writer.update(cx, |v, _| v.snapshot_markdown());
         let doc_dir = tab.writer.read(cx).base_dir.clone();
         let fmt = self.export.format;
@@ -3398,8 +3212,18 @@ impl Workbench {
             let Ok(Ok(Some(dest))) = rx.await else {
                 return;
             };
-            let _ = cx.update(|_, cx| {
+            let Ok(true) = cx.update(|_, cx| {
                 ent.update(cx, |wb, cx| {
+                    if wb.export.running {
+                        return false;
+                    }
+                    if export_overwrites_document(
+                        &dest, source_path.as_deref(), wb.tabs.iter().filter_map(|t| t.path.as_deref()),
+                    ) {
+                        wb.export.error = Some(tr(wb.prefs.language, "export.destination_open"));
+                        cx.notify();
+                        return false;
+                    }
                     wb.export.running = true;
                     wb.export.previous_source = None;
                     wb.export.error = None;
@@ -3412,8 +3236,11 @@ impl Workbench {
                     };
                     wb.export.logs = vec![start_msg];
                     cx.notify();
-                });
-            });
+                    true
+                })
+            }) else {
+                return;
+            };
 
             let dest_bg = dest.clone();
             let result = cx
@@ -3456,7 +3283,7 @@ impl Workbench {
                             logs.push(dest_bg.display().to_string());
                             Ok((logs, count))
                         }
-                        ExportFormat::TypstPdf => run_typst_export(TypstExportRequest {
+                        ExportFormat::TypstPdf => run_typst_export_localized(TypstExportRequest {
                             markdown: &md_source,
                             source_dir: doc_dir.as_deref(),
                             output_pdf_path: &dest_bg,
@@ -3465,7 +3292,7 @@ impl Workbench {
                             custom_templates_dir: custom_dir.as_deref(),
                             metadata: meta,
                             render_mermaid: Some(&mermaid_cb),
-                        })
+                        }, english_export)
                         .map(|r| (r.logs, r.warning_count)),
                     }
                 })
@@ -3733,6 +3560,7 @@ impl Workbench {
                 true
             } else if self.find.open {
                 self.find.open = false;
+                self.find.clear_results();
                 if let Some(t) = self.tabs.get(self.active_tab) {
                     t.writer.update(cx, |v, cx| {
                         v.clear_search_highlights(cx);
@@ -4451,6 +4279,7 @@ impl Render for Workbench {
             let ent_new_doc = cx.entity();
             let ent_folder = cx.entity();
             let ent_refresh = cx.entity();
+            let ent_more = cx.entity();
             let ent_new_file = cx.entity();
             let ent_entry = cx.entity();
             let ent_subdir = cx.entity();
@@ -4466,6 +4295,8 @@ impl Render for Workbench {
                     recent_paths: &self.recent_paths,
                     folder_root: self.folder_root.as_deref(),
                     entries: &self.folder_entries,
+                    scanning: self.folder_scan.is_some(),
+                    visible_limit: self.folder_visible,
                     collapsed_folders: &self.collapsed_folders,
                     active_file: active_file_path.as_deref(),
                     filter_input: &self.sidebar_filter_input,
@@ -4536,9 +4367,13 @@ impl Render for Workbench {
                     }),
                     on_refresh_folder: Rc::new(move |_, cx| {
                         ent_refresh.update(cx, |wb, cx| {
-                            if let Some(root) = &wb.folder_root {
-                                wb.folder_entries = scan_workspace_folder(root);
-                            }
+                            wb.refresh_folder(cx);
+                            cx.notify();
+                        });
+                    }),
+                    on_more_files: Rc::new(move |_, cx| {
+                        ent_more.update(cx, |wb, cx| {
+                            wb.folder_visible = wb.folder_visible.saturating_add(FOLDER_PAGE);
                             cx.notify();
                         });
                     }),
@@ -4923,6 +4758,7 @@ impl Render for Workbench {
                     Rc::new(move |w, cx| {
                         ent_cl.update(cx, |wb, cx| {
                             wb.find.open = false;
+                            wb.find.clear_results();
                             if let Some(t) = wb.tabs.get(wb.active_tab) {
                                 t.writer.update(cx, |v, cx| {
                                     v.clear_search_highlights(cx);
@@ -5573,6 +5409,7 @@ impl Render for Workbench {
                     cx.notify();
                 } else if wb.find.open {
                     wb.find.open = false;
+                    wb.find.clear_results();
                     if let Some(t) = wb.tabs.get(wb.active_tab) {
                         t.writer.update(cx, |v, cx| {
                             v.clear_search_highlights(cx);
@@ -7090,13 +6927,27 @@ impl Render for Workbench {
             OverlayKind::UpdateDialog => root.child(self.render_update_dialog(pal, vp_h, cx)),
         };
 
-        if let Some((tone, msg, _)) = &self.toast {
+        let toast = self
+            .toast
+            .as_ref()
+            .map(|(tone, msg, _)| (*tone, msg.clone()))
+            .or_else(|| {
+                self.prefs_error.as_ref().map(|error| {
+                    let message = if self.prefs.language.is_english() {
+                        format!("Preferences could not be read or saved. {error}")
+                    } else {
+                        format!("无法读取或保存偏好设置。{error}")
+                    };
+                    (FeedbackTone::Error, message)
+                })
+            });
+        if let Some((tone, msg)) = toast {
             root = root.child(
                 div()
                     .absolute()
                     .bottom(px(36.0))
                     .right(px(18.0))
-                    .child(UiToast::new(*tone, msg.clone(), pal)),
+                    .child(UiToast::new(tone, msg, pal)),
             );
         }
 
@@ -7112,6 +6963,34 @@ mod tests {
     };
     use crate::prose_engine::ProseEngine;
     use std::path::Path;
+
+    #[test]
+    fn export_excludes_original_source_and_current_tabs_after_file_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.md");
+        let other = dir.path().join("other.md");
+        std::fs::write(&other, "keep").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let check = |dest: &Path| {
+            super::export_overwrites_document(dest, Some(&source), std::iter::once(other.as_path()))
+        };
+        assert!(check(&source));
+        assert!(check(&dir.path().join("sub/../other.md")));
+        assert!(!check(&dir.path().join("source.html")));
+    }
+
+    #[test]
+    fn directory_links_take_precedence_over_markdown_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("my assets");
+        let file = assets.with_extension("md");
+        std::fs::write(&file, "file").unwrap();
+        assert_eq!(super::resolve_link_path(assets.clone()), Some(file));
+        std::fs::create_dir(&assets).unwrap();
+        let (rel, _) = super::local_link_target("./my%20assets/");
+        assert_eq!(super::resolve_link_path(dir.path().join(rel)), Some(assets));
+        assert!(super::resolve_link_path(dir.path().join("missing")).is_none());
+    }
 
     #[test]
     fn dirty_comparison_follows_edits_undo_and_new_saved_baselines() {

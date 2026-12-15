@@ -2,6 +2,29 @@ use super::commands::transcode_bmp_to_png;
 use super::*;
 
 #[::core::prelude::v1::test]
+fn undoing_an_image_invalidates_the_card_before_delete() {
+    let md = "First\n\nImportant second paragraph\n";
+    let mut prose = crate::prose_engine::ProseEngine::from_markdown(md);
+    assert!(prose.set_text_selection(2, 2));
+    assert!(prose.insert_image("foo.png", "photo"));
+    let position = prose.adjacent_image_block(false).unwrap();
+    let selected = CardTarget::new(&prose, position);
+    assert_eq!(selected.resolve(&prose), Some(position));
+    assert!(prose.undo());
+    assert_eq!(
+        prose.doc().node_at(position).unwrap().text_content(),
+        "Important second paragraph"
+    );
+    assert_eq!(selected.resolve(&prose), None);
+    assert!(prose.redo());
+    assert_eq!(selected.resolve(&prose), None);
+    let fresh = CardTarget::new(&prose, position);
+    prose.set_markdown(md);
+    assert_eq!(fresh.resolve(&prose), None);
+    assert_eq!(prose.to_markdown(), md);
+}
+
+#[::core::prelude::v1::test]
 fn grouped_heights_follow_measurement_resize_and_wrap_changes() {
     let mut heights = SourceVirtualState::default();
     let metrics = (14., 720.);

@@ -98,7 +98,7 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &SelectPageDown, w, c| s.move_page(true, true, w, c)))
             .on_action(cx.listener(|s, _: &SelectAll, w, c| {
                 if s.uses_prose_canvas() {
-                    if s.selected_image.is_some() {
+                    if s.selected_card_pos().is_some() {
                         if !s.block_select_all_armed {
                             // 1st Ctrl+A while a visual block (math/diagram/image) is selected:
                             // keep ONLY this block selected so Ctrl+C copies just this block,
@@ -108,7 +108,7 @@ impl Render for Writer {
                             return;
                         }
                         // 2nd Ctrl+A escalates to full-document selection (keep viewport steady).
-                        s.selected_image = None;
+                        s.selected_card = None;
                         s.block_select_all_armed = false;
                         s.prose.select_all();
                         s.prose_overlay_dirty = true;
@@ -122,7 +122,7 @@ impl Render for Writer {
                     s.reveal = false;
                     return;
                 }
-                s.selected_image = None;
+                s.selected_card = None;
                 s.block_select_all_armed = false;
                 s.editor.cancel_composition();
                 let len = s.editor.text().len();
@@ -135,7 +135,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Backspace, w, c| {
                 if !s.read_only {
-                    if let Some(img_pos) = s.selected_image.take() {
+                    if let Some(img_pos) = s.take_selected_card() {
                         if s.is_prose_mode() && s.prose.delete_block_at(img_pos) {
                             s.after_prose_edit(w, c);
                         } else {
@@ -147,7 +147,7 @@ impl Render for Writer {
                         // First Backspace below an image selects it; second press deletes it.
                         if let Some(img_pos) = s.prose.adjacent_image_block(false) {
                             s.slash = None;
-                            s.selected_image = Some(img_pos);
+                            s.selected_card = Some(s.card_target(img_pos));
                             c.notify();
                             return;
                         }
@@ -163,7 +163,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Delete, w, c| {
                 if !s.read_only {
-                    if let Some(img_pos) = s.selected_image.take() {
+                    if let Some(img_pos) = s.take_selected_card() {
                         if s.is_prose_mode() && s.prose.delete_block_at(img_pos) {
                             s.after_prose_edit(w, c);
                         } else {
@@ -175,7 +175,7 @@ impl Render for Writer {
                         // First Delete above an image selects it; second press deletes it.
                         if let Some(img_pos) = s.prose.adjacent_image_block(true) {
                             s.slash = None;
-                            s.selected_image = Some(img_pos);
+                            s.selected_card = Some(s.card_target(img_pos));
                             c.notify();
                             return;
                         }
@@ -339,7 +339,7 @@ impl Render for Writer {
                     | dismissed_link_pop
                     | s.slash.take().is_some()
                     | s.block_drag.take().is_some()
-                    | s.selected_image.take().is_some()
+                    | s.selected_card.take().is_some()
                     | s.editor.cancel_composition();
                 let exited_raw = if s.caret_placed && s.prose.in_raw_block() {
                     s.caret_placed = false;

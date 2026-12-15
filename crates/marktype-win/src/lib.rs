@@ -1,4 +1,6 @@
 pub mod clipboard;
 pub mod file_assoc;
+#[cfg(windows)]
+pub mod installation;
 pub mod jumplist;
 pub mod single_instance;

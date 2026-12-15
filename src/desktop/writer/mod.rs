@@ -194,6 +194,30 @@ fn source_line_col(editor: &Editor) -> (usize, usize) {
     (line, col)
 }
 
+/// A rendered image, formula or Mermaid card belongs to exactly one document
+/// revision. Undo or a reload can put unrelated content at the same position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::desktop) struct CardTarget {
+    position: usize,
+    revision: u64,
+}
+
+impl CardTarget {
+    fn new(prose: &crate::prose_engine::ProseEngine, position: usize) -> Self {
+        Self {
+            position,
+            revision: prose.revision(),
+        }
+    }
+
+    pub(in crate::desktop) fn resolve(
+        self,
+        prose: &crate::prose_engine::ProseEngine,
+    ) -> Option<usize> {
+        (self.revision == prose.revision()).then_some(self.position)
+    }
+}
+
 pub struct Writer {
     pub editor: Editor,
     pub prose: crate::prose_engine::ProseEngine,
@@ -215,11 +239,15 @@ pub struct Writer {
     pub paragraph_focus: bool,
     pub typewriter: bool,
     pub base_dir: Option<std::path::PathBuf>,
+    /// An undo before first save can leave images in the recovery directory
+    /// until redo restores the link and a subsequent save copies the image.
+    pub draft_images_dir: Option<std::path::PathBuf>,
+    pub draft_assets: Vec<String>,
     pub image_cache: crate::desktop::media::RemoteImageCache,
     pub load_remote_images: bool,
     pub english: bool,
     pub input_blocked: bool,
-    pub search_highlights: Vec<Range<usize>>,
+    pub search_highlights: std::sync::Arc<Vec<Range<usize>>>,
     pub active_search_match: Option<Range<usize>>,
     focus: FocusHandle,
     pub(in crate::desktop) scroll: ScrollHandle,
@@ -227,7 +255,7 @@ pub struct Writer {
     pub(in crate::desktop) prose_layout: Rc<RefCell<crate::desktop::prose_view::ProseLayout>>,
     source_virtual: Rc<RefCell<SourceVirtualState>>,
     pub(in crate::desktop) hovered_block: Option<usize>,
-    pub(in crate::desktop) selected_image: Option<usize>,
+    pub(in crate::desktop) selected_card: Option<CardTarget>,
     pub(in crate::desktop) block_select_all_armed: bool,
     pub(in crate::desktop) image_dims:
         RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
@@ -500,11 +528,13 @@ impl Writer {
             paragraph_focus: false,
             typewriter: false,
             base_dir: None,
+            draft_images_dir: None,
+            draft_assets: Vec::new(),
             image_cache: crate::desktop::media::RemoteImageCache::new(false),
             load_remote_images: false,
             english: false,
             input_blocked: false,
-            search_highlights: Vec::new(),
+            search_highlights: Default::default(),
             active_search_match: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -514,7 +544,7 @@ impl Writer {
             )),
             source_virtual: Rc::new(RefCell::new(SourceVirtualState::default())),
             hovered_block: None,
-            selected_image: None,
+            selected_card: None,
             block_select_all_armed: false,
             image_dims: RefCell::new(std::collections::HashMap::new()),
             cached_stats: RefCell::new(None),
@@ -557,6 +587,18 @@ impl Writer {
         }
         writer
     }
+    pub(in crate::desktop) fn card_target(&self, position: usize) -> CardTarget {
+        CardTarget::new(&self.prose, position)
+    }
+
+    pub(in crate::desktop) fn selected_card_pos(&self) -> Option<usize> {
+        self.selected_card?.resolve(&self.prose)
+    }
+
+    fn take_selected_card(&mut self) -> Option<usize> {
+        self.selected_card.take()?.resolve(&self.prose)
+    }
+
     pub fn is_prose_mode(&self) -> bool {
         !self.read_only && !self.editor.source_mode()
     }
@@ -619,6 +661,7 @@ impl Writer {
         self.focus.clone()
     }
     pub fn sync_from_source(&mut self) {
+        self.selected_card = None;
         self.prose.set_markdown(self.editor.document.source());
         self.synced_prose_revision = self.prose.revision();
         self.synced_doc_revision = self.editor.document.revision();
@@ -628,6 +671,7 @@ impl Writer {
         self.prose_overlay_dirty = true;
     }
     pub fn replace_prose_from_source(&mut self) {
+        self.selected_card = None;
         self.prose.replace_markdown(self.editor.document.source());
         self.synced_prose_revision = self.prose.revision();
         self.synced_doc_revision = self.editor.document.revision();
@@ -982,7 +1026,7 @@ impl Writer {
         self.slash = None;
         self.block_drag = None;
         self.hovered_block = None;
-        self.selected_image = None;
+        self.selected_card = None;
         self.prose_overlay_dirty = true;
     }
 
@@ -1222,7 +1266,7 @@ impl Writer {
 
     pub fn clear_search_highlights(&mut self, cx: &mut Context<Self>) {
         if !self.search_highlights.is_empty() || self.active_search_match.is_some() {
-            self.search_highlights.clear();
+            self.search_highlights = Default::default();
             self.active_search_match = None;
             cx.notify();
         }
@@ -1436,7 +1480,7 @@ impl Writer {
         active: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        self.search_highlights = all_matches;
+        self.search_highlights = all_matches.into();
         self.select_source_highlight(active, cx);
     }
 

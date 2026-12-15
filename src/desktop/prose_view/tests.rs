@@ -3,6 +3,20 @@ use super::preview::compute_table_col_shares;
 use gpui_kit::*;
 
 #[::core::prelude::v1::test]
+fn frontmatter_card_uses_the_metadata_delimiter() {
+    let expected = vec![("url".to_owned(), vec!["https://host/?a=b".to_owned()])];
+    for (raw, toml) in [
+        (r#"url = "https://host/?a=b""#, true),
+        ("url: https://host/?a=b", false),
+    ] {
+        assert_eq!(
+            super::images::parse_frontmatter_entries(raw, toml),
+            expected
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
 fn table_col_shares_balance_short_and_long_columns_and_keep_empty_tables_even() {
     let empty = crate::prose_engine::ProseEngine::from_markdown(
         "|   |   |   |\n| --- | --- | --- |\n|   |   |   |\n",

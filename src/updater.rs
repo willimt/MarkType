@@ -4,6 +4,7 @@
 use serde::Deserialize;
 use std::cmp::Ordering;
 use std::fmt;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -170,21 +171,25 @@ pub enum InstallKind {
 }
 
 impl InstallKind {
-    /// Detect whether the running executable came from an Inno Setup install
-    /// (co-located with `unins*.exe`) or a portable ZIP folder.
+    /// Only the executable registered for this installation uses installer updates.
     pub fn detect_install_kind(exe_path: &Path) -> Self {
-        let Some(dir) = exe_path.parent() else {
+        #[cfg(all(windows, feature = "desktop"))]
+        let registered = marktype_win::installation::registered_install_dir();
+        #[cfg(not(all(windows, feature = "desktop")))]
+        let registered: Option<std::path::PathBuf> = None;
+        Self::from_registration(exe_path, registered.as_deref())
+    }
+
+    fn from_registration(exe_path: &Path, registered_dir: Option<&Path>) -> Self {
+        let Some(dir) = registered_dir else {
             return Self::Portable;
         };
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Self::Portable;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let lower = name.to_string_lossy().to_ascii_lowercase();
-            if lower.starts_with("unins") && lower.ends_with(".exe") && entry.path().is_file() {
-                return Self::Installer;
-            }
+        if let (Ok(running), Ok(installed)) = (
+            exe_path.canonicalize(),
+            dir.join("marktype.exe").canonicalize(),
+        ) && crate::preferences::same_workspace_path(&running, &installed)
+        {
+            return Self::Installer;
         }
         Self::Portable
     }
@@ -527,10 +532,21 @@ mod tests {
             InstallKind::Portable
         );
 
-        let unins = dir.path().join("unins000.exe");
-        fs::write(&unins, b"MZ").unwrap();
+        for name in ["uninstall.exe", "unins000.exe", "unins000.dat"] {
+            fs::write(dir.path().join(name), b"MZ").unwrap();
+        }
         assert_eq!(
             InstallKind::detect_install_kind(&exe),
+            InstallKind::Portable
+        );
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("marktype.exe"), b"MZ").unwrap();
+        assert_eq!(
+            InstallKind::from_registration(&exe, Some(other.path())),
+            InstallKind::Portable
+        );
+        assert_eq!(
+            InstallKind::from_registration(&exe, Some(dir.path())),
             InstallKind::Installer
         );
     }

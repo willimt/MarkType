@@ -7,14 +7,31 @@
    - `markdown`: `pulldown-cmark` range discovery (`Syntax::parse`), recording exact source byte offsets without mutating user Markdown.
    - `projection`: Computes `LivePreview`, `Source`, and `Reading` views over immutable `Snapshot`s with exact bidirectional `source_to_visible` / `visible_to_source` mapping.
    - `editing`, `prose_engine`, `rich_editor`: Source-preserving editor commands, structured block/table/task/link transactions, smart input rules, and UTF-16 IME `PreeditStage` isolated from `Snapshot`.
-   - `storage` / `session` / `search` / `preferences` / `updater`: Bounded file I/O (rejects symlinks and `>32 MiB`, pruned folder scans), atomic temp-file save with SHA-256 external conflict check, ordered generation recovery checkpoints (`max 100 docs / 64 MiB`), regex/scope find-replace, SemVer & GitHub release/fallback parsers, and user preferences (`recent_workspaces` with per-workspace tab sessions, resizable sidebar/TOC widths).
+   - `storage` / `search` implement cancellable workspace scans, atomic saves with SHA-256 conflict detection, and scoped regex find/replace with a 32 MiB save limit after line-ending conversion.
+   - `session` writes ordered recovery checkpoints per window. Up to 100 documents may contain 512 MiB of text in total, with a 64 MiB limit per document. Drafts over 64 KiB are stored by SHA-256 before the v2 manifest is committed. Small sessions retain the v1 format.
+   - `preferences` / `updater` handle per-workspace tab sessions, resizable sidebar and TOC widths, SemVer and GitHub release parsing.
    - `export`: Standalone HTML5 (`export/html.rs`, `export/raw_html.rs`) and Markdown → Typst → PDF (`export/typst/`).
 
 2. **Windows Native Crate (`crates/marktype-win`)**:
    - All `unsafe` Win32 FFI is isolated here (root crate sets `unsafe_code = "forbid"`).
-   - Provides named-pipe single-instance IPC, HKCU file associations, COM `ICustomDestinationList` JumpList, and PNG/CF_DIB clipboard reading.
+   - Provides named-pipe single-instance IPC, HKCU file associations and installation lookup, COM `ICustomDestinationList` JumpList, and PNG/CF_DIB clipboard reading.
 
 3. **GPUI Desktop Shell (`src/desktop/`, behind `desktop` feature)**:
    - Built on `gpui-kit = 0.13.0` with a thin semantic wrapper layer in `src/desktop/ui/`.
    - `writer/` and `prose_view/` implement GPUI `EntityInputHandler` for native Windows IME composition, per-line `TextLayout` hit-testing, and interactive inline widgets (`math_preview`, `mermaid_preview`, `html_preview`, link popover, bubble menu).
-   - `workbench.rs` + `workbench/{save,workspace,toc,palette}.rs` coordinate multi-tab state, resizable sidebar (`Open` / collapsible `Folder` tree / `Recent`), Zed-style Workspace Switcher (`Ctrl+Alt+O`), configurable Left/Right resizable `Outline`, Find & Replace, Export/Settings modals, Command Palette (`Ctrl+P` with workspace file search), popup dismissal backdrops, recovery timers, and `updater.rs` online self-update workflows.
+   - `workbench.rs` and `workbench/{save,workspace,toc,palette,find}.rs` coordinate multi-tab state, paged folder navigation, workspace switching (`Ctrl+Alt+O`), outline, find and replace, export and settings, command palette (`Ctrl+P`), recovery and updates. Background searches share immutable match ranges with the active writer. The window checks tab, view, document revision and request identity before applying results.
+
+## Concurrent windows and recovery
+
+- Document saves stage and sync the replacement beside the destination. A hash of the canonical parent and file name selects one of 256 lock files under the user's temporary directory. Writers sharing this directory hold the same lock from the final snapshot check through the rename. An external editor can still write during this interval.
+- Preferences use a separate lock beside `preferences.json`. Each window compares its local state with its last successful save, then merges the changes into the latest file. Shortcuts are merged by action and workspace sessions by path. A malformed preferences file is left intact and reported in the UI.
+- Automatic update checks reserve the attempt timestamp under the preferences lock before starting network I/O. The last successful check has a separate timestamp. A manual check can start during the 12-hour automatic cooldown.
+- Paste stores original image files under `recovery/draft-images` in app data. A draft manifest contains relative file paths. Markdown URLs encode reserved characters. The writer keeps the pending paths after Save As so that redo can display and later migrate an image absent from the saved revision. Recovery imports older temporary assets when they are still available. Images can be shared by multiple drafts, so saving a document leaves the recovery copy in place.
+- Open tabs, remembered workspace tabs and recovery documents share one limit. Switching workspaces preserves dirty tabs and reserves a remaining slot for the previously active document.
+
+## Publishing
+
+- After the native file dialog closes, the workbench checks the export path against the original source and the current window's open documents before starting a background write.
+- HTML resolves relative Markdown and raw HTML links from the source directory to the export directory. When a relative path cannot be formed, the report warns about unchanged links. It does not insert absolute local paths.
+- Typst requires `{{BODY}}` for both standalone and directory templates. The desktop passes the UI language to the built-in templates. Compiler warnings contribute to the export warning count.
+- The Windows desktop checks the current user's Inno Setup installation path against the executable. Keep the AppId in `packaging/windows/setup.iss` synchronized with `crates/marktype-win/src/installation.rs`. Packaging checks the program version and the inclusion of `README.md`, `LICENSE` and `THIRD_PARTY_NOTICES.md` in both distributions.

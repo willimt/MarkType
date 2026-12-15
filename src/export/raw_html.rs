@@ -218,35 +218,51 @@ pub(crate) fn parse_element_color(el: &HtmlEl) -> Option<u32> {
 
 /// Pulldown emits separate HTML tokens for individual lines. Parse a complete
 /// block at a time so that children, multiline tags and comments stay together.
-pub(super) fn coalesce_html(parser: Parser<'_>) -> impl Iterator<Item = Event<'_>> {
-    let mut parser = parser;
+/// Preserve the starting byte for diagnostics on the original Markdown.
+pub(super) fn coalesce_html(parser: Parser<'_>) -> impl Iterator<Item = (Event<'_>, usize)> {
+    let mut parser = parser.into_offset_iter();
     std::iter::from_fn(move || {
-        let event = parser.next()?;
+        let (event, range) = parser.next()?;
         if !matches!(event, Event::Start(Tag::HtmlBlock)) {
-            return Some(event);
+            return Some((event, range.start));
         }
         let mut block = String::new();
-        for event in parser.by_ref() {
+        for (event, _) in parser.by_ref() {
             match event {
                 Event::Html(line) | Event::Text(line) => block.push_str(&line),
                 Event::End(TagEnd::HtmlBlock) => break,
                 _ => {}
             }
         }
-        Some(Event::Html(block.into()))
+        Some((Event::Html(block.into()), range.start))
     })
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Target {
-    Html,
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Html(&'a html::RelativeLinks),
     Typst,
 }
 
-impl Target {
+impl Target<'_> {
+    pub(super) fn href(self, raw: &str) -> String {
+        let href = html::sanitize_href(raw);
+        if let Self::Html(links) = self
+            && !href.starts_with(['#', '?', '/', '\\'])
+            && !href
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+                .contains(':')
+        {
+            return links.rebase(href);
+        }
+        href
+    }
+
     fn text(self, value: &str) -> String {
         match self {
-            Self::Html => html::escape_html(value),
+            Self::Html(_) => html::escape_html(value),
             Self::Typst => compiler::escape_typst_text(value),
         }
     }
@@ -264,7 +280,7 @@ impl Target {
             })
         });
         match self {
-            Self::Html => {
+            Self::Html(_) => {
                 let mut styles = Vec::new();
                 if let Some(color) = color {
                     styles.push(format!("color:#{color:06x}"));
@@ -310,9 +326,9 @@ impl Target {
             "code" | "kbd" => ("code", "strong"),
             "span" | "font" => return Some(self.span(el)),
             "a" => {
-                let href = html::sanitize_href(el.attr("href").unwrap_or_default());
+                let href = self.href(el.attr("href").unwrap_or_default());
                 return Some(match self {
-                    Self::Html => (
+                    Self::Html(_) => (
                         format!("<a href=\"{}\">", html::escape_html(&href)),
                         "</a>".into(),
                     ),
@@ -325,14 +341,14 @@ impl Target {
             _ => return None,
         };
         Some(match self {
-            Self::Html => (format!("<{tag}>"), format!("</{tag}>")),
+            Self::Html(_) => (format!("<{tag}>"), format!("</{tag}>")),
             Self::Typst => (format!("#{func}["), "]".into()),
         })
     }
 
     fn br(self) -> &'static str {
         match self {
-            Self::Html => "<br />\n",
+            Self::Html(_) => "<br />\n",
             Self::Typst => "\\\n",
         }
     }
@@ -411,7 +427,7 @@ impl Target {
                     continue;
                 }
                 "hr" => {
-                    out.push_str(if self == Self::Html {
+                    out.push_str(if matches!(self, Self::Html(_)) {
                         "<hr />"
                     } else {
                         "\n\n#line(length: 100%)\n\n"
@@ -460,7 +476,7 @@ impl Target {
                     | "dt"
                     | "dd"
             );
-            if self == Self::Html && supported {
+            if matches!(self, Self::Html(_)) && supported {
                 out.push_str(&format!("<{tag}>"));
                 self.nodes(&el.children, align, image, out, partial);
                 out.push_str(&format!("</{tag}>"));
@@ -496,7 +512,7 @@ impl InlineTags {
             )
     }
 
-    pub(super) fn render(&mut self, raw: &str, target: Target) -> String {
+    pub(super) fn render(&mut self, raw: &str, target: Target<'_>) -> String {
         let tag = raw.trim();
         if let Some(close) = tag.strip_prefix("</").and_then(|s| s.strip_suffix('>')) {
             if self
@@ -515,7 +531,7 @@ impl InlineTags {
                 return open;
             }
         }
-        if target == Target::Html {
+        if matches!(target, Target::Html(_)) {
             html::escape_html(raw)
         } else {
             String::new()

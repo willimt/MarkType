@@ -58,6 +58,11 @@ impl ProseEngine {
         {
             return false;
         }
+        // text_content() omits inline atoms, which the block replacement
+        // would otherwise silently delete along with the dashes.
+        if !rpos.parent().content().iter().all(Node::is_text) {
+            return false;
+        }
         let text = rpos.parent().text_content();
         let trimmed = text.trim();
         let is_rule = trimmed == "\u{2014}-"

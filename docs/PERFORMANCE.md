@@ -48,4 +48,4 @@ Each operation runs once before timing. The program prints the median of 9 docum
 
 The Windows build uses size optimization, whole-program link-time optimization and stripped symbols. Markdown parsing, regex matching and byte scanning retain speed optimization. Release linking takes longer than with thin LTO. The development profile is unchanged.
 
-The icon bundle includes GPUI's standard controls and the extra icons used by MarkType. When adding an icon outside the standard bundle, update the list and coverage test in [assets.rs](../src/desktop/assets.rs). The portable archive contains only the executable and README. PowerShell 7 on modern .NET uses maximum Deflate compression, while Windows PowerShell 5.1 uses its highest available level.
+The icon bundle includes GPUI's standard controls and the extra icons used by MarkType. When adding an icon outside the standard bundle, update the list and coverage test in [assets.rs](../src/desktop/assets.rs). The portable archive contains the executable, README, LICENSE and third-party notices. PowerShell 7 on modern .NET uses maximum Deflate compression, while Windows PowerShell 5.1 uses its highest available level.

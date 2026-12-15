@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const MAX_DOC_BYTES: u64 = 32 * 1024 * 1024;
-pub const MAX_TREE_DEPTH: usize = 8;
-pub const MAX_TREE_ENTRIES: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSnapshot {
@@ -130,36 +128,36 @@ fn check_document_size(path: &Path, content: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Write `content` to `path` via a sibling temp file, verifying against `expected`
-/// snapshot so external modifications are never silently overwritten.
+/// Verify the snapshot after staging the replacement, under the same
+/// interprocess lock as the rename. Other editors need not honor our lock.
 pub fn save_markdown_guarded(
     path: &Path,
     content: &str,
     expected: Option<&FileSnapshot>,
 ) -> Result<FileSnapshot, StorageError> {
     check_document_size(path, content)?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(StorageError::SymlinkRejected(path.to_path_buf()));
-        }
-        if let Some(exp) = expected {
-            if meta.len() > MAX_DOC_BYTES {
-                return Err(StorageError::ExternalConflict(path.to_owned()));
+    commit_file(path, content.as_bytes(), || {
+        let Some(exp) = expected else {
+            return if path.try_exists()? {
+                Err(StorageError::ExternalConflict(path.to_owned()))
+            } else {
+                Ok(())
+            };
+        };
+        let mut digest = Sha256::new();
+        let file = File::open(path).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                StorageError::ExternalConflict(path.to_owned())
+            } else {
+                err.into()
             }
-            let mut digest = Sha256::new();
-            io::copy(&mut File::open(path)?.take(MAX_DOC_BYTES + 1), &mut digest)?;
-            let current_hash = hex::encode(digest.finalize());
-            if current_hash != exp.sha256_hex {
-                return Err(StorageError::ExternalConflict(path.to_path_buf()));
-            }
+        })?;
+        let size = io::copy(&mut file.take(MAX_DOC_BYTES + 1), &mut digest)?;
+        if size > MAX_DOC_BYTES || hex::encode(digest.finalize()) != exp.sha256_hex {
+            return Err(StorageError::ExternalConflict(path.to_owned()));
         }
-    } else if expected.is_some() {
-        // File vanished externally -> allow recreating or report conflict?
-        // Recreating via atomic temp save is safe if parent exists, but flagging conflict if expected path disappeared prevents surprise.
-        return Err(StorageError::ExternalConflict(path.to_path_buf()));
-    }
-
-    write_atomic_file(path, content.as_bytes())
+        Ok(())
+    })
 }
 
 /// Save-As: refuses to silently overwrite an existing destination (including symlinks)
@@ -170,29 +168,70 @@ pub fn save_as_new_file(
     allow_overwrite: bool,
 ) -> Result<FileSnapshot, StorageError> {
     check_document_size(path, content)?;
-    if !allow_overwrite && fs::symlink_metadata(path).is_ok() {
-        return Err(StorageError::DestinationExists(path.to_path_buf()));
-    }
-    write_atomic_file(path, content.as_bytes())
+    commit_file(path, content.as_bytes(), || {
+        if !allow_overwrite && path.try_exists()? {
+            return Err(StorageError::DestinationExists(path.to_owned()));
+        }
+        Ok(())
+    })
 }
 
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<FileSnapshot, StorageError> {
-    write_atomic_bytes(path, bytes)?;
-    let meta = fs::metadata(path)?;
-    Ok(FileSnapshot {
-        path: path.to_path_buf(),
-        sha256_hex: sha256_hex(bytes),
-        byte_len: bytes.len() as u64,
-        modified_nanos: modified_nanos(&meta),
+    commit_file(path, bytes, || Ok(()))
+}
+
+/// Lock a stable sidecar, not the file that an atomic rename replaces. A
+/// bounded set of stripes avoids leaving lock files in document folders.
+fn document_lock_file(path: &Path) -> io::Result<File> {
+    let parent = document_parent(path);
+    let canonical = fs::canonicalize(parent)?.join(path.file_name().unwrap_or_default());
+    #[cfg(windows)]
+    let canonical = PathBuf::from(canonical.to_string_lossy().to_lowercase());
+    let stripe = Sha256::digest(canonical.as_os_str().as_encoded_bytes())[0];
+    let dir = std::env::temp_dir().join("marktype-document-locks");
+    fs::create_dir_all(&dir)?;
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("{stripe:02x}.lock")))
+}
+
+fn commit_file(
+    path: &Path,
+    bytes: &[u8],
+    verify: impl FnOnce() -> Result<(), StorageError>,
+) -> Result<FileSnapshot, StorageError> {
+    let hash = sha256_hex(bytes);
+    stage_and_commit(path, bytes, |tmp| {
+        let guard = document_lock_file(path)?;
+        guard.lock()?;
+        if path.is_symlink() {
+            return Err(StorageError::SymlinkRejected(path.to_owned()));
+        }
+        verify()?;
+        fs::rename(tmp, path)?;
+        Ok(FileSnapshot {
+            path: path.to_owned(),
+            sha256_hex: hash,
+            byte_len: bytes.len() as u64,
+            modified_nanos: modified_nanos(&fs::metadata(path)?),
+        })
     })
 }
 
 /// Recovery and preferences need a durable replacement, but no conflict hash.
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    stage_and_commit(path, bytes, |tmp| Ok(fs::rename(tmp, path)?))
+}
+
+fn stage_and_commit<T>(
+    path: &Path,
+    bytes: &[u8],
+    commit: impl FnOnce(&Path) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let parent = document_parent(path);
     fs::create_dir_all(parent)?;
 
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -208,31 +247,29 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), Storag
         .unwrap_or("document.md");
     let tmp_path = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
 
-    let write_res = (|| -> Result<(), StorageError> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let result = (|| {
         f.write_all(bytes)?;
         f.sync_all()?;
-        Ok(())
+        drop(f);
+        commit(&tmp_path)
     })();
 
-    if let Err(err) = write_res {
+    if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io(err.to_string()));
-    }
-
-    Ok(())
+    result
 }
 
 pub fn unsaved_assets_base_dir() -> PathBuf {
-    std::env::temp_dir().join("marktype-unsaved-assets")
+    recovery_assets_dir(&crate::session::default_app_data_dir())
+}
+
+pub(crate) fn recovery_assets_dir(base: &Path) -> PathBuf {
+    base.join("recovery").join("draft-images")
 }
 
 /// Store a pasted PNG and return both its file path and its Markdown URL.
@@ -274,15 +311,24 @@ pub fn save_image_with_extension(
     bytes: &[u8],
     ext: &str,
 ) -> Result<(PathBuf, String), StorageError> {
+    let base_dir = doc_path
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(unsaved_assets_base_dir);
+    save_image_in(&base_dir, assets_subdir, bytes, ext)
+}
+
+pub(crate) fn save_image_in(
+    base_dir: &Path,
+    assets_subdir: &str,
+    bytes: &[u8],
+    ext: &str,
+) -> Result<(PathBuf, String), StorageError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
     if !image_extension_allowed(ext) {
         return Err(StorageError::Io("Unsupported image extension".into()));
     }
-    let base_dir = doc_path
-        .and_then(|p| p.parent())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(unsaved_assets_base_dir);
     let folder_name = sanitize_assets_subdir(assets_subdir);
     let target_dir = base_dir.join(&folder_name);
     fs::create_dir_all(&target_dir)?;
@@ -296,10 +342,7 @@ pub fn save_image_with_extension(
     Ok((abs_path, rel))
 }
 
-/// Rediscover images produced by MarkType, including after re-opening a file.
-/// A document may contain unrelated local image links or examples in code.
-fn managed_images(content: &str) -> Vec<String> {
-    use pulldown_cmark::{Event, Options, Parser, Tag};
+pub(crate) fn is_managed_image_name(name: &str) -> bool {
     use std::sync::LazyLock;
     static MANAGED: LazyLock<regex::Regex> = LazyLock::new(|| {
         // Prior versions omitted the process ID before the sequence number.
@@ -308,21 +351,27 @@ fn managed_images(content: &str) -> Vec<String> {
         )
         .expect("valid generated asset name")
     });
+    MANAGED.is_match(name)
+}
+
+/// Rediscover images produced by MarkType, including after re-opening a file.
+/// A document may contain unrelated local image links or examples in code.
+fn managed_images(content: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
     if !content.contains("img-") {
         return Vec::new();
     }
     let mut paths = std::collections::BTreeSet::new();
     let mut remember = |url: &str| {
-        let raw = url.trim().split(['?', '#']).next().unwrap_or_default();
-        if raw.contains(':') || raw.starts_with('/') {
+        let rel = crate::export::decode_image_path(url.trim());
+        if rel.contains(':') || Path::new(&rel).has_root() {
             return;
         }
-        let rel = crate::export::percent_decode_path(raw);
         let path = Path::new(&rel);
         if path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| MANAGED.is_match(n))
+            .is_some_and(is_managed_image_name)
         {
             paths.insert(rel.trim_start_matches("./").to_owned());
         }
@@ -344,8 +393,8 @@ fn managed_images(content: &str) -> Vec<String> {
     paths.into_iter().collect()
 }
 
-/// Save As uses the previous document directory for a named file. Only a
-/// new draft can use the shared temporary directory and its explicit manifest.
+/// Save As copies managed images from the current document, or from
+/// recovery storage if a previously undone draft image has reappeared.
 pub fn save_document_as(
     path: &Path,
     content: &str,
@@ -353,33 +402,53 @@ pub fn save_document_as(
     draft_assets: &[String],
     allow_overwrite: bool,
 ) -> Result<FileSnapshot, StorageError> {
-    let Some(old) = previous_path else {
-        return save_with_draft_assets(
-            path,
-            content,
-            &unsaved_assets_base_dir(),
-            draft_assets,
-            allow_overwrite,
-        );
-    };
-    if old.parent() == path.parent() {
-        return save_as_new_file(path, content, allow_overwrite);
-    }
-    let base = old
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    save_with_images(
+    save_document_as_in(
         path,
         content,
-        base,
-        managed_images(content).iter(),
+        previous_path,
+        &unsaved_assets_base_dir(),
+        draft_assets,
         allow_overwrite,
     )
 }
 
-/// Copy images before committing Markdown. A retry may reuse an identical copy,
-/// but never overwrite a different image. Keep draft originals for crash recovery.
+pub(crate) fn save_document_as_in(
+    path: &Path,
+    content: &str,
+    previous_path: Option<&Path>,
+    draft_root: &Path,
+    draft_assets: &[String],
+    allow_overwrite: bool,
+) -> Result<FileSnapshot, StorageError> {
+    check_document_size(path, content)?;
+    if !allow_overwrite && fs::symlink_metadata(path).is_ok() {
+        return Err(StorageError::DestinationExists(path.to_owned()));
+    }
+    let base = document_parent(path);
+    copy_pending_images(path, content, draft_root, draft_assets)?;
+    if let Some(old) = previous_path {
+        if document_parent(old) != base {
+            for rel in managed_images(content) {
+                if !draft_assets.contains(&rel) {
+                    copy_image(document_parent(old), base, &rel, Some(path))?;
+                }
+            }
+        }
+    } else {
+        // A Markdown cut/paste between drafts carries the link, not the
+        // originating tab's manifest. Both tabs render from this same root.
+        for rel in managed_images(content) {
+            if !draft_assets.contains(&rel)
+                && valid_image_path(&rel)
+                && draft_root.join(&rel).is_file()
+            {
+                copy_image(draft_root, base, &rel, Some(path))?;
+            }
+        }
+    }
+    save_as_new_file(path, content, allow_overwrite)
+}
+
 pub fn save_with_draft_assets(
     path: &Path,
     content: &str,
@@ -387,80 +456,140 @@ pub fn save_with_draft_assets(
     assets: &[String],
     allow_overwrite: bool,
 ) -> Result<FileSnapshot, StorageError> {
-    // Unlike the parsed links in a named file, a draft manifest can also
-    // contain images the user has since deleted from the Markdown.
-    let referenced = assets.iter().filter(|rel| {
-        Path::new(rel)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| name.starts_with("img-") && content.contains(name))
-    });
-    save_with_images(path, content, draft_root, referenced, allow_overwrite)
+    save_document_as_in(path, content, None, draft_root, assets, allow_overwrite)
 }
 
-fn save_with_images<'a>(
+pub fn save_named_document(
     path: &Path,
     content: &str,
-    source_root: &Path,
-    assets: impl Iterator<Item = &'a String>,
-    allow_overwrite: bool,
+    expected: Option<&FileSnapshot>,
+    draft_root: &Path,
+    assets: &[String],
 ) -> Result<FileSnapshot, StorageError> {
     check_document_size(path, content)?;
-    if !allow_overwrite && fs::symlink_metadata(path).is_ok() {
-        return Err(StorageError::DestinationExists(path.to_owned()));
-    }
-    let base = path
-        .parent()
+    copy_pending_images(path, content, draft_root, assets)?;
+    save_markdown_guarded(path, content, expected)
+}
+
+fn document_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or(Path::new("."))
+}
+
+/// Only retire entries that were copied successfully. Undo history can still
+/// restore the others after the first Save As has changed the tab's base.
+pub(crate) fn draft_image_referenced(content: &str, rel: &str) -> bool {
+    Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with("img-") && content.contains(name))
+}
+
+fn copy_pending_images(
+    path: &Path,
+    content: &str,
+    draft_root: &Path,
+    assets: &[String],
+) -> Result<(), StorageError> {
     for rel in assets {
-        let relative = Path::new(rel);
-        // The manifest may have been deserialized from a recovery journal.
-        if relative
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            || !relative
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(image_extension_allowed)
-            || rel.contains(':')
-        {
-            return Err(StorageError::Io(format!("Invalid image path: {rel}")));
-        }
-        let src = source_root.join(relative);
-        let canonical = fs::canonicalize(&src)
-            .map_err(|err| StorageError::Io(format!("{} · {err}", display_path(&src))))?;
-        if !canonical.starts_with(fs::canonicalize(source_root)?) || !canonical.is_file() {
-            return Err(StorageError::SymlinkRejected(src));
-        }
-        fs::create_dir_all(base)?;
-        let canonical_base = fs::canonicalize(base)?;
-        let mut parent = base.to_owned();
-        for component in relative.parent().into_iter().flat_map(Path::components) {
-            parent.push(component);
-            fs::create_dir_all(&parent)?;
-            if !fs::canonicalize(&parent)?.starts_with(&canonical_base) {
-                return Err(StorageError::SymlinkRejected(parent));
-            }
-        }
-        let dest = base.join(relative);
-        if dest == path {
-            return Err(StorageError::DestinationExists(dest));
-        }
-        match write_new_asset(&dest, File::open(&src)?) {
-            Err(StorageError::DestinationExists(_)) => {
-                let meta = fs::symlink_metadata(&dest)?;
-                if !meta.is_file()
-                    || meta.len() != fs::metadata(&src)?.len()
-                    || !identical_files(&src, &dest)?
-                {
-                    return Err(StorageError::DestinationExists(dest));
-                }
-            }
-            other => other?,
+        if draft_image_referenced(content, rel) {
+            copy_image(draft_root, document_parent(path), rel, Some(path))?;
         }
     }
-    save_as_new_file(path, content, allow_overwrite)
+    Ok(())
+}
+
+fn valid_image_path(rel: &str) -> bool {
+    let relative = Path::new(rel);
+    !rel.contains(':')
+        && relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && relative
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(image_extension_allowed)
+}
+
+/// Older sessions stored attachments only in TEMP. Copy them without moving
+/// the original, so a failed migration or checkpoint is safe to retry.
+pub(crate) fn restore_draft_images(
+    content: &str,
+    unnamed: bool,
+    assets: &mut Vec<String>,
+    legacy: &Path,
+    durable: &Path,
+    warnings: &mut Vec<String>,
+) {
+    if unnamed {
+        for rel in managed_images(content) {
+            if valid_image_path(&rel)
+                && !assets.contains(&rel)
+                && (legacy.join(&rel).is_file() || durable.join(&rel).is_file())
+            {
+                assets.push(rel);
+            }
+        }
+    }
+    for rel in assets.iter() {
+        if !draft_image_referenced(content, rel) {
+            continue;
+        }
+        if valid_image_path(rel) && durable.join(rel).is_file() {
+            continue;
+        }
+        if let Err(err) = copy_image(legacy, durable, rel, None) {
+            warnings.push(err.to_string());
+        }
+    }
+}
+
+/// Never replace an unrelated destination or follow a path out of the
+/// source or target directory, including for deserialized draft manifests.
+fn copy_image(
+    source_root: &Path,
+    base: &Path,
+    rel: &str,
+    reserved: Option<&Path>,
+) -> Result<(), StorageError> {
+    if !valid_image_path(rel) {
+        return Err(StorageError::Io(format!("Invalid image path: {rel}")));
+    }
+    let relative = Path::new(rel);
+    let src = source_root.join(relative);
+    let canonical = fs::canonicalize(&src)
+        .map_err(|err| StorageError::Io(format!("{} · {err}", display_path(&src))))?;
+    if !canonical.starts_with(fs::canonicalize(source_root)?) || !canonical.is_file() {
+        return Err(StorageError::SymlinkRejected(src));
+    }
+    fs::create_dir_all(base)?;
+    let canonical_base = fs::canonicalize(base)?;
+    let mut parent = base.to_owned();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        parent.push(component);
+        fs::create_dir_all(&parent)?;
+        if !fs::canonicalize(&parent)?.starts_with(&canonical_base) {
+            return Err(StorageError::SymlinkRejected(parent));
+        }
+    }
+    let dest = base.join(relative);
+    if Some(dest.as_path()) == reserved {
+        return Err(StorageError::DestinationExists(dest));
+    }
+    match write_new_asset(&dest, File::open(&src)?) {
+        Err(StorageError::DestinationExists(_)) => {
+            let meta = fs::symlink_metadata(&dest)?;
+            if !meta.is_file()
+                || meta.len() != fs::metadata(&src)?.len()
+                || !identical_files(&src, &dest)?
+            {
+                return Err(StorageError::DestinationExists(dest));
+            }
+        }
+        other => other?,
+    }
+    Ok(())
 }
 
 /// Repeated Save As may encounter an existing copy of every image. Compare
@@ -506,69 +635,106 @@ pub struct FolderEntry {
 }
 
 pub fn scan_workspace_folder(root: &Path) -> Vec<FolderEntry> {
-    let mut out = Vec::new();
-    scan_recursive(root, 0, &mut out);
-    out
+    scan_workspace(root, || false).entries
 }
 
-fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<FolderEntry>) {
-    if depth > MAX_TREE_DEPTH || out.len() >= MAX_TREE_ENTRIES {
-        return;
+#[derive(Default)]
+pub(crate) struct WorkspaceScan {
+    pub entries: Vec<FolderEntry>,
+    pub unreadable: usize,
+}
+
+/// Build the full file index. Pagination belongs to the sidebar. An explicit
+/// stack keeps deep trees safe, and canonical identities break junction loops.
+pub(crate) fn scan_workspace(root: &Path, cancelled: impl Fn() -> bool) -> WorkspaceScan {
+    enum Visit {
+        Directory(PathBuf, usize),
+        Prune(usize),
     }
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist") {
-            continue;
+    let mut stack = vec![Visit::Directory(root.to_owned(), 0)];
+    let mut seen = std::collections::HashSet::new();
+    let mut result = WorkspaceScan::default();
+    while let Some(step) = stack.pop() {
+        if cancelled() {
+            break;
         }
-        let Ok(ft) = entry.file_type() else {
+        let (dir, depth) = match step {
+            Visit::Prune(index) => {
+                if result.entries.len() == index + 1 {
+                    result.entries.pop();
+                }
+                continue;
+            }
+            Visit::Directory(dir, depth) => (dir, depth),
+        };
+        let Ok(canonical) = fs::canonicalize(&dir) else {
+            result.unreadable += 1;
             continue;
         };
-        if ft.is_symlink() {
+        if !seen.insert(canonical) {
             continue;
         }
-        if ft.is_dir() {
-            dirs.push((path, name));
-        } else if ft.is_file() && is_markdown_or_text(&path) {
-            files.push((path, name));
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            result.unreadable += 1;
+            continue;
+        };
+        if depth > 0 {
+            stack.push(Visit::Prune(result.entries.len()));
+            result.entries.push(FolderEntry {
+                name: dir
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                path: dir,
+                depth: depth - 1,
+                is_dir: true,
+            });
         }
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in read_dir {
+            if cancelled() {
+                return result;
+            }
+            let Ok(entry) = entry else {
+                result.unreadable += 1;
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist")
+            {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                result.unreadable += 1;
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                dirs.push((name.to_lowercase(), path));
+            } else if ft.is_file() && is_markdown_or_text(&path) {
+                files.push(FolderEntry {
+                    path,
+                    name,
+                    depth,
+                    is_dir: false,
+                });
+            }
+        }
+        files.sort_by_cached_key(|e| e.name.to_lowercase());
+        result.entries.extend(files);
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        stack.extend(
+            dirs.into_iter()
+                .rev()
+                .map(|(_, path)| Visit::Directory(path, depth + 1)),
+        );
     }
-    dirs.sort_by_key(|a| a.1.to_lowercase());
-    files.sort_by_key(|a| a.1.to_lowercase());
-
-    for (path, name) in dirs {
-        if out.len() >= MAX_TREE_ENTRIES {
-            return;
-        }
-        let dir_idx = out.len();
-        out.push(FolderEntry {
-            path: path.clone(),
-            name,
-            depth,
-            is_dir: true,
-        });
-        scan_recursive(&path, depth + 1, out);
-        // Prune empty directories and folders without any editable files.
-        if out.len() == dir_idx + 1 {
-            out.pop();
-        }
-    }
-    for (path, name) in files {
-        if out.len() >= MAX_TREE_ENTRIES {
-            return;
-        }
-        out.push(FolderEntry {
-            path,
-            name,
-            depth,
-            is_dir: false,
-        });
-    }
+    result
 }
 
 fn is_markdown_or_text(path: &Path) -> bool {
@@ -585,6 +751,116 @@ fn is_markdown_or_text(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn competing_writers_recheck_the_snapshot_inside_the_commit_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("race.md");
+        let mut original = write_atomic_file(&path, b"before").unwrap();
+        // A second handle must see the lock even through a path alias. The
+        // verifier runs after staging, with the sidecar held until rename.
+        commit_file(&path, b"base", || {
+            let other = document_lock_file(&dir.path().join("./race.md"))?;
+            assert!(matches!(
+                other.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            save_markdown_guarded(&path, "stale", Some(&original)),
+            Err(StorageError::ExternalConflict(_))
+        ));
+        original = read_markdown_file(&path).unwrap().snapshot;
+        let start = std::sync::Barrier::new(2);
+        let [a, b] = std::thread::scope(|scope| {
+            let save = |ch: &str| {
+                let content = ch.repeat(2 * 1024 * 1024);
+                start.wait();
+                save_markdown_guarded(&path, &content, Some(&original))
+            };
+            let jobs = ["A", "B"].map(|ch| scope.spawn(move || save(ch)));
+            jobs.map(|job| job.join().unwrap())
+        });
+        let winner = match (a, b) {
+            (Ok(snapshot), Err(StorageError::ExternalConflict(_)))
+            | (Err(StorageError::ExternalConflict(_)), Ok(snapshot)) => snapshot,
+            results => panic!("expected one writer and one conflict, got {results:?}"),
+        };
+        assert_eq!(read_markdown_file(&path).unwrap().snapshot, winner);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn redo_after_first_save_copies_the_restored_image_before_markdown() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let path = target.path().join("note.md");
+        let (_, rel) = save_image_in(source.path(), "assets", b"shot", "png").unwrap();
+        let mut pending = vec![rel.clone()];
+        let mut doc = crate::prose_engine::ProseEngine::from_markdown("text");
+        assert!(doc.insert_image(&rel, "shot"));
+        assert!(doc.undo());
+        let before = doc.to_markdown();
+        let snapshot =
+            save_with_draft_assets(&path, &before, source.path(), &pending, false).unwrap();
+        pending.retain(|rel| !draft_image_referenced(&before, rel));
+        assert!(!target.path().join(&rel).exists());
+        assert!(doc.redo());
+        let after = doc.to_markdown();
+        assert!(after.contains(&rel));
+        save_named_document(&path, &after, Some(&snapshot), source.path(), &pending).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), after);
+        assert_eq!(fs::read(target.path().join(&rel)).unwrap(), b"shot");
+    }
+
+    #[test]
+    fn markdown_cut_between_drafts_carries_the_referenced_image_to_first_save() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (_, rel) = save_image_in(source.path(), "assets", b"shot", "png").unwrap();
+        let mut first = crate::prose_engine::ProseEngine::from_markdown("");
+        assert!(first.insert_image(&rel, "shot"));
+        let clipboard = first.block_markdown_at(0).unwrap();
+        assert!(first.delete_block_at(0));
+        let mut second = crate::prose_engine::ProseEngine::from_markdown("");
+        assert!(second.paste_text(&clipboard));
+        let text = second.to_markdown();
+        let path = target.path().join("B.md");
+        save_with_draft_assets(&path, &text, source.path(), &[], false).unwrap();
+        assert_eq!(fs::read(target.path().join(&rel)).unwrap(), b"shot");
+    }
+
+    #[test]
+    fn legacy_draft_images_survive_temp_cleanup_and_missing_ones_warn() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let durable = recovery_assets_dir(target.path());
+        let (_, rel) = save_image_in(source.path(), "assets", b"shot", "png").unwrap();
+        let mut assets = vec!["assets/img-missing.png".to_string()];
+        let doc = format!("![ok]({rel})\n\n![missing]({})", assets[0]);
+        let mut warnings = Vec::new();
+        restore_draft_images(
+            &doc,
+            true,
+            &mut assets,
+            source.path(),
+            &durable,
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("img-missing.png"));
+        assert!(source.path().join(&rel).exists());
+        assert!(assets.contains(&rel));
+        source.close().unwrap();
+        let path = target.path().join("notes/note.md");
+        save_with_draft_assets(&path, &format!("![ok]({rel})"), &durable, &assets, false).unwrap();
+        assert_eq!(
+            fs::read(path.parent().unwrap().join(&rel)).unwrap(),
+            b"shot"
+        );
+    }
 
     #[test]
     fn save_as_migrates_owned_images_after_reopening_but_ignores_examples() {
@@ -716,6 +992,35 @@ mod tests {
         let err = save_as_new_file(&path, "overwrite", false).unwrap_err();
         assert!(matches!(err, StorageError::DestinationExists(_)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn workspace_index_includes_root_and_deep_files_beyond_the_first_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let docs = root.join("docs");
+        let deep = docs.join("1/2/3/4/5/6/7/8/9");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+        fs::write(deep.join("last.md"), "").unwrap();
+        for i in 0..2000 {
+            fs::write(docs.join(format!("{i}.md")), "").unwrap();
+        }
+        let result = scan_workspace(root, || false);
+        assert_eq!(result.unreadable, 0);
+        assert_eq!(result.entries[0].name, "README.md");
+        assert_eq!(result.entries.iter().filter(|e| !e.is_dir).count(), 2002);
+        assert!(
+            result
+                .entries
+                .iter()
+                .any(|e| e.name == "last.md" && e.depth == 10)
+        );
+        assert!(scan_workspace(root, || true).entries.is_empty());
+        assert_eq!(
+            scan_workspace(&root.join("missing"), || false).unreadable,
+            1
+        );
     }
 
     #[test]

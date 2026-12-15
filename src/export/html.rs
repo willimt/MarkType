@@ -71,12 +71,8 @@ pub(super) fn sanitize_href(raw: &str) -> String {
         return trimmed.to_owned();
     }
     if let Some((scheme, _)) = lower.split_once(':') {
-        // Guard against schemes (`javascript:`, `vbscript:`, `data:`) while allowing relative filenames with colons only after `/`
-        let has_slash_before_colon = trimmed
-            .find(':')
-            .zip(trimmed.find('/'))
-            .is_some_and(|(c, s)| s < c);
-        if has_slash_before_colon || matches!(scheme, "http" | "https" | "mailto") {
+        // A colon after the first path component, '?' or '#' is not a scheme.
+        if scheme.contains(['/', '?', '#']) || matches!(scheme, "http" | "https" | "mailto") {
             trimmed.to_owned()
         } else {
             "#".to_owned()
@@ -143,6 +139,8 @@ fn convert_latex_tokens(input: &str) -> String {
                 "sum" => "<mo>&sum;</mo>".to_owned(),
                 "prod" => "<mo>&prod;</mo>".to_owned(),
                 "int" => "<mo>&int;</mo>".to_owned(),
+                "cup" => "<mo>∪</mo>".to_owned(),
+                "cap" => "<mo>∩</mo>".to_owned(),
                 "infty" => "<mi>&infin;</mi>".to_owned(),
                 "alpha" => "<mi>&alpha;</mi>".to_owned(),
                 "beta" => "<mi>&beta;</mi>".to_owned(),
@@ -361,6 +359,28 @@ fn relative_url(from_dir: &Path, target: &Path) -> Option<String> {
     Some(url)
 }
 
+pub(super) struct RelativeLinks {
+    prefix: Option<String>,
+    unresolved: std::cell::Cell<bool>,
+}
+
+impl RelativeLinks {
+    pub(super) fn rebase(&self, href: String) -> String {
+        match &self.prefix {
+            Some(prefix) if !prefix.is_empty() => {
+                format!("{}/{href}", prefix.trim_end_matches('/'))
+            }
+            Some(_) => href,
+            None => {
+                // In particular, there is no relative path between Windows volumes.
+                // Don't expose the absolute path of a document on the author's machine.
+                self.unresolved.set(true);
+                href
+            }
+        }
+    }
+}
+
 struct ImageResolver<'a> {
     base_dir: Option<&'a Path>,
     output_dir: Option<PathBuf>,
@@ -539,6 +559,22 @@ fn export_html(
     output_dir: Option<&Path>,
 ) -> HtmlExportResult {
     let mut images = ImageResolver::new(&opts, output_dir);
+    // Compute the URL from the exported file back to the note's folder once.
+    // Keep the original href suffix intact, even for missing files or links
+    // containing encoded path components, a query string, or a fragment.
+    let prefix = match (output_dir, opts.base_dir) {
+        (Some(_), Some(base)) => images
+            .output_dir
+            .as_deref()
+            .zip(fs::canonicalize(base).ok())
+            .and_then(|(out, base)| relative_url(out, &base)),
+        _ => Some(String::new()),
+    };
+    let links = RelativeLinks {
+        prefix,
+        unresolved: std::cell::Cell::new(false),
+    };
+    let target = Target::Html(&links);
     let palette = if opts.light_print {
         ExportPalette::default()
     } else {
@@ -568,8 +604,9 @@ fn export_html(
 
     let mut tags = InlineTags::default();
     let mut html_block = 0;
+    let mut mermaid = super::MermaidRenderer::new(source, opts.render_mermaid, opts.english);
     let parser = coalesce_html(Parser::new_ext(source, md_opts));
-    for event in parser {
+    for (event, start) in parser {
         if in_metadata {
             if matches!(event, Event::End(TagEnd::MetadataBlock(_))) {
                 in_metadata = false;
@@ -584,14 +621,16 @@ fn export_html(
                     continue;
                 }
                 Event::End(TagEnd::CodeBlock) => {
-                    if lang.eq_ignore_ascii_case("mermaid")
-                        && let Some(render) = opts.render_mermaid
-                        && let Some(svg) = render(&code_buf)
-                    {
-                        body.push_str("<div class=\"mermaid-card\">");
-                        body.push_str(&svg);
-                        body.push_str("</div>\n");
-                        continue;
+                    if lang.eq_ignore_ascii_case("mermaid") {
+                        match mermaid.render(&code_buf, start, Ok) {
+                            Ok(svg) => {
+                                body.push_str("<div class=\"mermaid-card\">");
+                                body.push_str(&svg);
+                                body.push_str("</div>\n");
+                                continue;
+                            }
+                            Err(warning) => images.warnings.push(warning),
+                        }
                     }
                     if let Some(hl) = opts.highlight_code {
                         body.push_str("<div class=\"code-card\">");
@@ -758,7 +797,7 @@ fn export_html(
                 push_target(&mut in_heading, &mut body, "</del>", "")
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
-                let safe_url = sanitize_href(&dest_url);
+                let safe_url = target.href(&dest_url);
                 let tag = format!("<a href=\"{}\">", escape_html(&safe_url));
                 push_target(&mut in_heading, &mut body, &tag, "");
             }
@@ -792,7 +831,7 @@ fn export_html(
             Event::Html(html) => {
                 html_block += 1;
                 let (fragment, partial) =
-                    Target::Html.block(&html, |image| render_image(image, &mut images));
+                    target.block(&html, |image| render_image(image, &mut images));
                 if partial {
                     images.warnings.push(if opts.english {
                         format!("HTML block {html_block} contains unsupported media or excessive nesting. Check the exported content.")
@@ -811,7 +850,7 @@ fn export_html(
                         &image.alt,
                     );
                 } else {
-                    let tag = tags.render(&html, Target::Html);
+                    let tag = tags.render(&html, target);
                     push_target(&mut in_heading, &mut body, &tag, "");
                 }
             }
@@ -934,6 +973,13 @@ hr {{ border: none; border-top: 1px solid var(--border); margin: 24px 0; }}
 "#,
         title = escape_html(opts.title),
     );
+    if links.unresolved.get() {
+        images.warnings.push(if opts.english {
+            "Could not rebase local links. Original links were kept. Export to an existing folder on the same drive.".into()
+        } else {
+            "无法重算本地链接，已保留原链接。请导出到同一盘符下的已有目录。".into()
+        });
+    }
     HtmlExportResult {
         html,
         warnings: images.warnings,

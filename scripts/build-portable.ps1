@@ -35,12 +35,21 @@ if (-not (Test-Path $ReleaseExe)) {
 $StageDir = Join-Path $Root "dist\MarkType"
 $ZipPath = Join-Path $Root "dist\MarkType-windows-x64.zip"
 
+$verMatch = Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $verMatch) { throw "Missing MarkType version in Cargo.toml" }
+$version = $verMatch.Matches[0].Groups[1].Value
+if ((Get-Item -LiteralPath $ReleaseExe).VersionInfo.ProductVersion -cne $version) {
+    throw "Rebuild marktype.exe before packaging version $version."
+}
+$packageFiles = @('marktype.exe', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-Copy-Item $ReleaseExe (Join-Path $StageDir "marktype.exe")
-Copy-Item (Join-Path $Root "README.md") (Join-Path $StageDir "README.md")
+foreach ($name in $packageFiles) {
+    $source = if ($name -eq 'marktype.exe') { $ReleaseExe } else { Join-Path $Root $name }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $StageDir $name) -Force
+}
 
-# Write only the two distribution files. Use maximum Deflate compression on
+# Only include files in the manifest. Use maximum Deflate compression on
 # modern .NET, with a Windows PowerShell 5.1 compatible fallback.
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -52,11 +61,22 @@ $tempZip = "$ZipPath.$([Guid]::NewGuid().ToString('N')).tmp"
 $archive = [System.IO.Compression.ZipFile]::Open($tempZip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
     try {
-        foreach ($name in @('marktype.exe', 'README.md')) {
+        foreach ($name in $packageFiles) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $archive, (Join-Path $StageDir $name), $name, $level)
         }
     } finally { $archive.Dispose() }
+    $check = [System.IO.Compression.ZipFile]::OpenRead($tempZip)
+    try {
+        if ($check.Entries.Count -ne $packageFiles.Count) { throw "Unexpected ZIP contents" }
+        foreach ($name in $packageFiles) {
+            $entry = $check.GetEntry($name)
+            $expected = (Get-Item -LiteralPath (Join-Path $StageDir $name)).Length
+            if (-not $entry -or $expected -eq 0 -or $entry.Length -ne $expected) {
+                throw "Missing or incomplete portable package file: $name"
+            }
+        }
+    } finally { $check.Dispose() }
     if ([System.IO.File]::Exists($ZipPath)) {
         [System.IO.File]::Replace($tempZip, $ZipPath, [System.Management.Automation.Language.NullString]::Value)
     } else {

@@ -2,7 +2,7 @@
 
 use super::source_surface::selection_rects;
 use super::{Changed, Writer};
-use crate::mv_core::document::{Selection, utf16_to_byte};
+use crate::mv_core::document::{Selection, native_text_range};
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
 
@@ -14,18 +14,15 @@ impl EntityInputHandler for Writer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        if self.is_prose_mode() {
+        let text = if self.is_prose_mode() {
             let (_, _, text) = self.prose.active_textblock_snapshot()?;
-            let s = utf16_to_byte(&text, range.start, false);
-            let e = utf16_to_byte(&text, range.end, true);
-            let s_u16 = text[..s].encode_utf16().count();
-            let e_u16 = text[..e].encode_utf16().count();
-            *actual = Some(s_u16..e_u16);
-            return Some(text[s..e].to_owned());
-        }
-        let range = self.editor.byte_range(range);
-        *actual = Some(self.editor.utf16_range(range.clone()));
-        Some(self.editor.display_text()[range].to_owned())
+            std::borrow::Cow::Owned(text)
+        } else {
+            self.editor.display_text()
+        };
+        let (bytes, units) = native_text_range(&text, range);
+        *actual = Some(units);
+        Some(text[bytes].to_owned())
     }
     fn selected_text_range(
         &mut self,
@@ -34,7 +31,7 @@ impl EntityInputHandler for Writer {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         if self.is_prose_mode() {
-            let (start, end, _) = self.prose.active_textblock_snapshot()?;
+            let Range { start, end } = self.prose.active_textblock_range()?;
             let sel = self.prose.selection();
             let from = sel.from().clamp(start, end) - start;
             let to = sel.to().clamp(start, end) - start;
@@ -57,10 +54,8 @@ impl EntityInputHandler for Writer {
     ) {
         self.caret_placed = true;
         if self.is_prose_mode() {
-            if let Some((start, end, _)) = self.prose.active_textblock_snapshot() {
-                let a = (start + range.start).min(end);
-                let b = (start + range.end).min(end);
-                self.prose.set_text_selection(a, b);
+            if let Some(r) = self.prose.ime_document_range(range) {
+                self.prose.set_text_selection(r.start, r.end);
                 self.prose_overlay_dirty = true;
                 self.changed(window, cx);
             }
@@ -75,15 +70,14 @@ impl EntityInputHandler for Writer {
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         if self.is_prose_mode() {
-            let (_, _, text) = self.prose.active_textblock_snapshot()?;
-            return Some(text.encode_utf16().count());
+            return Some(self.prose.active_textblock_range()?.len());
         }
         Some(self.editor.display_text().encode_utf16().count())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         if self.is_prose_mode() {
             let pre = self.prose.preedit()?;
-            let (start, end, _) = self.prose.active_textblock_snapshot()?;
+            let Range { start, end } = self.prose.active_textblock_range()?;
             let from = pre.from.clamp(start, end) - start;
             let to = pre.to.clamp(start, end) - start;
             return Some(from..to);
@@ -126,19 +120,18 @@ impl EntityInputHandler for Writer {
             return;
         }
         self.caret_placed = true;
-        self.selected_image = None;
+        self.selected_card = None;
         if self.is_prose_mode() {
             let trigger = text == "/" && self.prose.can_open_slash();
             let had_preedit = self.prose.preedit().is_some();
             if had_preedit {
                 self.prose.commit_preedit(text);
             } else {
-                if let Some(r) = range
-                    && let Some((start, end, _)) = self.prose.active_textblock_snapshot()
-                {
-                    let a = (start + r.start).min(end);
-                    let b = (start + r.end).min(end);
-                    self.prose.set_text_selection(a, b);
+                if let Some(r) = range.and_then(|r| self.prose.ime_document_range(r)) {
+                    self.prose.set_text_selection(r.start, r.end);
+                    if text.is_empty() && !r.is_empty() {
+                        self.prose.delete_selection();
+                    }
                 }
                 self.prose.insert_text_with_pairs(text, self.auto_pairs);
             }
@@ -210,23 +203,27 @@ impl EntityInputHandler for Writer {
         }
         self.caret_placed = true;
         if self.is_prose_mode() {
-            if let Some(r) = range
-                && self.prose.preedit().is_none()
-                && let Some((start, end, _)) = self.prose.active_textblock_snapshot()
+            if self.prose.preedit().is_none()
+                && let Some(r) = range.and_then(|r| self.prose.ime_document_range(r))
             {
-                let a = (start + r.start).min(end);
-                let b = (start + r.end).min(end);
-                self.prose.set_text_selection(a, b);
+                self.prose.set_text_selection(r.start, r.end);
             }
             self.prose.set_preedit(text);
+            if let Some(r) = selected
+                && let Some(pre) = self.prose.preedit()
+            {
+                let (_, local) = native_text_range(&pre.text, r);
+                let from = pre.from;
+                self.prose
+                    .set_text_selection(from + local.start, from + local.end);
+            }
             self.slash_resume |= self.slash.is_some();
             self.slash = None;
             self.changed(window, cx);
             return;
         }
         let range = range.map(|r| self.editor.byte_range(r));
-        let selection =
-            selected.map(|r| utf16_to_byte(text, r.start, false)..utf16_to_byte(text, r.end, true));
+        let selection = selected.map(|r| native_text_range(text, r).0);
         let _ = self.editor.mark(range, text, selection);
         self.slash_resume |= self.slash.is_some();
         self.slash = None;
@@ -240,7 +237,7 @@ impl EntityInputHandler for Writer {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         if self.is_prose_mode() {
-            let head = self.prose.selection().head();
+            let head = self.prose.ime_document_range(range)?.start;
             return self
                 .prose_layout
                 .borrow()
@@ -257,11 +254,13 @@ impl EntityInputHandler for Writer {
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
         if self.is_prose_mode() {
-            let sel = self.prose.selection();
+            let Some(sel) = self.prose.ime_document_range(range) else {
+                return Vec::new();
+            };
             return self
                 .prose_layout
                 .borrow()
-                .selection_rects(sel.from(), sel.to());
+                .selection_rects(sel.start, sel.end);
         }
         selection_rects(&self.layout, self.editor.byte_range(range))
     }
@@ -273,8 +272,8 @@ impl EntityInputHandler for Writer {
     ) -> Option<usize> {
         if self.is_prose_mode() {
             let pos = self.prose_layout.borrow().pos_at(point)?;
-            let (start, _, _) = self.prose.active_textblock_snapshot()?;
-            return Some(pos.saturating_sub(start));
+            let block = self.prose.active_textblock_range()?;
+            return Some(pos.clamp(block.start, block.end) - block.start);
         }
         let at = self.hit(point);
         Some(self.editor.utf16_range(at..at).start)

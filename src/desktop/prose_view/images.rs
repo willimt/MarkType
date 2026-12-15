@@ -42,6 +42,19 @@ fn fit_image_size(nat: (u32, u32), max_w: f32, max_h: f32, custom_w: Option<f32>
     ((nw * scale).round().max(1.), (nh * scale).round().max(1.))
 }
 
+fn resolve_writer_image(src: &str, writer: &Writer) -> Option<std::path::PathBuf> {
+    if !writer.draft_assets.is_empty()
+        && let Some(root) = writer.draft_images_dir.as_deref()
+        && writer
+            .draft_assets
+            .contains(&crate::export::decode_image_path(src))
+    {
+        // Prefer the exact pending asset over a same-named file beside the new document.
+        return crate::export::resolve_confined_local_image(src, Some(root));
+    }
+    resolve_local_image_path(src, writer.base_dir.as_deref())
+}
+
 fn resolve_local_image_path(
     src: &str,
     base_dir: Option<&std::path::Path>,
@@ -78,9 +91,9 @@ fn resolve_local_image_path(
         return hit;
     }
 
-    let decoded = trimmed.replace("%20", " ");
+    let decoded = crate::export::decode_image_path(trimmed);
     let mut resolved = None;
-    for candidate_str in [trimmed, decoded.as_str()] {
+    for candidate_str in [decoded.as_str(), trimmed] {
         let path = std::path::Path::new(candidate_str);
         let candidate = if path.is_absolute() {
             Some(path.to_path_buf())
@@ -103,9 +116,9 @@ fn resolve_local_image_path(
     resolved
 }
 
-/// Parse simple top-level YAML/TOML front matter `key: value` / list entries
+/// Parse simple YAML/TOML `key: value`, `key = value` and list entries
 /// for the collapsed Document Properties card (leaving the original bytes intact).
-pub(super) fn parse_frontmatter_entries(raw: &str) -> Vec<(String, Vec<String>)> {
+pub(super) fn parse_frontmatter_entries(raw: &str, toml: bool) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -121,7 +134,7 @@ pub(super) fn parse_frontmatter_entries(raw: &str) -> Vec<(String, Vec<String>)>
             }
             continue;
         }
-        let Some((k, v)) = trimmed.split_once(':') else {
+        let Some((k, v)) = trimmed.split_once(if toml { '=' } else { ':' }) else {
             continue;
         };
         let key = k.trim();
@@ -194,7 +207,7 @@ pub(in crate::desktop) fn render_inline_badge_image(
             remote_state = Some(state);
         }
     } else {
-        ready_path = resolve_local_image_path(&src, writer.base_dir.as_deref());
+        ready_path = resolve_writer_image(&src, writer);
     }
 
     if let Some(path) = ready_path {
@@ -260,6 +273,8 @@ pub(in crate::desktop) fn render_image_card(
     p: Palette,
     cx: &mut Context<Writer>,
 ) -> AnyElement {
+    let select_key = delete_pos.unwrap_or(node_pos);
+    let card = writer.card_target(select_key);
     let src = node
         .attrs()
         .get("src")
@@ -317,7 +332,7 @@ pub(in crate::desktop) fn render_image_card(
             RemoteImageState::Failed(err) => remote_error = Some(err),
         }
     } else if !is_other_remote {
-        ready_path = resolve_local_image_path(&src, writer.base_dir.as_deref());
+        ready_path = resolve_writer_image(&src, writer);
     }
 
     if let Some(path) = ready_path {
@@ -328,8 +343,7 @@ pub(in crate::desktop) fn render_image_card(
         let lb_alt_btn = alt.clone();
         let lb_url_btn = src.clone();
         let copy_url = src.clone();
-        let select_key = delete_pos.unwrap_or(node_pos);
-        let is_selected = !writer.read_only && writer.selected_image == Some(select_key);
+        let is_selected = !writer.read_only && writer.selected_card == Some(card);
         let sel = writer.prose.selection();
         let in_range_selection = !sel.empty() && sel.from() <= node_pos && node_pos < sel.to();
         let highlighted = is_selected || in_range_selection;
@@ -349,8 +363,11 @@ pub(in crate::desktop) fn render_image_card(
                 .quiet()
                 .active(active)
                 .on_click(cx.listener(move |s, _, w, c| {
-                    if !s.read_only && s.prose.set_image_align(node_pos, target) {
-                        s.selected_image = Some(select_key);
+                    if !s.read_only
+                        && card.resolve(&s.prose).is_some()
+                        && s.prose.set_image_align(node_pos, target)
+                    {
+                        s.selected_card = Some(s.card_target(select_key));
                         s.after_prose_edit(w, c);
                     }
                     s.focus(w, c);
@@ -372,8 +389,11 @@ pub(in crate::desktop) fn render_image_card(
                     .scale(ButtonScale::Sm)
                     .tooltip(tip)
                     .on_click(cx.listener(move |s, _, w, c| {
-                        if !s.read_only && s.prose.set_image_width(node_pos, target) {
-                            s.selected_image = Some(select_key);
+                        if !s.read_only
+                            && card.resolve(&s.prose).is_some()
+                            && s.prose.set_image_width(node_pos, target)
+                        {
+                            s.selected_card = Some(s.card_target(select_key));
                             s.after_prose_edit(w, c);
                         }
                         s.focus(w, c);
@@ -485,8 +505,11 @@ pub(in crate::desktop) fn render_image_card(
                             .danger()
                             .on_click(cx.listener(
                                 move |s, _, w, c| {
-                                    s.selected_image = None;
-                                    if !s.read_only && s.prose.delete_block_at(dpos) {
+                                    s.selected_card = None;
+                                    if !s.read_only
+                                        && card.resolve(&s.prose) == Some(dpos)
+                                        && s.prose.delete_block_at(dpos)
+                                    {
                                         s.after_prose_edit(w, c);
                                     }
                                     s.focus(w, c);
@@ -564,7 +587,7 @@ pub(in crate::desktop) fn render_image_card(
                                             },
                                         ));
                                     } else {
-                                        s.selected_image = Some(select_key);
+                                        s.selected_card = Some(card);
                                         let h = s.prose.selection().head();
                                         s.prose.set_text_selection(h, h);
                                         s.focus(w, c);
@@ -590,7 +613,7 @@ pub(in crate::desktop) fn render_image_card(
             .into_any_element();
     }
 
-    let card = div()
+    let placeholder = div()
         .id(("pm-img", node_pos))
         .relative()
         .w_full()
@@ -614,7 +637,8 @@ pub(in crate::desktop) fn render_image_card(
 
     if remote_loading {
         let caption = if alt.is_empty() { src.clone() } else { alt };
-        card.py(px(28.))
+        placeholder
+            .py(px(28.))
             .child(
                 div()
                     .text_color(Hsla {
@@ -641,7 +665,8 @@ pub(in crate::desktop) fn render_image_card(
     } else if remote_disabled {
         let fetch_url = src.clone();
         let caption = if alt.is_empty() { src.clone() } else { alt };
-        card.py(px(24.))
+        placeholder
+            .py(px(24.))
             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
             .child(
                 div()
@@ -680,7 +705,8 @@ pub(in crate::desktop) fn render_image_card(
         let retry_url = src.clone();
         let copy_url = src.clone();
         let caption = if alt.is_empty() { src.clone() } else { alt };
-        card.py(px(24.))
+        placeholder
+            .py(px(24.))
             .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
             .child(
                 div()
@@ -735,7 +761,7 @@ pub(in crate::desktop) fn render_image_card(
     } else {
         let caption = if alt.is_empty() { src.clone() } else { alt };
         let is_selected =
-            !writer.read_only && delete_pos.is_some() && writer.selected_image == delete_pos;
+            !writer.read_only && delete_pos.is_some() && writer.selected_card == Some(card);
         div()
             .w_full()
             .my(px(6.))
@@ -805,7 +831,10 @@ pub(in crate::desktop) fn render_image_card(
                                 .editor_icon("trash")
                                 .on_click(cx.listener(
                                     move |s, _, w, c| {
-                                        if !s.read_only && s.prose.delete_block_at(dpos) {
+                                        if !s.read_only
+                                            && card.resolve(&s.prose) == Some(dpos)
+                                            && s.prose.delete_block_at(dpos)
+                                        {
                                             s.after_prose_edit(w, c);
                                         }
                                         s.focus(w, c);

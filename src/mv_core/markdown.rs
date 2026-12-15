@@ -597,12 +597,12 @@ fn code_range(source: &str, full: Range<usize>, language: String) -> Option<Code
         return None;
     }
     let count = raw.chars().take_while(|c| *c == delimiter).count();
-    let trimmed_end = source[..full.end].trim_end_matches(['\r', '\n']).len();
-    let last_start = source[..trimmed_end]
-        .rfind('\n')
-        .map_or(end, |i| i + 1)
-        .max(end);
-    let last = source[last_start..trimmed_end].trim();
+    // With just an opening fence and blank lines, trimming must stop at
+    // the end of the opening line, never inside the delimiter itself.
+    let body = source.get(end..full.end)?.trim_end_matches(['\r', '\n']);
+    let last = body.rsplit('\n').next().unwrap_or_default();
+    let last_start = end + body.len() - last.len();
+    let last = last.trim();
     let closed = last.len() >= count && last.chars().all(|c| c == delimiter);
     let closing = if closed {
         last_start..full.end

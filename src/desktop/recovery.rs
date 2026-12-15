@@ -2,7 +2,7 @@
 
 use crate::session::{OrderedSessionWriter, RecoveryJournal};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 /// Session-local tab IDs and the exact document revisions in one snapshot.
 type Revisions = std::collections::HashMap<usize, u64>;
@@ -15,7 +15,10 @@ struct Checkpoint {
 pub(crate) struct RecoveryCoordinator {
     next_gen: u64,
     last_sync: u64,
-    tx: mpsc::Sender<Checkpoint>,
+    // At most one snapshot may wait behind a slow disk write. Coalesce
+    // before sending, rather than queueing multiple full copies of all tabs.
+    pending: Arc<Mutex<Option<Checkpoint>>>,
+    wake: mpsc::SyncSender<()>,
     completed: mpsc::Receiver<(u64, Result<Revisions, String>)>,
     committed: Revisions,
     pub failed: bool,
@@ -29,17 +32,17 @@ impl RecoveryCoordinator {
     ) -> Result<(Self, Option<RecoveryJournal>), String> {
         let writer = Arc::new(OrderedSessionWriter::new(base_dir));
         let restored = writer.restore(warnings)?;
-        let (tx, rx) = mpsc::channel::<Checkpoint>();
+        let pending = Arc::new(Mutex::new(None::<Checkpoint>));
+        let jobs = pending.clone();
+        let (wake, rx) = mpsc::sync_channel(1);
         let (result_tx, completed) = mpsc::channel();
         let background = writer.clone();
         std::thread::Builder::new()
             .name("marktype-recovery".into())
             .spawn(move || {
-                while let Ok(mut job) = rx.recv() {
-                    // This coordinator has one producer, with monotonically increasing generations.
-                    while let Ok(newer) = rx.try_recv() {
-                        job = newer;
-                    }
+                while rx.recv().is_ok() {
+                    let job = jobs.lock().expect("recovery queue poisoned").take();
+                    let Some(job) = job else { continue };
                     let generation = job.journal.generation;
                     let result = match background.write_if_newer(job.journal) {
                         Ok(true) => Ok(job.revisions),
@@ -57,7 +60,8 @@ impl RecoveryCoordinator {
             Self {
                 next_gen: 1,
                 last_sync: 0,
-                tx,
+                pending,
+                wake,
                 completed,
                 committed: Revisions::new(),
                 failed: false,
@@ -93,12 +97,19 @@ impl RecoveryCoordinator {
     ) -> Result<(), String> {
         journal.generation = self.next_gen;
         self.next_gen += 1;
-        self.tx
-            .send(Checkpoint { journal, revisions })
-            .map_err(|e| {
+        let mut pending = self.pending.lock().map_err(|err| {
+            self.failed = true;
+            err.to_string()
+        })?;
+        *pending = Some(Checkpoint { journal, revisions });
+        match self.wake.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(())) => {
                 self.failed = true;
-                e.to_string()
-            })
+                *pending = None;
+                Err("Recovery worker stopped".into())
+            }
+        }
     }
 
     /// Synchronous checkpoint used before exit. A rejected write must not count as success.

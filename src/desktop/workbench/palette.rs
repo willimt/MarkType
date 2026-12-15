@@ -197,13 +197,18 @@ impl Workbench {
             } else {
                 "打开文件："
             };
+            let open_paths: HashSet<_> = self
+                .tabs
+                .iter()
+                .filter_map(|t| t.path.as_deref())
+                .map(crate::preferences::workspace_path_key)
+                .collect();
             let mut added_files = 0usize;
             for entry in self.folder_entries.iter().filter(|e| !e.is_dir) {
-                if self.tabs.iter().any(|t| {
-                    t.path
-                        .as_deref()
-                        .is_some_and(|tp| same_workspace_path(tp, &entry.path))
-                }) {
+                if query.is_empty() && added_files >= 15 {
+                    break;
+                }
+                if open_paths.contains(&crate::preferences::workspace_path_key(&entry.path)) {
                     continue;
                 }
                 let rel_hint = entry
@@ -217,9 +222,6 @@ impl Workbench {
                     && !label.to_lowercase().contains(&query)
                     && !rel_hint.to_lowercase().contains(&query_path)
                 {
-                    continue;
-                }
-                if query.is_empty() && added_files >= 15 {
                     continue;
                 }
                 added_files += 1;

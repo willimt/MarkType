@@ -46,9 +46,17 @@ if (-not $isccPath) {
 }
 
 $verMatch = Select-String -Path (Join-Path $Root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-$appVersion = if ($verMatch) { $verMatch.Matches[0].Groups[1].Value } else { "0.3.1" }
+if (-not $verMatch) { throw "Missing MarkType version in Cargo.toml" }
+$appVersion = $verMatch.Matches[0].Groups[1].Value
+$setupScript = Join-Path $Root "packaging\windows\setup.iss"
+$setupFiles = Select-String -LiteralPath $setupScript -Pattern '^Source: "\.\.\\\.\.\\dist\\MarkType\\([^"]+)"; DestDir: "\{app\}"' |
+    ForEach-Object { $_.Matches[0].Groups[1].Value }
+foreach ($required in @('marktype.exe', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+    if ($setupFiles -cnotcontains $required) { throw "Installer manifest is missing $required" }
+}
 
-& $isccPath "/DAppVersion=$appVersion" (Join-Path $Root "packaging\windows\setup.iss")
+$numericVersion = ($appVersion -split '[-+]')[0]
+& $isccPath "/DAppVersion=$appVersion" "/DAppNumericVersion=$numericVersion" $setupScript
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $InstallerPath = Join-Path $Root "dist\MarkType-windows-x64-setup.exe"
@@ -57,6 +65,11 @@ if (-not (Test-Path $InstallerPath)) {
     exit 1
 }
 
+# Inno Setup pads the version string resources to a fixed width.
+$versionInfo = (Get-Item -LiteralPath $InstallerPath).VersionInfo
+if ($versionInfo.ProductVersion.Trim() -cne $appVersion -or $versionInfo.FileVersion.Trim() -cne $appVersion) {
+    throw "Installer version does not match $appVersion."
+}
 $installerHash = Get-Sha256Hex $InstallerPath
 [System.IO.File]::WriteAllText("$InstallerPath.sha256", "$installerHash  MarkType-windows-x64-setup.exe`n")
 

@@ -97,10 +97,18 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
             } else {
                 spans.push(sp);
             }
-        } else if child.ty().name() == "hardBreak" {
-            text.push('\n');
+        } else {
+            // Images render as cards below the paragraph. Reserve one
+            // visible-width caret stop per object so hit-testing and candidate
+            // bounds use the same UTF-16 positions as the native IME buffer.
+            let begin = text.len();
+            if child.ty().name() == "hardBreak" {
+                text.push('\n');
+            } else {
+                text.extend(std::iter::repeat_n('\u{2002}', child.node_size()));
+            }
             spans.push(StyledSpan {
-                len: 1,
+                len: text.len() - begin,
                 bold: false,
                 italic: false,
                 strike: false,
@@ -116,6 +124,17 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
         }
     }
     (text, spans)
+}
+
+#[::core::prelude::v1::test]
+fn inline_object_layout_matches_native_text_offsets() {
+    let engine = crate::prose_engine::ProseEngine::from_markdown("甲![图](a.png)🙂\\\n乙");
+    let (text, spans) = collect_inline_spans(engine.doc().child(0));
+    let (start, end, input) = engine.active_textblock_snapshot().unwrap();
+    assert_eq!(text, "甲\u{2002}🙂\n乙");
+    assert_eq!(text, input.replace('\u{fffc}', "\u{2002}"));
+    assert_eq!(text.encode_utf16().count(), end - start);
+    assert_eq!(spans.iter().map(|s| s.len).sum::<usize>(), text.len());
 }
 
 pub(in crate::desktop) fn parse_hex_rgb(raw: &str) -> Option<u32> {

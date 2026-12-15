@@ -41,7 +41,7 @@
   },
 )
 
-#set text(font: F-SONG, size: 11.5pt, fill: black, lang: "zh")
+#set text(font: F-SONG, size: 11.5pt, fill: black, lang: "{{DOC_LANG}}")
 #set par(leading: 0.85em, spacing: 1.0em, justify: true)
 #set heading(numbering: "1.1.1")
 
@@ -81,11 +81,11 @@
 
 #let callout(kind: "note", body) = {
   let palette = (
-    note: (rgb("#1F3A5F"), rgb("#F3F6FA"), "说明"),
-    tip: (rgb("#2E6B3F"), rgb("#F2F8F4"), "提示"),
-    important: (rgb("#5B3A8C"), rgb("#F6F3FA"), "重要"),
-    warning: (rgb("#9A5B00"), rgb("#FCF7EE"), "注意"),
-    caution: (rgb("#9B1C1C"), rgb("#FCF2F2"), "警告"),
+    note: (rgb("#1F3A5F"), rgb("#F3F6FA"), "{{NOTE_LABEL}}"),
+    tip: (rgb("#2E6B3F"), rgb("#F2F8F4"), "{{TIP_LABEL}}"),
+    important: (rgb("#5B3A8C"), rgb("#F6F3FA"), "{{IMPORTANT_LABEL}}"),
+    warning: (rgb("#9A5B00"), rgb("#FCF7EE"), "{{WARNING_LABEL}}"),
+    caution: (rgb("#9B1C1C"), rgb("#FCF2F2"), "{{CAUTION_LABEL}}"),
   )
   let (accent, bg, label) = palette.at(kind, default: palette.at("note"))
   block(
@@ -119,8 +119,8 @@
   #v(1fr)
   #align(center)[
     #text(font: F-SONG, size: 11pt, fill: C-MUTED)[
-      #if doc-author != "" { [编写：#doc-author \ ] }
-      日期：#doc-date
+      #if doc-author != "" { [{{AUTHOR_LABEL}}#doc-author \ ] }
+      {{DATE_LABEL}}#doc-date
     ]
   ]
   #v(1.2cm)
@@ -128,7 +128,7 @@
 ]
 
 #if show-toc [
-  #outline(title: text(font: F-HEI, size: 15pt, weight: "bold")[目 录], depth: toc-depth, indent: auto)
+  #outline(title: text(font: F-HEI, size: 15pt, weight: "bold")[{{TOC_TITLE}}], depth: toc-depth, indent: auto)
   #pagebreak()
 ]
 

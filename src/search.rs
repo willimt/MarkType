@@ -4,8 +4,79 @@
 //! and selection-scoped searches bound to an immutable baseline snapshot.
 
 use crate::document::{Document, Selection, Snapshot, UndoGroup};
+use crate::preferences::LineEndingPref;
+use crate::storage::MAX_DOC_BYTES;
 use regex::{Regex, RegexBuilder};
 use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplacementTooLarge;
+
+impl std::fmt::Display for ReplacementTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Replacement would exceed the {} MiB document limit",
+            MAX_DOC_BYTES / 1024 / 1024
+        )
+    }
+}
+
+impl std::error::Error for ReplacementTooLarge {}
+
+/// The save preference may add or remove a byte per line. Count the exact
+/// persisted bytes without allocating another full copy of the document.
+pub(crate) fn check_saved_size(
+    source: &str,
+    ending: LineEndingPref,
+) -> Result<(), ReplacementTooLarge> {
+    let size = match ending {
+        LineEndingPref::Preserve => source.len(),
+        LineEndingPref::Lf => source.len() - source.matches("\r\n").count(),
+        LineEndingPref::Crlf => {
+            source.len() + source.matches('\n').count() - source.matches("\r\n").count()
+        }
+    };
+    if size > MAX_DOC_BYTES as usize {
+        Err(ReplacementTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+/// Bound capture expansion itself: a replacement may refer to the same large
+/// group many times. Use the same interpolation rules as regex::Captures.
+pub(crate) fn append_captures(
+    re: &Regex,
+    captures: &regex::Captures<'_>,
+    replacement: &str,
+    out: &mut String,
+    max: usize,
+) -> Result<(), ReplacementTooLarge> {
+    if replacement.len() > MAX_DOC_BYTES as usize {
+        return Err(ReplacementTooLarge);
+    }
+    let mut overflow = false;
+    regex_automata::util::interpolate::string(
+        replacement,
+        |i, out| {
+            if let Some(m) = captures.get(i) {
+                if m.len() > max.saturating_sub(out.len()) {
+                    overflow = true;
+                } else if !overflow {
+                    out.push_str(m.as_str());
+                }
+            }
+        },
+        |name| re.capture_names().position(|n| n == Some(name)),
+        out,
+    );
+    if overflow || out.len() > max {
+        Err(ReplacementTooLarge)
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -68,6 +139,16 @@ pub fn find_matches(
     opts: SearchOptions,
     scope: Option<&Range<usize>>,
 ) -> SearchResult {
+    find_matches_until(source, query, opts, scope, || false)
+}
+
+pub(crate) fn find_matches_until(
+    source: &str,
+    query: &str,
+    opts: SearchOptions,
+    scope: Option<&Range<usize>>,
+    cancelled: impl Fn() -> bool,
+) -> SearchResult {
     if query.is_empty() {
         return SearchResult {
             matches: Vec::new(),
@@ -87,6 +168,7 @@ pub fn find_matches(
     let slice = &source[search_range.clone()];
     let matches = re
         .find_iter(slice)
+        .take_while(|_| !cancelled())
         .filter(|m| m.start() < m.end())
         .map(|m| (search_range.start + m.start())..(search_range.start + m.end()))
         .collect();
@@ -127,27 +209,68 @@ pub fn expand_scoped_match(
     replacement: &str,
     is_regex: bool,
 ) -> Option<String> {
+    try_expand_scoped_match(re, source, scope, range, replacement, is_regex)
+        .ok()
+        .flatten()
+}
+
+pub fn try_expand_scoped_match(
+    re: &Regex,
+    source: &str,
+    scope: Option<&Range<usize>>,
+    range: &Range<usize>,
+    replacement: &str,
+    is_regex: bool,
+) -> Result<Option<String>, ReplacementTooLarge> {
     let bounds = clamp_scope(source, scope);
     if range.is_empty()
         || range.start < bounds.start
         || range.end > bounds.end
         || source.get(range.clone()).is_none()
     {
-        return None;
+        return Ok(None);
     }
     let start = range.start - bounds.start;
     let end = range.end - bounds.start;
-    let caps = re.captures_at(&source[bounds], start)?;
-    if caps.get(0)?.range() != (start..end) {
-        return None;
+    let Some(caps) = re.captures_at(&source[bounds], start) else {
+        return Ok(None);
+    };
+    if caps.get(0).is_none_or(|m| m.range() != (start..end)) {
+        return Ok(None);
     }
     let mut out = String::new();
     if is_regex {
-        caps.expand(replacement, &mut out);
+        append_captures(re, &caps, replacement, &mut out, MAX_DOC_BYTES as usize)?;
+    } else if replacement.len() > MAX_DOC_BYTES as usize {
+        return Err(ReplacementTooLarge);
     } else {
         out.push_str(replacement);
     }
-    Some(out)
+    Ok(Some(out))
+}
+
+fn document_ending(doc: &Document) -> LineEndingPref {
+    match doc.line_ending() {
+        crate::document::LineEnding::Crlf => LineEndingPref::Crlf,
+        crate::document::LineEnding::Lf => LineEndingPref::Lf,
+    }
+}
+
+pub(crate) fn check_single_replacement(
+    source: &str,
+    range: &Range<usize>,
+    replacement: &str,
+    ending: LineEndingPref,
+) -> Result<(), ReplacementTooLarge> {
+    let length = source.len() - range.len() + replacement.len();
+    if length <= MAX_DOC_BYTES as usize / 2 {
+        return Ok(());
+    }
+    let mut candidate = String::with_capacity(length);
+    candidate.push_str(&source[..range.start]);
+    candidate.push_str(replacement);
+    candidate.push_str(&source[range.end..]);
+    check_saved_size(&candidate, ending)
 }
 
 /// Replace a single match range in `doc` as one undoable step.
@@ -168,9 +291,13 @@ pub fn replace_one(
     {
         return Err("Match range out of bounds".to_string());
     }
-    let expanded = expand_scoped_match(&re, source, None, &match_range, replacement, opts.regex)
-        .ok_or_else(|| "Match range no longer matches query".to_owned())?
-        .replace("\r\n", "\n");
+    let expanded =
+        try_expand_scoped_match(&re, source, None, &match_range, replacement, opts.regex)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Match range no longer matches query".to_owned())?
+            .replace("\r\n", "\n");
+    check_single_replacement(source, &match_range, &expanded, document_ending(doc))
+        .map_err(|e| e.to_string())?;
     let new_end = match_range.start + expanded.len();
     doc.replace(
         match_range.clone(),
@@ -193,8 +320,15 @@ pub fn replace_all(
     timestamp_ms: u64,
 ) -> Result<usize, String> {
     let re = compile_pattern(query, opts.clone())?;
-    let Some((full_new, caret, count)) =
-        replace_scoped_text(doc.source(), &re, replacement, opts.regex, scope)
+    let Some((full_new, caret, count)) = try_replace_scoped_text(
+        doc.source(),
+        &re,
+        replacement,
+        opts.regex,
+        scope,
+        document_ending(doc),
+    )
+    .map_err(|e| e.to_string())?
     else {
         return Ok(0);
     };
@@ -211,8 +345,30 @@ pub fn replace_scoped_text(
     is_regex: bool,
     scope: Option<&Range<usize>>,
 ) -> Option<(String, usize, usize)> {
+    try_replace_scoped_text(
+        source,
+        re,
+        replacement,
+        is_regex,
+        scope,
+        LineEndingPref::Preserve,
+    )
+    .ok()
+    .flatten()
+}
+
+pub fn try_replace_scoped_text(
+    source: &str,
+    re: &Regex,
+    replacement: &str,
+    is_regex: bool,
+    scope: Option<&Range<usize>>,
+    ending: LineEndingPref,
+) -> Result<Option<(String, usize, usize)>, ReplacementTooLarge> {
     let search_range = clamp_scope(source, scope);
     let slice = &source[search_range.clone()];
+    // LF conversion can shrink raw CRLF text by at most half.
+    let max = MAX_DOC_BYTES as usize * if ending == LineEndingPref::Lf { 2 } else { 1 };
 
     let mut count = 0usize;
     let mut out = String::with_capacity(source.len());
@@ -224,13 +380,17 @@ pub fn replace_scoped_text(
                 continue;
             };
             out.push_str(&slice[last..m.start()]);
-            caps.expand(replacement, &mut out);
+            append_captures(re, &caps, replacement, &mut out, max)?;
             last = m.end();
             count += 1;
         }
     } else {
         // Literal replacement never needs capture locations or expansion.
         for m in re.find_iter(slice).filter(|m| !m.is_empty()) {
+            if (m.start() - last).saturating_add(replacement.len()) > max.saturating_sub(out.len())
+            {
+                return Err(ReplacementTooLarge);
+            }
             out.push_str(&slice[last..m.start()]);
             out.push_str(replacement);
             last = m.end();
@@ -238,17 +398,72 @@ pub fn replace_scoped_text(
         }
     }
     if count == 0 {
-        return None;
+        return Ok(None);
     }
     out.push_str(&slice[last..]);
     let caret = out.len() - out[search_range.start..].matches("\r\n").count();
     out.push_str(&source[search_range.end..]);
-    Some((out, caret, count))
+    check_saved_size(&out, ending)?;
+    Ok(Some((out, caret, count)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_expansions_never_change_the_document_or_selection() {
+        let source = "TOKEN\n".repeat(131_072);
+        let mut doc = Document::new(&source);
+        let before = (doc.selection(), doc.revision());
+        let rep = "x".repeat(263);
+        let err = replace_all(&mut doc, "TOKEN", &rep, Default::default(), None, 1).unwrap_err();
+        assert!(err.contains("32 MiB"));
+        assert_eq!(source, doc.source());
+        assert_eq!(before, (doc.selection(), doc.revision()));
+        let re = Regex::new("(?P<letter>x)").unwrap();
+        let caps = re.captures("x").unwrap();
+        let mut out = String::new();
+        append_captures(&re, &caps, "$$-$letter-$1", &mut out, 5).unwrap();
+        assert_eq!(out, "$-x-x");
+        assert_eq!(
+            append_captures(&re, &caps, "$1", &mut out, 5),
+            Err(ReplacementTooLarge)
+        );
+    }
+
+    #[test]
+    fn source_replacement_limit_counts_line_endings_and_unmatched_suffix() {
+        let source = "x".repeat(MAX_DOC_BYTES as usize - 1) + "\n";
+        let re = Regex::new("^x").unwrap();
+        assert!(
+            try_replace_scoped_text(
+                &source,
+                &re,
+                "y",
+                false,
+                Some(&(0..1)),
+                LineEndingPref::Crlf
+            )
+            .is_err()
+        );
+        assert!(
+            try_replace_scoped_text(&source, &re, "yy", false, Some(&(0..1)), LineEndingPref::Lf)
+                .is_err()
+        );
+        assert!(
+            try_replace_scoped_text(
+                &source,
+                &re,
+                "y",
+                false,
+                Some(&(0..1)),
+                LineEndingPref::Preserve
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
 
     #[test]
     fn captures_use_scope_boundaries_and_reject_stale_matches() {

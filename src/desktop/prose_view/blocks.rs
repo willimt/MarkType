@@ -555,7 +555,8 @@ pub(super) fn render_block_node(
                 );
             }
             if raw_kind == Some("frontmatter") && !editing_raw {
-                let entries = parse_frontmatter_entries(&text);
+                let toml = node.attrs().get("language").and_then(Value::as_str) == Some("toml");
+                let entries = parse_frontmatter_entries(&text, toml);
                 let mut card = div()
                     .id(("raw-block-preview", node_pos))
                     .w_full()

@@ -1,11 +1,11 @@
 //! The native text-service adapter. UTF-16 belongs at the platform boundary;
 //! everything below it uses validated UTF-8 source offsets.
 use crate::mv_core::{
-    document::{Document, EditError, Selection, Snapshot, byte_to_utf16, utf16_to_byte},
+    document::{Document, EditError, Selection, Snapshot, byte_to_utf16, native_text_range},
     projection::Projection,
 };
 use std::{borrow::Cow, ops::Range, sync::OnceLock};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 pub struct Editor {
     pub document: Document,
@@ -459,8 +459,7 @@ impl Editor {
         byte_to_utf16(&text, range.start).unwrap_or(0)..byte_to_utf16(&text, range.end).unwrap_or(0)
     }
     pub fn byte_range(&self, range: Range<usize>) -> Range<usize> {
-        let text = self.display_text();
-        utf16_to_byte(&text, range.start, false)..utf16_to_byte(&text, range.end, true)
+        native_text_range(&self.display_text(), range).0
     }
     pub fn select(&mut self, selection: Selection) -> Result<(), EditError> {
         self.cancel_composition();
@@ -648,17 +647,8 @@ impl Editor {
             } else {
                 selection.range().start
             }
-        } else if forward {
-            text.grapheme_indices(true)
-                .map(|(i, _)| i)
-                .find(|&i| i > selection.head)
-                .unwrap_or(text.len())
         } else {
-            text.grapheme_indices(true)
-                .map(|(i, _)| i)
-                .take_while(|&i| i < selection.head)
-                .last()
-                .unwrap_or(0)
+            adjacent_grapheme(text, selection.head, forward)
         };
         let _ = self.select(Selection {
             anchor: if extend { selection.anchor } else { next },
@@ -670,8 +660,7 @@ impl Editor {
     pub fn word_move(&mut self, forward: bool, extend: bool) {
         self.cancel_composition();
         let selection = self.selection();
-        let text = self.committed_text().to_owned();
-        let next = word_edge(&text, selection.head, forward);
+        let next = word_edge(self.committed_text(), selection.head, forward);
         let _ = self.select(Selection {
             anchor: if extend { selection.anchor } else { next },
             head: next,
@@ -682,8 +671,7 @@ impl Editor {
             return;
         }
         if self.selection().range().is_empty() {
-            let text = self.committed_text().to_owned();
-            let edge = word_edge(&text, self.selection().head, forward);
+            let edge = word_edge(self.committed_text(), self.selection().head, forward);
             let anchor = self.selection().anchor;
             let _ = self.select(Selection {
                 anchor: if forward { anchor } else { edge },
@@ -1259,6 +1247,32 @@ fn continuation(line: &str) -> Option<(String, &str)> {
     Some((format!("{indent}{marker}{task}"), body))
 }
 
+/// Start at the caret, keeping the whole string available for contextual
+/// boundaries (e.g. flag pairs) without walking the document from byte zero.
+fn adjacent_grapheme(text: &str, at: usize, forward: bool) -> usize {
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    let next = if forward {
+        cursor.next_boundary(text, 0)
+    } else {
+        cursor.prev_boundary(text, 0)
+    };
+    next.expect("the complete text is available").unwrap_or(at)
+}
+
+/// A native selection or hit-test can refer to a scalar inside a cluster.
+fn grapheme_boundary(text: &str, at: usize, round_up: bool) -> usize {
+    let at = text.floor_char_boundary(at);
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    if cursor
+        .is_boundary(text, 0)
+        .expect("the complete text is available")
+    {
+        at
+    } else {
+        adjacent_grapheme(text, at, round_up)
+    }
+}
+
 /// Word classes for selection and word-wise moves:
 /// - `0`: whitespace (including fullwidth `\u{3000}`)
 /// - `1`: CJK ideographs, Hiragana, Katakana, Hangul (excluding CJK punctuation)
@@ -1293,89 +1307,67 @@ pub fn word_range_at(text: &str, byte_idx: usize) -> Option<Range<usize>> {
     if text.is_empty() {
         return None;
     }
-    let clamped = byte_idx.min(text.len());
-    let probe = if clamped == text.len() {
-        text.char_indices().next_back().map_or(0, |(i, _)| i)
+    let at = if byte_idx >= text.len() {
+        adjacent_grapheme(text, text.len(), false)
     } else {
-        let mut p = clamped;
-        while p > 0 && !text.is_char_boundary(p) {
-            p -= 1;
-        }
-        p
+        grapheme_boundary(text, byte_idx, false)
     };
-    let (at, ch) = text
-        .char_indices()
-        .find(|(i, c)| *i <= probe && probe < i + c.len_utf8())?;
-    let cls = char_class(ch);
-    let matches_run = |other: char| -> bool {
+    let clicked = text[at..].graphemes(true).next()?;
+    let cls = grapheme_class(clicked);
+    let matches_run = |other: &str| -> bool {
         if cls == 3 {
-            other == ch
+            other == clicked
         } else {
-            char_class(other) == cls
+            grapheme_class(other) == cls
         }
     };
     let mut start = at;
-    while start > 0 {
-        let (prev, c) = text[..start].char_indices().next_back().unwrap();
-        if !matches_run(c) {
+    for cluster in text[..at].graphemes(true).rev() {
+        if !matches_run(cluster) {
             break;
         }
-        start = prev;
+        start -= cluster.len();
     }
-    let mut end = at + ch.len_utf8();
-    while end < text.len() {
-        let c = text[end..].chars().next().unwrap();
-        if !matches_run(c) {
+    let mut end = at + clicked.len();
+    for cluster in text[end..].graphemes(true) {
+        if !matches_run(cluster) {
             break;
         }
-        end += c.len_utf8();
+        end += cluster.len();
     }
     Some(start..end)
+}
+
+fn grapheme_class(cluster: &str) -> u8 {
+    char_class(cluster.chars().next().expect("nonempty grapheme"))
 }
 
 /// The caret position a word-wise move lands on: past the current run and
 /// any whitespace ahead, or before the run and whitespace behind.
 pub fn word_edge(text: &str, at: usize, forward: bool) -> usize {
-    let mut end = at;
+    let mut end = grapheme_boundary(text, at, !forward);
     if forward {
-        let class = text[end..].chars().next().map(char_class);
-        if let Some(class) = class {
-            while end < text.len() {
-                let ch = text[end..].chars().next().unwrap();
-                if char_class(ch) != class {
-                    break;
-                }
-                end += ch.len_utf8();
-            }
-        }
-        while end < text.len() {
-            let ch = text[end..].chars().next().unwrap();
-            if char_class(ch) != 0 {
+        let mut run = None;
+        for cluster in text[end..].graphemes(true) {
+            let class = grapheme_class(cluster);
+            if class != 0 && run.is_some_and(|prev| prev != class) {
                 break;
             }
-            end += ch.len_utf8();
+            run = Some(class);
+            end += cluster.len();
         }
-        end
     } else {
-        while end > 0 {
-            let (start, ch) = text[..end].char_indices().next_back().unwrap();
-            if char_class(ch) != 0 {
+        let mut run = 0;
+        for cluster in text[..end].graphemes(true).rev() {
+            let class = grapheme_class(cluster);
+            if run != 0 && run != class {
                 break;
             }
-            end = start;
+            run = class;
+            end -= cluster.len();
         }
-        let class = text[..end].char_indices().next_back().map(|(_, ch)| ch);
-        if let Some(class) = class {
-            while end > 0 {
-                let (start, ch) = text[..end].char_indices().next_back().unwrap();
-                if char_class(ch) != char_class(class) {
-                    break;
-                }
-                end = start;
-            }
-        }
-        end
     }
+    end
 }
 
 /// Split off a line's ending; a table at end of file may have none.
@@ -1447,6 +1439,101 @@ fn splice_columns<T: Clone>(
 #[cfg(test)]
 mod word_selection_tests {
     use super::*;
+
+    #[test]
+    fn source_local_graphemes_match_full_unicode_segmentation() {
+        let text = "中文e\u{301}\r\n👩🏽‍💻🇨🇳🇯🇵🇰क्‍ष!";
+        let boundaries: Vec<_> = text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for at in text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+        {
+            let before = boundaries
+                .iter()
+                .copied()
+                .rev()
+                .find(|&i| i < at)
+                .unwrap_or(0);
+            let after = boundaries
+                .iter()
+                .copied()
+                .find(|&i| i > at)
+                .unwrap_or(text.len());
+            assert_eq!(adjacent_grapheme(text, at, false), before, "left at {at}");
+            assert_eq!(adjacent_grapheme(text, at, true), after, "right at {at}");
+        }
+    }
+
+    #[test]
+    fn source_large_prefix_caret_deletion_and_words_preserve_clusters() {
+        for size in [1 << 20, 4 << 20] {
+            let word = "cafe\u{301}";
+            let prefix = "x".repeat(size);
+            let text = format!("{prefix}\r\n中文 👩🏽‍💻{word}");
+            let mut editor = Editor::new(text.clone());
+            editor.set_source_mode(true);
+            editor.select(Selection::caret(text.len())).unwrap();
+            editor.horizontal(false, false);
+            assert_eq!(&text[editor.selection().head..], "e\u{301}");
+            editor.horizontal(true, true);
+            assert_eq!(&text[editor.selection().range()], "e\u{301}");
+            editor.horizontal(true, false);
+            editor.word_move(false, false);
+            let word_start = text.len() - word.len();
+            assert_eq!(editor.selection(), Selection::caret(word_start));
+            assert_eq!(&text[word_range_at(&text, text.len() - 1).unwrap()], word);
+            editor.delete(false);
+            assert_eq!(&editor.committed_text()[size..], "\r\n中文 cafe\u{301}");
+            editor.undo();
+            editor.select(Selection::caret(word_start)).unwrap();
+            editor.word_move(true, false);
+            assert_eq!(editor.selection(), Selection::caret(text.len()));
+            editor.delete_word(false);
+            assert_eq!(&editor.committed_text()[size..], "\r\n中文 👩🏽‍💻");
+            editor.select(Selection::caret(size + 2)).unwrap();
+            editor.delete_word(true);
+            assert_eq!(&editor.committed_text()[size..], "\r\n👩🏽‍💻");
+            editor.delete(true);
+            assert_eq!(&editor.committed_text()[size..], "\r\n");
+            editor.delete(false);
+            assert_eq!(editor.committed_text(), prefix);
+            assert!(editor.projection.get().is_none());
+        }
+    }
+
+    #[test]
+    fn empty_unclosed_fence_allows_enter_and_switching_views() {
+        for fence in ["~~~rust", "```", "```python", "~~~"] {
+            for eol in ["\n", "\r\n"] {
+                let mut editor = Editor::new(format!("{fence}{eol}"));
+                editor.set_source_mode(true);
+                editor
+                    .select(Selection::caret(editor.document.source().len()))
+                    .unwrap();
+                for _ in 0..2 {
+                    let code = &editor.projection().syntax.codes[0];
+                    assert!(code.closing.is_empty());
+                    assert_eq!(
+                        code.body,
+                        fence.len() + eol.len()..editor.document.source().len()
+                    );
+                    editor.enter().unwrap();
+                }
+                editor.set_source_mode(false);
+                assert_eq!(editor.projection().text(), "\n\n");
+                editor.set_source_mode(true);
+                assert_eq!(
+                    editor.document.source(),
+                    format!("{fence}{}", eol.repeat(3))
+                );
+            }
+        }
+    }
 
     #[test]
     fn source_line_edges_and_deletions_preserve_whole_terminators() {

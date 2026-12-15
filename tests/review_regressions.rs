@@ -11,7 +11,7 @@ use marktype::export::{
 use marktype::prose_engine::ProseEngine;
 use marktype::search::SearchOptions;
 use marktype::session::{
-    OrderedSessionWriter, RecoveryDoc, RecoveryJournal, load_recovery_journal,
+    MAX_RECOVERY_BYTES, OrderedSessionWriter, RecoveryDoc, RecoveryJournal, load_recovery_journal,
 };
 use marktype::storage::{
     MAX_DOC_BYTES, read_markdown_file, save_markdown_guarded, write_atomic_file,
@@ -41,19 +41,63 @@ fn editing_an_ordered_task_keeps_both_checkbox_states() {
 }
 
 #[test]
-fn recovery_refuses_to_save_partial_drafts() {
+fn several_large_drafts_do_not_block_backups_of_a_small_note() {
     let temp = tempfile::tempdir().unwrap();
     let writer = OrderedSessionWriter::new(temp.path().to_owned());
-    let journal = RecoveryJournal {
+    let mut journal = RecoveryJournal {
         generation: 1,
         docs: (0..3)
             .map(|id| RecoveryDoc {
                 id,
-                content: "a".repeat(22 * 1024 * 1024),
+                content: ["a", "b", "c"][id].repeat(22 * 1024 * 1024),
                 dirty: true,
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
+    };
+    journal.docs.push(RecoveryDoc {
+        id: 3,
+        content: "草稿".into(),
+        dirty: true,
+        ..Default::default()
+    });
+    assert!(writer.write_if_newer(journal).unwrap());
+    drop(writer);
+    let writer = OrderedSessionWriter::new(temp.path().to_owned());
+    let mut warnings = Vec::new();
+    let mut journal = writer.restore(&mut warnings).unwrap().unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(journal.docs[3].content, "草稿");
+    journal.generation += 1;
+    journal.docs[3].content.push_str("继续");
+    assert!(writer.write_if_newer(journal).unwrap());
+    let saved = load_recovery_journal(temp.path()).unwrap().unwrap();
+    assert_eq!(saved.docs.len(), 4);
+    assert_eq!(saved.docs[3].content, "草稿继续");
+    for (id, ch) in ["a", "b", "c"].iter().enumerate() {
+        assert_eq!(saved.docs[id].content, ch.repeat(22 * 1024 * 1024));
+    }
+}
+
+#[test]
+fn recovery_rejects_an_oversized_document_as_one_atomic_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let writer = OrderedSessionWriter::new(temp.path().to_owned());
+    let journal = RecoveryJournal {
+        generation: 1,
+        docs: vec![
+            RecoveryDoc {
+                content: "keep".into(),
+                dirty: true,
+                ..Default::default()
+            },
+            RecoveryDoc {
+                content: "a".repeat(MAX_RECOVERY_BYTES + 1),
+                dirty: true,
+                ..Default::default()
+            },
+        ],
         ..Default::default()
     };
     assert!(writer.write_if_newer(journal).is_err());

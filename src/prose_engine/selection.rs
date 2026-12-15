@@ -1,11 +1,13 @@
 //! Selection management, caret navigation, slash triggers, and visual search/replace.
 
 use super::ProseEngine;
+use crate::preferences::LineEndingPref;
 use crate::rich_editor::{
     model::{Node, utf16_len},
     state::{AllSelection, Selection, TextSelection, TransactionOrigin},
     tables::{CellSelection, cell_around},
 };
+use crate::search::ReplacementTooLarge;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Map successive non-overlapping byte matches without rescanning text.
@@ -136,17 +138,22 @@ impl ProseEngine {
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Input);
         for (lo, hi) in ranges.into_iter().rev() {
-            let _ = tr.delete(lo, hi);
+            if tr.delete(lo, hi).is_err() {
+                return false;
+            }
         }
-        let caret = from.min(tr.doc().content().size());
+        let mut caret = from.min(tr.doc().content().size());
         if let Some(text) = insert
             && !text.is_empty()
         {
-            let _ = tr.insert_text(text, Some(caret), Some(caret));
-        } else {
-            let collapsed = TextSelection::create(tr.doc(), caret, None);
-            tr.set_selection(collapsed);
+            let before = tr.steps.len();
+            tr.insert_text(text, Some(caret), Some(caret));
+            if tr.steps.len() == before {
+                return false;
+            }
+            caret += utf16_len(text);
         }
+        tr.set_selection(TextSelection::create(tr.doc(), caret, None));
         self.apply(tr)
     }
 
@@ -549,6 +556,17 @@ impl ProseEngine {
         query: &str,
         sel_scope: Option<std::ops::Range<usize>>,
     ) -> Result<Vec<std::ops::Range<usize>>, String> {
+        Self::find_in_doc(self.doc(), opts, scoped, query, sel_scope, || false)
+    }
+
+    pub(crate) fn find_in_doc(
+        doc: &Node,
+        opts: &crate::search::SearchOptions,
+        scoped: bool,
+        query: &str,
+        sel_scope: Option<std::ops::Range<usize>>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<std::ops::Range<usize>>, String> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
@@ -558,9 +576,15 @@ impl ProseEngine {
         let re = crate::search::compile_pattern(query, opts.clone())?;
 
         let mut results = Vec::new();
-        self.for_each_visual_text(sel_scope.as_ref(), &mut |text, start| {
+        Self::walk_visual_text(doc, sel_scope.as_ref(), &mut |text, start| {
+            if cancelled() {
+                return;
+            }
             let mut offsets = visual_offsets(text, start);
             for m in re.find_iter(text).filter(|m| !m.is_empty()) {
+                if cancelled() {
+                    break;
+                }
                 let range = offsets(m);
                 if sel_scope
                     .as_ref()
@@ -581,27 +605,66 @@ impl ProseEngine {
         ranges: &[std::ops::Range<usize>],
         replacement: &str,
     ) -> Option<Vec<String>> {
-        let mut expanded = Vec::with_capacity(ranges.len());
+        self.try_expand_visual_matches(re, ranges, replacement)
+            .ok()
+            .flatten()
+    }
+
+    fn try_expand_visual_matches(
+        &self,
+        re: &regex::Regex,
+        ranges: &[std::ops::Range<usize>],
+        replacement: &str,
+    ) -> Result<Option<Vec<String>>, ReplacementTooLarge> {
+        let mut expanded = Vec::new();
+        let mut remaining = crate::storage::MAX_DOC_BYTES as usize;
+        let mut overflow = false;
         let scope = ranges
             .first()
             .zip(ranges.last())
             .map(|(first, last)| first.start..last.end);
         self.for_each_visual_text(scope.as_ref(), &mut |text, start| {
+            if overflow {
+                return;
+            }
             let mut offsets = visual_offsets(text, start);
             for captures in re.captures_iter(text) {
                 let m = captures.get(0).expect("full regex match");
                 if !m.is_empty() && ranges.get(expanded.len()) == Some(&offsets(m)) {
                     let mut value = String::new();
-                    captures.expand(replacement, &mut value);
+                    if crate::search::append_captures(
+                        re,
+                        &captures,
+                        replacement,
+                        &mut value,
+                        remaining,
+                    )
+                    .is_err()
+                    {
+                        overflow = true;
+                        return;
+                    }
+                    remaining -= value.len();
                     expanded.push(value);
                 }
             }
         });
-        (expanded.len() == ranges.len()).then_some(expanded)
+        if overflow {
+            return Err(ReplacementTooLarge);
+        }
+        Ok((expanded.len() == ranges.len()).then_some(expanded))
     }
 
     pub(crate) fn for_each_visual_text(
         &self,
+        scope: Option<&std::ops::Range<usize>>,
+        scan: &mut dyn FnMut(&str, usize),
+    ) {
+        Self::walk_visual_text(self.doc(), scope, scan);
+    }
+
+    fn walk_visual_text(
+        doc: &Node,
         scope: Option<&std::ops::Range<usize>>,
         scan: &mut dyn FnMut(&str, usize),
     ) {
@@ -658,7 +721,7 @@ impl ProseEngine {
                 pos = end;
             }
         }
-        walk(self.doc(), 0, scope, &mut String::new(), scan);
+        walk(doc, 0, scope, &mut String::new(), scan);
     }
 
     /// Atomically replace one or more ProseMirror UTF-16 ranges with `replacement` in ONE
@@ -668,7 +731,8 @@ impl ProseEngine {
         ranges: &[std::ops::Range<usize>],
         replacement: &str,
     ) -> bool {
-        self.replace_visual_matches_with(ranges, |_| replacement)
+        self.try_replace_visual_matches(ranges, replacement, None, LineEndingPref::Preserve)
+            .unwrap_or(false)
     }
 
     /// Apply all expanded regex replacements in document order as one undo step.
@@ -678,43 +742,116 @@ impl ProseEngine {
         replacements: &[String],
     ) -> bool {
         ranges.len() == replacements.len()
-            && self.replace_visual_matches_with(ranges, |i| replacements[i].as_str())
+            && self
+                .replace_visual_matches_with(
+                    ranges,
+                    |i| replacements[i].as_str(),
+                    LineEndingPref::Preserve,
+                )
+                .unwrap_or(false)
+    }
+
+    pub fn try_replace_visual_matches(
+        &mut self,
+        ranges: &[std::ops::Range<usize>],
+        replacement: &str,
+        regex: Option<&regex::Regex>,
+        ending: LineEndingPref,
+    ) -> Result<bool, ReplacementTooLarge> {
+        if let Some(re) = regex {
+            let Some(expanded) = self.try_expand_visual_matches(re, ranges, replacement)? else {
+                return Ok(false);
+            };
+            self.replace_visual_matches_with(ranges, |i| &expanded[i], ending)
+        } else {
+            self.replace_visual_matches_with(ranges, |_| replacement, ending)
+        }
     }
 
     fn replace_visual_matches_with<'a>(
         &mut self,
         ranges: &[std::ops::Range<usize>],
         replacement: impl Fn(usize) -> &'a str,
-    ) -> bool {
+        ending: LineEndingPref,
+    ) -> Result<bool, ReplacementTooLarge> {
         let Some(first) = ranges.first() else {
-            return false;
+            return Ok(false);
         };
-        self.cancel_preedit();
+        let mut budget = crate::storage::MAX_DOC_BYTES as usize;
+        for i in 0..ranges.len() {
+            budget = budget
+                .checked_sub(replacement(i).len())
+                .ok_or(ReplacementTooLarge)?;
+        }
+        // Cancelling composition changes document positions. Never apply
+        // preedit ranges to the restored document.
+        if self.preedit().is_some() {
+            return Ok(false);
+        }
         let doc_size = self.doc().content().size();
         if ranges.iter().any(|r| r.is_empty() || r.end > doc_size)
             || ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
         {
-            return false;
+            return Ok(false);
         }
         self.close_history();
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Paste);
         for (i, range) in ranges.iter().enumerate().rev() {
+            let (Ok(start), Ok(end)) = (tr.doc().resolve(range.start), tr.doc().resolve(range.end))
+            else {
+                return Ok(false);
+            };
+            if !start.same_parent(&end) || !start.parent().is_textblock() {
+                return Ok(false);
+            }
+            // Ordinary typing drops non-inclusive marks at their right edge.
+            // A replacement instead inherits a link covering the entire match,
+            // including the last character, never a link from the next run.
+            let first = start.index(start.depth);
+            let mut marks = start.parent().child(first).marks().to_vec();
+            marks.retain(|mark| {
+                mark.ty.spec().inclusive
+                    || (first + 1..end.index_after(end.depth))
+                        .all(|j| mark.is_in_set(start.parent().child(j).marks()))
+            });
+            // A shortcut or collapsed reference depends on the label. Spell
+            // out its original reference before changing any part of the label.
+            if let Some(link) = marks.iter_mut().find(|mark| mark.ty.name() == "link")
+                && matches!(
+                    link.attrs
+                        .get("referenceKind")
+                        .and_then(serde_json::Value::as_str),
+                    Some("shortcut" | "collapsed")
+                )
+                && let Some((_, from, to)) =
+                    crate::rich_editor::extensions::link::link_at(tr.doc(), range.start, &link.ty)
+            {
+                link.attrs.insert("referenceKind".into(), "full".into());
+                if tr.add_mark(from, to, link.clone()).is_err() {
+                    return Ok(false);
+                }
+            }
+            tr.set_stored_marks(Some(marks));
             let before = tr.steps.len();
             tr.insert_text(replacement(i), Some(range.start), Some(range.end));
             if tr.steps.len() == before {
-                return false;
+                return Ok(false);
             }
         }
         let end = first.start + utf16_len(replacement(0));
         if let Ok(r) = tr.doc().resolve(end.min(tr.doc().content().size())) {
             tr.set_selection(Selection::near(&r, -1));
         }
+        // Escapes, links and block delimiters contribute to the actual file
+        // size. Validate the staged document before committing history.
+        let (candidate, _) = self.write_markdown_for(tr.doc());
+        crate::search::check_saved_size(&candidate, ending)?;
         let ok = self.apply(tr);
         if ok {
             self.close_history();
         }
-        ok
+        Ok(ok)
     }
 }
 

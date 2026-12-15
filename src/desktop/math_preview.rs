@@ -1767,7 +1767,8 @@ pub(super) fn render_math_block_preview(
         .items_start()
         .gap(px(10.));
 
-    let is_card_selected = writer.selected_image == Some(node_pos);
+    let target = writer.card_target(node_pos);
+    let is_card_selected = writer.selected_card == Some(target);
     let is_card_select_all = is_card_selected && writer.block_select_all_armed;
     let selected = writer.prose.is_block_selected(node_pos) || is_card_select_all;
     if lines.is_empty() {
@@ -1829,13 +1830,13 @@ pub(super) fn render_math_block_preview(
                         ));
                     }
                 } else if (is_empty_math || ev.click_count >= 2) && s.prose.focus_block(node_pos) {
-                    s.selected_image = None;
+                    s.selected_card = None;
                     s.block_select_all_armed = false;
                     s.caret_placed = true;
                     s.changed(w, c);
                     s.focus(w, c);
                 } else {
-                    s.selected_image = Some(node_pos);
+                    s.selected_card = Some(target);
                     s.block_select_all_armed = false;
                     s.prose_overlay_dirty = true;
                     s.focus(w, c);

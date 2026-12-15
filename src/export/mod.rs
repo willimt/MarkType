@@ -11,6 +11,71 @@ pub mod typst;
 pub type HighlightHook<'a> = &'a dyn Fn(&str, &str) -> String;
 pub type MermaidHook<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// Number every Mermaid diagram, including ones that rendered successfully.
+/// Count lines only as far as required for each diagnostic, in source order.
+struct MermaidRenderer<'a> {
+    source: &'a str,
+    hook: Option<MermaidHook<'a>>,
+    english: bool,
+    index: usize,
+    line: usize,
+    offset: usize,
+}
+
+impl<'a> MermaidRenderer<'a> {
+    fn new(source: &'a str, hook: Option<MermaidHook<'a>>, english: bool) -> Self {
+        Self {
+            source,
+            hook,
+            english,
+            index: 0,
+            line: 1,
+            offset: 0,
+        }
+    }
+
+    /// HTML keeps the SVG inline. Typst needs a successfully written asset.
+    /// Either failure must be reported before falling back to a code block.
+    fn render(
+        &mut self,
+        code: &str,
+        start: usize,
+        output: impl FnOnce(String) -> std::io::Result<String>,
+    ) -> Result<String, String> {
+        self.index += 1;
+        let reason = if let Some(render) = self.hook {
+            if let Some(svg) = render(code).filter(|svg| !svg.trim().is_empty()) {
+                match output(svg) {
+                    Ok(result) => return Ok(result),
+                    Err(err) if self.english => format!("could not write the SVG ({err})"),
+                    Err(err) => format!("无法写入 SVG（{err}）"),
+                }
+            } else if self.english {
+                "the renderer returned no SVG".to_owned()
+            } else {
+                "渲染器未生成 SVG".to_owned()
+            }
+        } else if self.english {
+            "the renderer is unavailable".to_owned()
+        } else {
+            "渲染器不可用".to_owned()
+        };
+        self.line += self.source[self.offset..start].matches('\n').count();
+        self.offset = start;
+        Err(if self.english {
+            format!(
+                "Mermaid diagram {} (line {}) was exported as source because {reason}.",
+                self.index, self.line
+            )
+        } else {
+            format!(
+                "第 {} 个 Mermaid 图表（第 {} 行）因{reason}，已保留源码。",
+                self.index, self.line
+            )
+        })
+    }
+}
+
 /// Both output formats need the optional radical degree *before* reading the
 /// radicand. Keep the original slice so the usual math converter handles it.
 fn root_degree<'a>(chars: &'a [char], pos: &mut usize) -> Option<&'a [char]> {
@@ -172,6 +237,38 @@ pub fn hex_color(rgb: u32) -> String {
     format!("#{:06X}", rgb & 0x00FF_FFFF)
 }
 
+/// Encode a slash-separated local path for a Markdown destination, once.
+pub fn encode_url_path(raw: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if !ch.is_ascii() || ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_' | '.' | '~')
+        {
+            out.push(ch);
+        } else {
+            write!(out, "%{:02X}", ch as u8).unwrap();
+        }
+    }
+    out
+}
+
+/// Split URL delimiters before decoding so an encoded '#' remains a filename character.
+pub fn decode_image_path(url: &str) -> String {
+    let raw = url.trim().split('?').next().unwrap_or_default();
+    let path = raw.split('#').next().unwrap_or_default();
+    // Earlier versions wrote literal '#' in asset directories. Only recover
+    // such links when the final component matches a generated image name.
+    if raw != path
+        && let Some((dir, file)) = raw.rsplit_once('/')
+        && dir.contains('#')
+        && let Some(name) = file.split('#').next()
+        && crate::storage::is_managed_image_name(name)
+    {
+        return percent_decode_path(&format!("{dir}/{name}"));
+    }
+    percent_decode_path(path)
+}
+
 /// Percent-decode UTF-8 `%XX` sequences in a Markdown asset URL while preserving invalid escapes.
 pub fn percent_decode_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
@@ -216,8 +313,7 @@ pub fn resolve_confined_local_image(raw_url: &str, base_dir: Option<&Path>) -> O
     {
         return None;
     }
-    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let decoded = percent_decode_path(clean);
+    let decoded = decode_image_path(trimmed);
     let rel_path = Path::new(&decoded);
     if rel_path.is_absolute() {
         return None;

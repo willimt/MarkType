@@ -35,7 +35,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
     let sel = writer.prose.selection();
     let active = !sel.empty()
         && !writer.suppress_bubble
-        && writer.selected_image.is_none()
+        && writer.selected_card_pos().is_none()
         && !writer.dragging
         && writer.slash.is_none()
         && writer.prose.preedit().is_none();
@@ -645,7 +645,7 @@ pub(in crate::desktop) fn render_prose_link_popover(
     if !sel.empty()
         || writer.dragging
         || writer.slash.is_some()
-        || writer.selected_image.is_some()
+        || writer.selected_card_pos().is_some()
         || writer.prose.preedit().is_some()
         || writer.link_popover_dismissed_at == Some(sel.from())
     {

@@ -29,7 +29,7 @@
   },
 )
 
-#set text(font: F-SANS, size: 10pt, fill: C-INK, lang: "zh")
+#set text(font: F-SANS, size: 10pt, fill: C-INK, lang: "{{DOC_LANG}}")
 #set par(leading: 0.72em, spacing: 0.8em, justify: false)
 #set heading(numbering: none)
 
@@ -67,11 +67,11 @@
 
 #let callout(kind: "note", body) = {
   let palette = (
-    note: (rgb("#3A6B68"), rgb("#EFF4F3"), "要点"),
-    tip: (rgb("#4A7556"), rgb("#EFF4F0"), "建议"),
-    important: (rgb("#486284"), rgb("#EFF2F6"), "关键"),
-    warning: (rgb("#A6752A"), rgb("#F7F3EA"), "提醒"),
-    caution: (rgb("#A84B42"), rgb("#F7EEED"), "风险"),
+    note: (rgb("#3A6B68"), rgb("#EFF4F3"), "{{NOTE_LABEL}}"),
+    tip: (rgb("#4A7556"), rgb("#EFF4F0"), "{{TIP_LABEL}}"),
+    important: (rgb("#486284"), rgb("#EFF2F6"), "{{IMPORTANT_LABEL}}"),
+    warning: (rgb("#A6752A"), rgb("#F7F3EA"), "{{WARNING_LABEL}}"),
+    caution: (rgb("#A84B42"), rgb("#F7EEED"), "{{CAUTION_LABEL}}"),
   )
   let (accent, bg, label) = palette.at(kind, default: palette.at("note"))
   block(
@@ -112,7 +112,7 @@
 ]
 
 #if show-toc [
-  #outline(title: [目录], depth: toc-depth, indent: auto)
+  #outline(title: [{{TOC_TITLE}}], depth: toc-depth, indent: auto)
   #v(8pt)
 ]
 

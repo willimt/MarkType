@@ -13,7 +13,7 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_image = None;
+        self.selected_card = None;
         self.caret_placed = true;
         self.caret_downstream = true;
         if self.uses_prose_canvas() {
@@ -34,7 +34,7 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_image = None;
+        self.selected_card = None;
         if self.table_picker {
             let (rows, cols) = self.slash_table_dims;
             self.insert_slash_table(rows, cols, window, cx);
@@ -222,7 +222,7 @@ impl Writer {
     ) {
         cx.stop_propagation();
         self.scroll_anim = None;
-        self.selected_image = None;
+        self.selected_card = None;
         self.table_picker = false;
         if self.uses_prose_canvas() {
             self.prose.cancel_preedit();
@@ -353,8 +353,8 @@ impl Writer {
             head: index,
         };
         if event.click_count == 2 {
-            let text = self.editor.text();
-            if let Some(range) = crate::mv_core::editing::word_range_at(&text, index) {
+            let text = self.editor.committed_text();
+            if let Some(range) = crate::mv_core::editing::word_range_at(text, index) {
                 next = Selection {
                     anchor: range.start,
                     head: range.end,

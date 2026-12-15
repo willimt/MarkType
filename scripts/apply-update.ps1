@@ -39,7 +39,8 @@ try {
     }
 
     if ($Mode -eq 'installer') {
-        $p = Start-Process -FilePath $SourcePath -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -WindowStyle Hidden -Wait -PassThru
+        $installDir = [System.IO.Path]::GetDirectoryName($TargetExe)
+        $p = Start-Process -FilePath $SourcePath -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/DIR="' + $installDir + '"') -WindowStyle Hidden -Wait -PassThru
         if ($p.ExitCode -ne 0) { throw "Installer exited with $($p.ExitCode)." }
         Start-Process -FilePath $TargetExe
     } else {

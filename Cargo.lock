@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "marktype"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4144,6 +4144,7 @@ dependencies = [
  "mermaid-rs-renderer",
  "pulldown-cmark",
  "regex",
+ "regex-automata",
  "rust-i18n",
  "serde",
  "serde_json",
@@ -4158,7 +4159,7 @@ dependencies = [
 
 [[package]]
 name = "marktype-win"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "image",
  "serde",

@@ -113,7 +113,7 @@ impl Writer {
         if self.read_only {
             return;
         }
-        if let Some(img_pos) = self.selected_image.take() {
+        if let Some(img_pos) = self.take_selected_card() {
             if self.is_prose_mode() && self.prose.delete_block_at(img_pos) {
                 self.after_prose_edit(window, cx);
             } else {
@@ -157,7 +157,7 @@ impl Writer {
         if self.read_only {
             return;
         }
-        if let Some(img_pos) = self.selected_image.take() {
+        if let Some(img_pos) = self.take_selected_card() {
             if self.is_prose_mode() && self.prose.delete_block_at(img_pos) {
                 self.after_prose_edit(window, cx);
             } else {
@@ -381,6 +381,7 @@ impl Writer {
     }
     pub fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.read_only {
+            self.selected_card = None;
             if self.is_prose_mode() {
                 let changed = if redo {
                     self.prose.redo()
@@ -455,7 +456,7 @@ impl Writer {
     }
     pub(in crate::desktop) fn has_selection(&self) -> bool {
         if self.uses_prose_canvas() {
-            self.selected_image.is_some() || !self.prose.selection().empty()
+            self.selected_card_pos().is_some() || !self.prose.selection().empty()
         } else {
             !self.editor.document.selection().range().is_empty()
         }
@@ -482,7 +483,7 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_image = None;
+        self.selected_card = None;
         if self.uses_prose_canvas() {
             self.prose.select_all();
             self.prose_overlay_dirty = true;
@@ -509,7 +510,7 @@ impl Writer {
             return;
         }
         if self.is_prose_mode() {
-            let ok = if let Some(img_pos) = self.selected_image.take() {
+            let ok = if let Some(img_pos) = self.take_selected_card() {
                 self.prose.insert_paragraph_before_block(img_pos)
             } else {
                 self.prose.insert_paragraph_before_active()
@@ -538,7 +539,7 @@ impl Writer {
             return;
         }
         if self.is_prose_mode() {
-            let ok = if let Some(img_pos) = self.selected_image.take() {
+            let ok = if let Some(img_pos) = self.take_selected_card() {
                 self.prose.continue_after_block(img_pos)
             } else {
                 self.prose.insert_paragraph_after_active()
@@ -668,11 +669,11 @@ impl Writer {
 
     pub(super) fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.uses_prose_canvas() {
-            if let Some(img_pos) = self.selected_image {
+            if let Some(img_pos) = self.selected_card_pos() {
                 if let Some(md) = self.prose.block_markdown_at(img_pos) {
                     cx.write_to_clipboard(ClipboardItem::new_string(md));
                     if cut && !self.read_only {
-                        self.selected_image = None;
+                        self.selected_card = None;
                         if self.prose.delete_block_at(img_pos) {
                             self.after_prose_edit(window, cx);
                         }
@@ -729,7 +730,7 @@ impl Writer {
         if self.read_only {
             return;
         }
-        if let Some(img_pos) = self.selected_image.take() {
+        if let Some(img_pos) = self.take_selected_card() {
             if self.is_prose_mode() && self.prose.continue_after_block(img_pos) {
                 self.after_prose_edit(window, cx);
             } else {

@@ -624,6 +624,9 @@ impl<'a> Reader<'a> {
             mdast::Node::Yaml(y) => {
                 out.push(self.raw_block("frontmatter", "yaml", &y.value)?);
             }
+            mdast::Node::Toml(t) => {
+                out.push(self.raw_block("frontmatter", "toml", &t.value)?);
+            }
             mdast::Node::Math(m) => {
                 out.push(self.raw_block("math", "latex", &m.value)?);
             }
@@ -964,91 +967,56 @@ fn is_html_table(html: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case("<table"))
 }
 
-fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let needle = format!("{name}=");
-    let mut pos = 0;
-    while let Some(idx) = lower[pos..].find(&needle) {
-        let abs = pos + idx;
-        let boundary_ok =
-            abs == 0 || bytes[abs - 1].is_ascii_whitespace() || bytes[abs - 1] == b'<';
-        pos = abs + needle.len();
-        if !boundary_ok {
-            continue;
-        }
-        let rest = tag.get(pos..)?.trim_start();
-        let (val, _) = if let Some(after_q) = rest.strip_prefix('"') {
-            after_q.split_once('"')?
-        } else if let Some(after_q) = rest.strip_prefix('\'') {
-            after_q.split_once('\'')?
-        } else {
-            let end = rest
-                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-                .unwrap_or(rest.len());
-            (&rest[..end], "")
-        };
-        return Some(
-            val.replace("&quot;", "\"")
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">"),
-        );
-    }
-    None
-}
-
-/// Parse standard GitHub / MarkText / Typora HTML image blocks such as
-/// `<p align="center"><img src="..." alt="..." width="480" /></p>` or `<img src="..." />`.
+/// Recognize only an image or a single p/div containing just the image.
+/// Mixed HTML must stay a raw block so resizing cannot discard its siblings.
 pub(crate) fn parse_html_image(html: &str) -> Option<Attrs> {
+    use crate::rich_editor::model::{DomElement, DomNode};
+
+    fn single_element(parent: &DomElement) -> Option<&DomElement> {
+        let mut children = parent
+            .children()
+            .iter()
+            .filter(|node| !matches!(node, DomNode::Text(s) if s.trim_ascii().is_empty()));
+        let element = children.next()?.as_element()?;
+        children.next().is_none().then_some(element)
+    }
+
     let trimmed = html.trim();
     let lower = trimmed.to_ascii_lowercase();
-    let img_start = lower.find("<img")?;
-    let img_end_rel = lower[img_start..].find('>')?;
-    let img_tag = &trimmed[img_start..=img_start + img_end_rel];
-
-    // Only accept pure standalone image wrappers (no arbitrary extra text)
-    let before = trimmed[..img_start].trim();
-    let after = trimmed[img_start + img_end_rel + 1..].trim();
-    let mut align: Option<String> = None;
-    if !before.is_empty() || !after.is_empty() {
-        let before_l = before.to_ascii_lowercase();
-        let after_l = after.to_ascii_lowercase();
-        let valid_p = before_l.starts_with("<p") && before_l.ends_with('>') && after_l == "</p>";
-        let valid_div =
-            before_l.starts_with("<div") && before_l.ends_with('>') && after_l == "</div>";
-        if !valid_p && !valid_div {
-            return None;
-        }
-        if let Some(a) = extract_html_attr(before, "align") {
-            let al = a.trim().to_ascii_lowercase();
-            if matches!(al.as_str(), "left" | "center" | "right") {
-                align = Some(al);
-            }
-        }
-    }
-
-    let src = extract_html_attr(img_tag, "src")?;
-    if src.trim().is_empty() {
+    if !lower.contains("<img") || !lower.ends_with('>') {
         return None;
     }
-    let alt = extract_html_attr(img_tag, "alt").unwrap_or_default();
-    let title = extract_html_attr(img_tag, "title");
-    if align.is_none()
-        && let Some(a) = extract_html_attr(img_tag, "align")
-    {
-        let al = a.trim().to_ascii_lowercase();
-        if matches!(al.as_str(), "left" | "center" | "right") {
-            align = Some(al);
-        }
+    let body = super::html::read_body(trimmed);
+    let outer = single_element(&body)?;
+    let img = match outer.tag_name() {
+        "img" if lower.starts_with("<img") => outer,
+        "p" if lower.starts_with("<p") && lower.ends_with("</p>") => single_element(outer)?,
+        "div" if lower.starts_with("<div") && lower.ends_with("</div>") => single_element(outer)?,
+        _ => return None,
+    };
+    if img.tag_name() != "img" {
+        return None;
     }
-    let width = extract_html_attr(img_tag, "width")
+    let src = img.attr("src").filter(|s| !s.trim().is_empty())?;
+    let align = [outer, img]
+        .into_iter()
+        .filter_map(|element| element.attr("align"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .find(|s| matches!(s.as_str(), "left" | "center" | "right"));
+    let width = img
+        .attr("width")
         .and_then(|w| w.trim().trim_end_matches("px").parse::<u64>().ok());
 
     let mut attrs = Attrs::new();
-    attrs.insert("src".into(), Value::String(src));
-    attrs.insert("alt".into(), Value::String(alt));
-    attrs.insert("title".into(), title.map_or(Value::Null, Value::String));
+    attrs.insert("src".into(), Value::from(src));
+    attrs.insert(
+        "alt".into(),
+        Value::from(img.attr("alt").unwrap_or_default()),
+    );
+    attrs.insert(
+        "title".into(),
+        img.attr("title").map_or(Value::Null, Value::from),
+    );
     if let Some(w) = width {
         attrs.insert("width".into(), Value::from(w));
     }
@@ -1129,7 +1097,13 @@ impl Writer<'_> {
         {
             let text = node.text_content();
             match kind {
-                "frontmatter" => format!("---\n{text}\n---"),
+                "frontmatter" => {
+                    let fence = match node.attrs().get(&n.code_language).and_then(Value::as_str) {
+                        Some("toml") => "+++",
+                        _ => "---",
+                    };
+                    format!("{fence}\n{text}\n{fence}")
+                }
                 "math" => format!("$$\n{text}\n$$"),
                 _ => text,
             }

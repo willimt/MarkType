@@ -151,7 +151,9 @@ jobs:
           fi
 
           PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' "HEAD^" 2>/dev/null || true)"
-          if [[ -n "$PREV_TAG" ]]; then
+          if [[ -s "docs/releases/$TAG.md" ]]; then
+            CHANGES="$(cat "docs/releases/$TAG.md")"
+          elif [[ -n "$PREV_TAG" ]]; then
             CHANGES="$(git log --no-merges -n 30 --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD")"
           else
             CHANGES="$(git log --no-merges -n 20 --pretty=format:'- %s (%h)')"

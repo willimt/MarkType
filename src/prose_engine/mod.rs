@@ -198,6 +198,10 @@ impl ProseEngine {
             Some(saved) => saved.doc(),
             None => self.state.doc(),
         };
+        self.write_markdown_for(doc)
+    }
+
+    fn write_markdown_for(&self, doc: &Node) -> (String, Option<VerifiedBlock>) {
         if Self::is_doc_empty(doc) {
             return (String::new(), None);
         }
