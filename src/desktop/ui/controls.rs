@@ -70,6 +70,7 @@ pub(crate) struct UiKbd {
     keycap: bool,
     compact: bool,
     active: bool,
+    max_width: Option<f32>,
 }
 
 impl UiKbd {
@@ -80,6 +81,7 @@ impl UiKbd {
             keycap: false,
             compact: false,
             active: false,
+            max_width: None,
         }
     }
 
@@ -95,6 +97,11 @@ impl UiKbd {
 
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = Some(width);
         self
     }
 }
@@ -130,6 +137,9 @@ impl RenderOnce for UiKbd {
             return kbd.into_any_element();
         }
         div()
+            .when_some(self.max_width, |d, mw| {
+                d.max_w(px(mw)).flex_shrink_0().truncate()
+            })
             .px(px(if self.compact { 4.5 } else { 6.0 }))
             .py(px(if self.compact { 1.0 } else { 2.0 }))
             .rounded(px(4.0))

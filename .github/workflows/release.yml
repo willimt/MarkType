@@ -127,6 +127,11 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download Windows release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -145,11 +150,24 @@ jobs:
             RELEASE_FLAGS+=(--prerelease)
           fi
 
+          PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' "HEAD^" 2>/dev/null || true)"
+          if [[ -n "$PREV_TAG" ]]; then
+            CHANGES="$(git log --no-merges -n 30 --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD")"
+          else
+            CHANGES="$(git log --no-merges -n 20 --pretty=format:'- %s (%h)')"
+          fi
+          if [[ -z "$CHANGES" ]]; then
+            CHANGES="- Maintenance and build updates"
+          fi
+
           ZIP_SHA="$(tr -d '\r' < dist/MarkType-windows-x64.zip.sha256 | sed -e 's/[[:space:]]*$//')"
           EXE_SHA="$(tr -d '\r' < dist/MarkType-windows-x64-setup.exe.sha256 | sed -e 's/[[:space:]]*$//')"
 
           cat <<EOF > dist/release-notes.md
           ## MarkType $TAG (Windows x64)
+
+          ### What's Changed
+          $CHANGES
 
           ### Downloads
           - **Portable**: \`MarkType-windows-x64.zip\` — Extract and run \`marktype.exe\` (解压即用)

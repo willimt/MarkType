@@ -5,6 +5,7 @@ use crate::desktop::controls::IconButton;
 use crate::desktop::theme::{Palette, mix_rgb};
 use crate::desktop::ui::{PathCb, UiCb, UiTextField, UsizeCb, ui_icon};
 use crate::i18n::{UiLanguage, tr};
+use crate::preferences::same_workspace_path;
 use crate::storage::{FolderEntry, display_path};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
@@ -16,6 +17,7 @@ use gpui_kit::{
     Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled, WindowControlArea, div, px, rgb,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -37,6 +39,7 @@ pub(crate) struct SidebarProps<'a> {
     pub recent_paths: &'a [PathBuf],
     pub folder_root: Option<&'a Path>,
     pub entries: &'a [FolderEntry],
+    pub collapsed_folders: &'a HashSet<PathBuf>,
     pub active_file: Option<&'a Path>,
     pub filter_input: &'a Entity<InputState>,
     pub filter_text: &'a str,
@@ -65,6 +68,7 @@ pub(crate) struct SidebarCallbacks {
     pub on_refresh_folder: UiCb,
     pub on_new_file: UiCb,
     pub on_open_entry: PathCb,
+    pub on_toggle_subdir: PathCb,
 }
 
 pub(crate) fn render_sidebar(
@@ -80,6 +84,7 @@ pub(crate) fn render_sidebar(
         recent_paths,
         folder_root,
         entries,
+        collapsed_folders,
         active_file,
         filter_input,
         filter_text,
@@ -108,6 +113,7 @@ pub(crate) fn render_sidebar(
         on_refresh_folder,
         on_new_file,
         on_open_entry,
+        on_toggle_subdir,
     } = callbacks;
 
     let has_folder = folder_root.is_some();
@@ -524,63 +530,113 @@ pub(crate) fn render_sidebar(
     body = body.child(folder_hdr);
 
     if folder_expanded {
-        if let Some(_root) = folder_root {
-            let q = filter_text.trim().to_ascii_lowercase();
+        if let Some(root) = folder_root {
+            let q = filter_text.trim().to_lowercase().replace('\\', "/");
             body = body.child(
                 div()
                     .px(px(6.0))
                     .py(px(4.0))
                     .child(UiTextField::new(filter_input).small()),
             );
+            let mut collapsed_at_depth: Option<usize> = None;
             for (idx, entry) in entries.iter().enumerate() {
-                if !q.is_empty() && !entry.name.to_ascii_lowercase().contains(&q) {
-                    continue;
+                if !q.is_empty() {
+                    if entry.is_dir {
+                        continue;
+                    }
+                    let rel_match = entry.path.strip_prefix(root).ok().is_some_and(|rel| {
+                        rel.to_string_lossy()
+                            .replace('\\', "/")
+                            .to_lowercase()
+                            .contains(&q)
+                    });
+                    if !entry.name.to_lowercase().contains(&q) && !rel_match {
+                        continue;
+                    }
+                } else {
+                    if let Some(cd) = collapsed_at_depth {
+                        if entry.depth > cd {
+                            continue;
+                        }
+                        collapsed_at_depth = None;
+                    }
                 }
-                let is_active = active_file.is_some_and(|p| p == entry.path);
-                let indent = (entry.depth as f32) * 12.0;
+                let is_dir_collapsed = entry.is_dir
+                    && q.is_empty()
+                    && collapsed_folders
+                        .iter()
+                        .any(|p| same_workspace_path(p, &entry.path));
+                if is_dir_collapsed {
+                    collapsed_at_depth = Some(entry.depth);
+                }
+
+                let is_active = !entry.is_dir
+                    && active_file.is_some_and(|p| same_workspace_path(p, &entry.path));
+                let indent = if q.is_empty() {
+                    (entry.depth as f32) * 12.0
+                } else {
+                    0.0
+                };
                 let open_cb = on_open_entry.clone();
+                let toggle_cb = on_toggle_subdir.clone();
                 let p_clone = entry.path.clone();
                 let ic = if entry.is_dir {
-                    IconName::Folder
+                    if is_dir_collapsed {
+                        IconName::Folder
+                    } else {
+                        IconName::FolderOpen
+                    }
                 } else {
                     IconName::FileText
                 };
-                body = body.child(
-                    div()
-                        .id(("file-entry", idx))
-                        .pl(px(10.0 + indent))
-                        .pr(px(8.0))
-                        .py(px(5.5))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .when(!entry.is_dir, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.bg(Palette::hsla(palette.hover)))
-                                .on_click(move |_, w, cx| open_cb(p_clone.clone(), w, cx))
-                        })
-                        .when(is_active, |d| d.bg(rgb(palette.nav_selected_bg(true))))
-                        .child(ui_icon(
-                            ic,
-                            14.0,
-                            if is_active {
-                                palette.accent
-                            } else {
-                                palette.muted
-                            },
-                        ))
+                let mut row = div()
+                    .id(("file-entry", idx))
+                    .pl(px(10.0 + indent))
+                    .pr(px(8.0))
+                    .py(px(5.5))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(Palette::hsla(palette.hover)))
+                    .when(is_active, |d| d.bg(rgb(palette.nav_selected_bg(true))));
+                row = if entry.is_dir {
+                    row.on_click(move |_, w, cx| toggle_cb(p_clone.clone(), w, cx))
                         .child(
-                            div()
-                                .text_size(px(ui_font_size))
-                                .text_color(Palette::hsla(if entry.is_dir {
-                                    palette.muted
+                            div().flex_shrink_0().text_color(rgb(palette.muted)).child(
+                                icon(if is_dir_collapsed {
+                                    "chevron-right"
                                 } else {
-                                    palette.ink
-                                }))
-                                .truncate()
-                                .child(entry.name.clone()),
-                        ),
+                                    "chevron"
+                                })
+                                .with_size(px(11.0)),
+                            ),
+                        )
+                } else {
+                    row.on_click(move |_, w, cx| open_cb(p_clone.clone(), w, cx))
+                };
+                body = body.child(
+                    row.child(ui_icon(
+                        ic,
+                        14.0,
+                        if is_active {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(ui_font_size))
+                            .text_color(Palette::hsla(if entry.is_dir {
+                                palette.muted
+                            } else {
+                                palette.ink
+                            }))
+                            .truncate()
+                            .child(entry.name.clone()),
+                    ),
                 );
             }
         } else {

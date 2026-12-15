@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Format, Clippy & Workspace Tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust verification artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-win
+
+      - name: Run full verification gate
+        run: |
+          .\scripts\check.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

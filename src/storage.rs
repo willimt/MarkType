@@ -545,6 +545,7 @@ fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<FolderEntry>) {
         if out.len() >= MAX_TREE_ENTRIES {
             return;
         }
+        let dir_idx = out.len();
         out.push(FolderEntry {
             path: path.clone(),
             name,
@@ -552,6 +553,10 @@ fn scan_recursive(dir: &Path, depth: usize, out: &mut Vec<FolderEntry>) {
             is_dir: true,
         });
         scan_recursive(&path, depth + 1, out);
+        // Prune empty directories and folders without any editable files.
+        if out.len() == dir_idx + 1 {
+            out.pop();
+        }
     }
     for (path, name) in files {
         if out.len() >= MAX_TREE_ENTRIES {
@@ -723,6 +728,30 @@ mod tests {
         let entries = scan_workspace_folder(dir.path());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "a.md");
+    }
+
+    #[test]
+    fn bounded_folder_scan_prunes_empty_and_non_markdown_subdirs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("empty_dir")).unwrap();
+        fs::create_dir_all(dir.path().join("assets")).unwrap();
+        fs::write(dir.path().join("assets/logo.png"), [0u8, 1, 2]).unwrap();
+        fs::create_dir_all(dir.path().join("docs/nested")).unwrap();
+        fs::write(dir.path().join("docs/nested/guide.md"), "# Guide").unwrap();
+
+        let entries = scan_workspace_folder(dir.path());
+        let names: Vec<(&str, bool, usize)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.depth))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("docs", true, 0),
+                ("nested", true, 1),
+                ("guide.md", false, 2),
+            ]
+        );
     }
 
     #[test]

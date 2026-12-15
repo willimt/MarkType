@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "marktype"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4158,7 +4158,7 @@ dependencies = [
 
 [[package]]
 name = "marktype-win"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "serde",
