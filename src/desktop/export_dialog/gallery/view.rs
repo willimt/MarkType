@@ -26,6 +26,14 @@ fn description(t: &TemplateConfig, lang: UiLanguage) -> String {
     }
 }
 
+fn page_label(tpl: &TemplateConfig, cover: bool) -> &'static str {
+    match (cover, tpl.defaults.show_cover) {
+        (true, false) => "optional_cover",
+        (true, true) => "cover",
+        (false, _) => "body",
+    }
+}
+
 pub(crate) fn template_picker(
     state: &ExportDialogState,
     lang: UiLanguage,
@@ -59,7 +67,7 @@ pub(crate) fn template_picker(
                         .bg(Palette::hsla(p.accent_soft)),
                     ),
             )
-            .child(line(description(t, lang), p.muted, 12.5).truncate());
+            .child(line(description(t, lang), p.muted, 12.5).when(!t.builtin, |d| d.truncate()));
     } else {
         content = content.child(line(label(lang, "missing"), p.danger, 13.));
     }
@@ -178,8 +186,7 @@ impl Gallery {
                 .footer_action(v.back()),
             Pane::Create(draft) => draft.dialog(tpl, &v),
             Pane::Zoom { cover } => {
-                let mut dialog =
-                    v.modal("template-zoom", if *cover { "cover" } else { "body" }, 820.);
+                let mut dialog = v.modal("template-zoom", page_label(tpl, *cover), 820.);
                 if let Some(pair) = &self.sheets[self.index] {
                     let width = (f32::from(window.viewport_size().width) - 105.).clamp(100., 750.);
                     dialog = dialog.child(
@@ -194,7 +201,7 @@ impl Gallery {
                     .footer_action(v.back())
                     .footer_action(v.button(
                         "gallery-switch",
-                        if *cover { "body" } else { "cover" },
+                        page_label(tpl, !cover),
                         Zoom(!cover),
                     ))
                     .footer_action(
@@ -374,11 +381,7 @@ impl Gallery {
                                 .hover(move |s| s.border_color(Palette::hsla(p.accent)))
                                 .child(page_image(image.clone(), width)),
                         )
-                        .child(line(
-                            label(lang, if cover { "cover" } else { "body" }),
-                            p.ink,
-                            12.,
-                        ))
+                        .child(line(label(lang, page_label(tpl, cover)), p.ink, 12.))
                         .on_click(move |_, w, cx| cb(Zoom(cover), w, cx)),
                 );
             }

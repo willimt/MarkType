@@ -89,6 +89,7 @@ gallery:
   builtin: "内置"
   custom: "自定义"
   cover: "封面"
+  optional_cover: "可选封面"
   body: "正文"
   enlarge: "点击页面或按 ← → 放大"
   new: "基于此模板新建"

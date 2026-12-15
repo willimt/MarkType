@@ -46,6 +46,19 @@ pub(super) struct StyledSpan {
     pub(super) bg_override: Option<u32>,
 }
 
+/// At a soft wrap the start belongs to the next row, but the exclusive end
+/// belongs to the previous row. Only paint rows containing part of the pill.
+fn pill_endpoints(
+    shape: &WrappedLine,
+    bytes: &Range<usize>,
+    line_height: Pixels,
+) -> (Point<Pixels>, Point<Pixels>) {
+    (
+        caret_position_for_index(shape, bytes.start, line_height, true),
+        caret_position_for_index(shape, bytes.end, line_height, false),
+    )
+}
+
 /// Matches are sorted and disjoint. Clip them to a visible row and advance
 /// through the UTF-8 text once, even when every character is a match.
 fn row_search_hits<'a>(
@@ -159,6 +172,50 @@ impl TextBlockElement {
             }
         }
     }
+}
+
+#[::core::prelude::v1::test]
+fn inline_pills_stay_on_the_correct_side_of_a_soft_wrap() {
+    use std::sync::Arc;
+
+    // Ten-pixel glyphs leave 80px after "Press ", too little for the shortcut.
+    let split = 68;
+    let len = split + "Ctrl+Shift+M".len();
+    let mut line = WrappedLine::default();
+    let layout = Arc::<WrappedLineLayout>::get_mut(&mut line).unwrap();
+    layout.wrap_width = Some(px(760.));
+    layout.wrap_boundaries.push(WrapBoundary {
+        run_ix: 0,
+        glyph_ix: split,
+    });
+    layout.unwrapped_layout = Arc::new(LineLayout {
+        len,
+        width: px(len as f32 * 10.),
+        runs: vec![ShapedRun {
+            font_id: FontId(0),
+            glyphs: ShapedGlyphs::from_vec(
+                (0..len)
+                    .map(|index| ShapedGlyph {
+                        id: GlyphId(0),
+                        position: point(px(index as f32 * 10.), px(0.)),
+                        index,
+                        is_emoji: false,
+                    })
+                    .collect(),
+            ),
+        }],
+        ..Default::default()
+    });
+
+    let height = px(24.);
+    assert_eq!(
+        pill_endpoints(&line, &(split..len), height),
+        (point(px(0.), height), point(px(120.), height))
+    );
+    assert_eq!(
+        pill_endpoints(&line, &(0..split), height).1,
+        point(px(680.), px(0.))
+    );
 }
 
 #[::core::prelude::v1::test]
@@ -603,14 +660,7 @@ impl Element for TextBlockElement {
                 continue;
             }
             for (byte_r, kind) in &seg.pills {
-                let a = seg
-                    .shape
-                    .position_for_index(byte_r.start, self.line_height)
-                    .unwrap_or_default();
-                let b = seg
-                    .shape
-                    .position_for_index(byte_r.end, self.line_height)
-                    .unwrap_or_default();
+                let (a, b) = pill_endpoints(&seg.shape, byte_r, self.line_height);
                 let bg = match kind {
                     PillKind::Code => p.code_bg(self.dimmed),
                     PillKind::Highlight => p.highlight_bg_alpha(self.dimmed),

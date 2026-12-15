@@ -9,6 +9,10 @@
 #let C-INK = mt-color("#25221F")
 #let C-MUTED = mt-color("#6D6259")
 #let C-ACCENT = mt-color("#C85A32")
+#let C-INLINE = mt-color("#9A3B1B")
+#let C-TABLE-INK = mt-color("#713B26")
+#let C-TINT = mt-color("#F6EDE3")
+#let C-CARD = mt-color("#FAF1ED")
 #let C-LINK = mt-color("#A34020")
 #let C-RULE = if mt-print { mt-color("#D0D5DD") } else { mt-color("#E5DFD6") }
 #let C-CODE-BG = if mt-print { mt-color("#F6F7F9") } else { mt-color("#1B1917") }
@@ -108,7 +112,7 @@
 #show heading.where(level: 6): set text(size: 10pt, weight: "regular", fill: C-MUTED)
 
 #set raw(theme: MT-DARK-THEME) if not mt-print and not mt-mono
-#show raw.where(block: false): set text(font: F-MONO, size: 9.2pt, fill: if mt-mono { black } else { mt-color("#9A3B1B") })
+#show raw.where(block: false): set text(font: F-MONO, size: 9.2pt, fill: if mt-mono { black } else { C-INLINE })
 #show raw.where(block: false): it => mt-inline-code(it, if mt-print { mt-color("#F2F4F7") } else { mt-color("#EFEAE1") }, radius: 3pt)
 #show raw.where(block: true): it => block(
   width: 100%,
@@ -146,12 +150,12 @@
 
 #set table(
   stroke: (x, y) => if y == 0 { (top: 1pt + C-ACCENT, bottom: 0.5pt + C-RULE) } else { (bottom: 0.5pt + C-RULE) },
-  fill: (x, y) => if y == 0 { if mt-print { mt-color("#F5F5F5") } else { mt-color("#F6EDE3") } } else if not mt-print and calc.even(y) { mt-color("#F8F5EF") },
+  fill: (x, y) => if y == 0 { if mt-print { mt-color("#F5F5F5") } else { C-TINT } } else if not mt-print and calc.even(y) { mt-color("#F8F5EF") },
   inset: (x: if mt-paper == "a5" { 4pt } else { 8pt }, y: mt-density(7pt)),
 )
 #show table: set block(above: 1em, below: 1.05em)
 #show table: set text(size: 9.8pt)
-#let mt-table-head-style = (font: F-SANS, weight: "bold", fill: mt-color("#713B26"))
+#let mt-table-head-style = (font: F-SANS, weight: "bold", fill: C-TABLE-INK)
 #show table.cell.where(y: 0): set text(..mt-table-head-style)
 
 #show figure.caption: set text(font: F-SANS, size: 9pt, fill: C-MUTED)
@@ -167,7 +171,7 @@
   palette: (
     note: (mt-color("#4A6B8A"), mt-color("#F1F4F7")),
     tip: (mt-color("#467554"), mt-color("#F0F5F1")),
-    important: (C-LINK, mt-color("#FAF1ED")),
+    important: (C-LINK, C-CARD),
     warning: (mt-color("#8C5310"), mt-color("#FAF4E9")),
     caution: (mt-color("#AD3A32"), mt-color("#FAEEED")),
   ),

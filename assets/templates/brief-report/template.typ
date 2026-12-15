@@ -8,8 +8,10 @@
 #let C-CARD = mt-color("#EFF6F4")
 #let C-INK = mt-color("#182E30")
 #let C-MUTED = mt-color("#506463")
-#let C-RULE = mt-color("#CBDDD9")
+#let C-FAINT = mt-color("#CBDDD9")
 #let C-ACCENT = mt-color("#11665F")
+#let C-TINT = mt-color("#E1F1EB")
+#let C-PALE = mt-color("#F1F6F5")
 #let C-JADE = mt-color("#359E89")
 #let C-MINT = mt-color("#9FDAC5")
 
@@ -66,7 +68,7 @@
   footer: context {
     if mt-page-role() != "cover" and (mt-page-numbers == true or counter(page).final().first() > 1) {
       set text(font: F-SANS, size: 8.2pt, fill: C-MUTED)
-      block(width: 100%, stroke: (top: 0.5pt + C-RULE), inset: (top: 6pt),
+      block(width: 100%, stroke: (top: 0.5pt + C-FAINT), inset: (top: 6pt),
         grid(columns: (1fr, auto), column-gutter: 12pt,
           if mt-header == "auto" { mt-clamp-line(doc-title) }, mt-page-number()))
     }
@@ -101,8 +103,8 @@
   width: 100%,
   above: 0.85em,
   below: 0.9em,
-  fill: mt-color("#F1F6F5"),
-  stroke: 0.5pt + C-RULE,
+  fill: C-PALE,
+  stroke: 0.5pt + C-FAINT,
   inset: (x: 11pt, y: 9pt),
   radius: 3pt,
   breakable: true,
@@ -130,11 +132,11 @@
 )
 
 #set highlight(fill: mt-color("#FCE8A6"))
-#set line(stroke: 0.6pt + C-RULE)
+#set line(stroke: 0.6pt + C-FAINT)
 
 #set table(
-  stroke: (x, y) => (bottom: 0.5pt + C-RULE),
-  fill: (x, y) => if y == 0 { mt-color("#E1F1EB") },
+  stroke: (x, y) => (bottom: 0.5pt + C-FAINT),
+  fill: (x, y) => if y == 0 { C-TINT },
   inset: (x: if mt-paper == "a5" { 4pt } else { 8pt }, y: mt-density(6.2pt)),
 )
 #show table: set block(above: 0.85em, below: 0.9em)
@@ -143,7 +145,7 @@
 #show table.cell.where(y: 0): set text(..mt-table-head-style)
 
 #show figure.caption: set text(size: 8.8pt, fill: C-MUTED)
-#set footnote.entry(separator: line(length: 25%, stroke: 0.5pt + C-RULE), gap: 0.4em)
+#set footnote.entry(separator: line(length: 25%, stroke: 0.5pt + C-FAINT), gap: 0.4em)
 #show footnote.entry: set text(size: 8.3pt)
 
 #set outline.entry(fill: repeat[ #text(fill: C-MUTED.lighten(45%))[·] ])
@@ -178,7 +180,7 @@
       mt-balanced-title(text(size: 13pt, fill: C-ACCENT, doc-subtitle))
     }
   }
-  #let credits = block(width: 100%, inset: (top: 12pt), stroke: (top: 0.6pt + C-RULE),
+  #let credits = block(width: 100%, inset: (top: 12pt), stroke: (top: 0.6pt + C-FAINT),
     mt-imprint(text(weight: "semibold", doc-author), text(fill: C-MUTED, edition)))
   #mt-cover(head, title, canopy, credits, aspect: 0.4)
   #pagebreak(weak: true)

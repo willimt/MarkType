@@ -89,6 +89,7 @@ gallery:
   builtin: "Built-in"
   custom: "Custom"
   cover: "Cover"
+  optional_cover: "Optional cover"
   body: "Body"
   enlarge: "Click a page or use ← → to enlarge"
   new: "Make a copy"

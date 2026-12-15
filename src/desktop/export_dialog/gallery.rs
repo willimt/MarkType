@@ -206,8 +206,11 @@ fn recolor(source: &str, color: u32) -> String {
             && hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
             let value = match key {
-                "ACCENT" | "LINK" => Some(color),
-                "TITLE" => Some(mix_rgb(color, 0, 0.34)),
+                "ACCENT" | "LINK" | "INLINE" => Some(color),
+                "TITLE" | "TABLE-INK" | "TABLE-RULE" | "OUTLINE" => Some(mix_rgb(color, 0, 0.34)),
+                "WASH" | "FAINT" => Some(mix_rgb(color, 0xffffff, 0.79)),
+                "TINT" => Some(mix_rgb(color, 0xffffff, 0.91)),
+                "CARD" | "PALE" => Some(mix_rgb(color, 0xffffff, 0.95)),
                 "JADE" => Some(mix_rgb(color, 0xffffff, 0.25)),
                 "MINT" => Some(mix_rgb(color, 0xffffff, 0.62)),
                 _ => None,

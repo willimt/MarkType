@@ -6,7 +6,7 @@
   "descriptionEn": "A burgundy journal masthead, numbered sections and three-line tables. Opens with the title and authors.",
   "version": "1.0.0",
   "author": "MarkType",
-  "tags": ["学术论文", "分级编号", "三线表"],
+  "tags": ["分级编号", "三线表", "学术论文"],
   "tagsEn": ["Journal", "Numbering", "Three-line tables"],
   "entry": "template.typ",
   "defaults": {

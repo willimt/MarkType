@@ -6,7 +6,7 @@
   "descriptionEn": "Botanical cover art, moss-green headings and sans-serif text for field journals, travel logs and reading notes.",
   "version": "1.0.0",
   "author": "MarkType",
-  "tags": ["草木插画", "自然手记", "无衬线正文"],
+  "tags": ["草木插画", "无衬线正文", "自然手记"],
   "tagsEn": ["Botanical", "Journals", "Sans serif"],
   "entry": "template.typ",
   "defaults": {

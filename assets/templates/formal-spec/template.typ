@@ -8,8 +8,12 @@
 
 #let C-TITLE = mt-color("#142F50")
 #let C-ACCENT = mt-color("#2C5F8D")
+#let C-WASH = mt-color("#D3E1EF")
+#let C-PALE = mt-color("#F3F7FB")
+#let C-OUTLINE = mt-color("#354B65")
+#let C-CARD = mt-color("#F5F8FC")
 #let C-MUTED = mt-color("#506176")
-#let C-RULE = mt-color("#263F5B")
+#let C-TABLE-RULE = mt-color("#263F5B")
 #let C-FAINT = mt-color("#CED9E4")
 
 #let doc-title = "{{DOC_TITLE}}"
@@ -87,7 +91,7 @@
   width: 100%,
   above: 1em,
   below: 1.05em,
-  fill: mt-color("#F5F8FC"),
+  fill: C-CARD,
   stroke: (top: 0.6pt + C-FAINT, bottom: 0.6pt + C-FAINT),
   inset: (x: 12pt, y: 10pt),
   breakable: true,
@@ -122,16 +126,16 @@
 
 // Standard engineering three-line table (标准三线表), closing cleanly across page breaks.
 #set table(
-  stroke: (x, y) => if y == 0 { (top: 1.15pt + C-RULE, bottom: 0.65pt + C-RULE) },
+  stroke: (x, y) => if y == 0 { (top: 1.15pt + C-TABLE-RULE, bottom: 0.65pt + C-TABLE-RULE) },
   inset: (x: if mt-paper == "a5" { 4pt } else { 7pt }, y: mt-density(6.5pt)),
 )
 #show table: set text(size: if mt-paper == "a5" { 9.8pt } else { 10.5pt })
 #let mt-table-head-style = (font: F-HEI, weight: "bold", fill: C-TITLE)
 #show table.cell.where(y: 0): set text(..mt-table-head-style)
-#show table: block.with(above: 1.05em, below: 1.15em, stroke: (bottom: 1.2pt + C-RULE), breakable: true)
+#show table: block.with(above: 1.05em, below: 1.15em, stroke: (bottom: 1.2pt + C-TABLE-RULE), breakable: true)
 
 #show figure.caption: set text(font: F-HEI, size: 9.5pt, fill: C-MUTED)
-#set footnote.entry(separator: line(length: 30%, stroke: 0.5pt + C-RULE), gap: 0.5em)
+#set footnote.entry(separator: line(length: 30%, stroke: 0.5pt + C-TABLE-RULE), gap: 0.5em)
 #show footnote.entry: set text(size: 9pt)
 #show footnote.entry: set par(first-line-indent: 0em)
 #show list: set par(first-line-indent: 0em)
@@ -139,7 +143,7 @@
 #show terms: set par(first-line-indent: 0em)
 
 #set outline.entry(fill: repeat[ #text(fill: mt-color("#92A4B8"))[.] ])
-#show outline.entry: it => mt-outline-entry(it, F-HEI, C-TITLE, mt-color("#354B65"))
+#show outline.entry: it => mt-outline-entry(it, F-HEI, C-TITLE, C-OUTLINE)
 
 #let callout(kind: "note", body) = mt-callout-box(
   kind,
@@ -190,8 +194,8 @@
     for level in (2.5, 0, -2.5) {
       let blue = if level == 0 { C-TITLE } else { C-ACCENT }
       let wash = if mt-print { white } else if level == 0 {
-        mt-color("#D3E1EF")
-      } else { mt-color("#F3F7FB") }
+        C-WASH
+      } else { C-PALE }
       sheet(0, level, 5, wash, blue)
       for i in range(1, 5) {
         for s in (-1, 1) {

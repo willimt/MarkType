@@ -6,8 +6,8 @@
   "descriptionEn": "A teal geometric masthead and fine table rules for weekly reports and minutes. No separate cover by default.",
   "version": "1.2.0",
   "author": "MarkType",
-  "tags": ["黛青简报", "无封面", "会议纪要"],
-  "tagsEn": ["Slate Briefing", "No Cover", "Minutes"],
+  "tags": ["黛青题头", "连续排版", "会议纪要"],
+  "tagsEn": ["Teal", "Compact layout", "Minutes"],
   "entry": "template.typ",
   "defaults": {
     "showCover": false,
