@@ -5,7 +5,7 @@ use marktype::export::{
         TypstExportRequest,
         compiler::{compile_markdown_to_typst, latex_to_typst_math},
         default_metadata_for_doc, run_typst_export, run_typst_export_localized,
-        runner::{TypstAvailability, detect_typst},
+        runner::{TypstAvailability, compile_typst_to_pdf, detect_typst},
         templates::{apply_template, list_templates},
     },
 };
@@ -154,6 +154,83 @@ fn large_or_missing_images_are_reported_and_links_are_relative_to_the_output() {
     let result = export_to_html_with_report("![photo](small.svg)", linked, &out.join("index.html"));
     assert!(result.html.contains(r#"src="../my%20docs/small.svg""#));
     assert!(result.warnings.is_empty());
+}
+
+#[test]
+fn resizing_an_image_in_a_heading_keeps_the_title_anchor_and_image_in_both_formats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("图 样.svg"), DIAGRAM).unwrap();
+    // The visual editor writes an HTML image when a Markdown image is resized.
+    for image in [
+        r#"![**地图**|120](<图 样.svg>)"#,
+        r#"<img src="图%20样.svg" alt="地图" width="120" />"#,
+    ] {
+        let md = format!("# 记录 {image}\n\n[返回](#记录-地图)");
+        let html = export_to_html_with_report(&md, options(dir), &dir.join("report.html"));
+        assert!(html.warnings.is_empty());
+        assert!(html.html.contains(r#"<h1 id="记录-地图">"#));
+        assert!(html.html.contains(r##"<a href="#记录-地图">返回</a>"##));
+        assert!(html.html.contains(r#"alt="地图" width="120""#));
+
+        let out = dir.join("report.typ");
+        let req = request(&md, "brief-report", &out);
+        assert_eq!(req.metadata.title, "记录 地图");
+        let typ = run_typst_export(req).unwrap().typ_source;
+        assert!(typ.contains("#image("));
+        assert!(typ.contains("alt: \"地图\""));
+        assert!(typ.contains("#link(<mt-h-1>)[返回]"));
+        assert!(!typ.contains("#metadata(\"mt-title\") <mt-h-1>"));
+    }
+}
+
+const DIAGRAM: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 1"><rect width="8" height="1" fill="blue"/></svg>"#;
+
+#[test]
+fn a_linked_image_fits_the_column_and_keeps_its_requested_width_when_possible() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("图 片")).unwrap();
+    fs::write(dir.join("图 片/样图 #1.svg"), DIAGRAM).unwrap();
+    let md = r#"[![示意图|640x80](图%20片/样图%20%231.svg "原图")](https://example.org/view)"#;
+    let html = export_to_html_with_report(md, options(dir), &dir.join("index.html"));
+    assert!(html.warnings.is_empty());
+    assert!(
+        html.html
+            .contains(r#"<a href="https://example.org/view"><img src="data:image/svg+xml;base64,"#)
+    );
+    assert!(
+        html.html
+            .contains(r#"alt="示意图" title="原图" width="640""#)
+    );
+
+    let typ = compile_markdown_to_typst(md, Some(dir), dir, false, None);
+    assert!(typ.warnings.is_empty());
+    assert!(
+        typ.body
+            .contains(r#"#link("https://example.org/view")[#box["#)
+    );
+    assert!(typ.body.contains("width: calc.min(480pt, size.width)"));
+    assert!(typ.body.contains("alt: \"示意图\""));
+    let TypstAvailability::Found { path, .. } = detect_typst() else {
+        return;
+    };
+    let source = dir.join("measure.typ");
+    fs::write(
+        &source,
+        format!(
+            r#"#set page(width: 260pt, margin: 30pt)
+#let linked = [{}]
+#context {{
+  assert.eq(measure(linked, width: 200pt).width, 200pt)
+  assert.eq(measure(linked, width: 800pt).width, 480pt)
+}}
+#linked"#,
+            typ.body.trim()
+        ),
+    )
+    .unwrap();
+    compile_typst_to_pdf(&path, &source, &dir.join("measure.pdf")).unwrap();
 }
 
 #[test]

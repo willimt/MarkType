@@ -73,7 +73,23 @@ fn cached_image_dimensions(cx: &mut App, path: &Path) -> Option<(u32, u32)> {
     if reload {
         ImageSource::from(path.to_owned()).remove_asset(cx);
     }
-    dimensions
+    dimensions.or_else(|| {
+        // SVG has no raster header. Reuse the same asynchronous decode as
+        // img(), including its viewBox handling, instead of parsing XML here.
+        if !path.extension()?.eq_ignore_ascii_case("svg") {
+            return None;
+        }
+        let ImageSource::Resource(resource) = ImageSource::from(path.to_owned()) else {
+            return None;
+        };
+        let image = cx.fetch_asset::<ImgResourceLoader>(&resource)?.ok()?;
+        let size = image.size(0).map(|value| {
+            (u32::from(value) as f32 / SMOOTH_SVG_SCALE_FACTOR)
+                .round()
+                .max(1.) as u32
+        });
+        Some((size.width, size.height))
+    })
 }
 
 fn fit_image_size(nat: (u32, u32), max_w: f32, max_h: f32, custom_w: Option<f32>) -> (f32, f32) {
@@ -492,7 +508,7 @@ pub(in crate::desktop) fn render_image_card(
             writer.is_prose_mode() && !writer.input_blocked && writer.selected_card == Some(card);
         let resize = writer
             .image_resize
-            .filter(|drag| drag.node_pos == node_pos && drag.valid_for(writer));
+            .filter(|drag| editable && drag.node_pos == node_pos && drag.valid_for(writer));
         let max_w = (writer.prose_column_width() - 4.).max(1.);
         let sel = writer.prose.selection();
         let in_range_selection = !sel.empty() && sel.from() <= node_pos && node_pos < sel.to();
@@ -751,6 +767,12 @@ pub(in crate::desktop) fn render_image_card(
                 div()
                     .id(("pm-img-frame", node_pos))
                     .relative()
+                    .when_some(resize.zip(fitted), |frame, (drag, size)| {
+                        // A top margin keeps the caption and following blocks
+                        // below the fixed bottom edge when pulling a top handle.
+                        let (x, y) = drag.preview_offset(size, cur_align);
+                        frame.flex_shrink_0().left(px(x)).mt(px(y)).bg(rgb(p.paper))
+                    })
                     .max_w_full()
                     .rounded(px(8.))
                     .border_2()
@@ -786,8 +808,15 @@ pub(in crate::desktop) fn render_image_card(
                                     } else {
                                         s.image_resize = None;
                                         s.selected_card = Some(card);
-                                        let h = s.prose.selection().head();
-                                        s.prose.set_text_selection(h, h);
+                                        // Anchor history at the selected image. Otherwise undo
+                                        // scrolls back to the last text caret, possibly pages away.
+                                        // HTML previews use synthetic IDs, never text positions.
+                                        let pos = if editable {
+                                            node_pos
+                                        } else {
+                                            s.prose.selection().head()
+                                        };
+                                        s.prose.set_text_selection(pos, pos);
                                         s.focus(w, c);
                                         c.notify();
                                     }

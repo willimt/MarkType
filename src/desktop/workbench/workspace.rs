@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Prefer the workspace's saved selection, then its first available document.
+/// A retained draft may already occupy a slot before any new tabs are opened.
+fn workspace_selection(
+    restored: &[(PathBuf, Option<usize>)],
+    saved: Option<&Path>,
+    retained: Option<usize>,
+) -> usize {
+    let mut first = None;
+    for (path, index) in restored {
+        let Some(index) = *index else { continue };
+        if saved.is_some_and(|active| same_workspace_path(path, active)) {
+            return index;
+        }
+        first.get_or_insert(index);
+    }
+    first.or(retained).unwrap_or_default()
+}
+
 impl Workbench {
     pub(super) fn refresh_folder(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.folder_root.clone() else {
@@ -164,11 +182,13 @@ impl Workbench {
             .unwrap_or_default();
 
         // Keep any unsaved drafts intact so switching workspaces never loses edits.
+        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         for i in (0..self.tabs.len()).rev() {
             if !self.tabs[i].is_dirty(cx) {
                 self.tabs.remove(i);
             }
         }
+        let retained_active = active_id.and_then(|id| self.tab_index(id));
         let kept_dirty = self.tabs.len();
         // Reserve a slot for the saved selection if retained edits limit capacity.
         let capacity = MAX_OPEN_TABS.saturating_sub(kept_dirty);
@@ -194,16 +214,15 @@ impl Workbench {
         self.sidebar_filter_input
             .update(cx, |i, cx| i.set_value("", window, cx));
 
-        let mut restored_existing: Vec<PathBuf> = Vec::new();
-        let mut first_restored_idx: Option<usize> = None;
+        let mut restored = Vec::with_capacity(saved_tabs.len());
         let mut reached_limit = false;
         for p in saved_tabs {
-            if self.tabs.iter().any(|t| {
+            if let Some(index) = self.tabs.iter().position(|t| {
                 t.path
                     .as_deref()
                     .is_some_and(|tp| Self::same_file_path(tp, &p))
             }) {
-                restored_existing.push(p);
+                restored.push((p, Some(index)));
                 continue;
             }
             if !p.is_file() {
@@ -211,13 +230,11 @@ impl Workbench {
             }
             if self.tabs.len() >= MAX_OPEN_TABS {
                 reached_limit = true;
-                restored_existing.push(p);
+                restored.push((p, None));
                 continue;
             }
             if let Ok(loaded) = read_markdown_file(&p) {
-                if first_restored_idx.is_none() {
-                    first_restored_idx = Some(self.tabs.len());
-                }
+                let index = self.tabs.len();
                 let title = Self::workspace_display_name(&p);
                 self.push_tab_with_content(
                     NewTabArgs {
@@ -234,7 +251,7 @@ impl Workbench {
                     cx,
                 );
                 self.record_recent(&p, cx);
-                restored_existing.push(p);
+                restored.push((p, Some(index)));
             }
         }
 
@@ -255,30 +272,14 @@ impl Workbench {
             );
         }
 
-        let target_active_idx = saved_active
-            .as_deref()
-            .and_then(|ap| {
-                self.tabs.iter().position(|t| {
-                    t.path
-                        .as_deref()
-                        .is_some_and(|tp| Self::same_file_path(tp, ap))
-                })
-            })
-            .or(first_restored_idx)
-            .unwrap_or(0);
-        self.active_tab = target_active_idx.min(self.tabs.len().saturating_sub(1));
+        self.active_tab = workspace_selection(&restored, saved_active.as_deref(), retained_active);
         self.on_active_tab_changed(cx);
         self.tab_scroll.scroll_to_item(self.active_tab);
 
-        let active_after = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|t| t.path.clone())
-            .filter(|p| {
-                restored_existing
-                    .iter()
-                    .any(|existing| Self::same_file_path(existing, p))
-            });
+        let active_after = restored
+            .iter()
+            .find_map(|(path, index)| (*index == Some(self.active_tab)).then(|| path.clone()));
+        let restored_existing = restored.into_iter().map(|(path, _)| path).collect();
         self.prefs
             .save_workspace_tabs(&target, restored_existing, active_after);
         if !self.preview {
@@ -630,5 +631,40 @@ impl Workbench {
         );
 
         dlg.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_selection_includes_open_drafts_in_saved_order() {
+        let tabs = [
+            (PathBuf::from("unsaved.md"), Some(2)),
+            (PathBuf::from("reopened.md"), Some(4)),
+            (PathBuf::from("over-limit.md"), None),
+        ];
+        for selected in [
+            None,
+            Some(Path::new("missing.md")),
+            Some(Path::new("over-limit.md")),
+        ] {
+            assert_eq!(workspace_selection(&tabs, selected, Some(0)), 2);
+        }
+        assert_eq!(
+            workspace_selection(&tabs, Some(Path::new("reopened.md")), Some(0)),
+            4
+        );
+        assert_eq!(
+            workspace_selection(&tabs, Some(Path::new("unsaved.md")), None),
+            2
+        );
+    }
+
+    #[test]
+    fn empty_workspace_keeps_the_current_draft_after_tabs_are_compacted() {
+        assert_eq!(workspace_selection(&[], None, Some(3)), 3);
+        assert_eq!(workspace_selection(&[], None, None), 0);
     }
 }

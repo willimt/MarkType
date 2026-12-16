@@ -136,6 +136,9 @@ impl Workbench {
         if replace && !persistent {
             self.image_drops.keys.0 = Some((scope, access.to_owned(), secret.to_owned()));
         }
+        if replace || settings != self.prefs.s3 {
+            self.image_drops.storage_changed(english);
+        }
         self.prefs.s3 = settings;
         Ok(())
     }
@@ -172,6 +175,7 @@ impl Workbench {
         if self.prefs.image_destination == ImageDestination::Remote {
             self.prefs.image_destination = ImageDestination::Local;
         }
+        self.image_drops.storage_changed(english);
         Ok(())
     }
 }

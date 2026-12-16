@@ -3,7 +3,9 @@
 use super::{CardTarget, Writer};
 use crate::desktop::theme::Palette;
 use crate::{image_size::MAX_IMAGE_WIDTH, prose_engine::ProseEngine};
-use gpui_kit::{Bounds, Pixels, Point, div, prelude::*, px, rgb};
+use gpui_kit::{
+    Bounds, Context, DispatchPhase, MouseMoveEvent, Pixels, Point, canvas, div, prelude::*, px, rgb,
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::desktop) struct ImageCorner {
@@ -60,21 +62,65 @@ impl ImageResize {
         let dx = f32::from(point.x - self.origin.x) * if self.corner.left { -1. } else { 1. };
         let dy = f32::from(point.y - self.origin.y) * if self.corner.top { -1. } else { 1. };
         let (w, h) = self.initial;
-        // Project movement onto the corner's diagonal. The scale depends on
-        // the original frame, so rounding the preview never accumulates drift.
-        let scale = 1. + (dx * w + dy * h) / (w * w + h * h);
+        // A horizontal pull controls width even on a portrait, and a vertical
+        // pull controls height even on a panorama. Blend the two continuously
+        // as the pointer changes direction, always from the original bounds.
+        let distance_sq = dx * dx + dy * dy;
+        if distance_sq <= 4. {
+            self.width = None;
+            return;
+        }
+        let vertical_weight = dy * dy / distance_sq;
+        let delta = dx + (dy * w / h - dx) * vertical_weight;
         let max = self.max_width.min(MAX_IMAGE_WIDTH as f32).floor().max(1.);
-        let width = (w * scale).clamp(32.0_f32.min(w).min(max), max).round();
-        self.width = (dx.hypot(dy) > 2. && width != w).then_some(width as u32);
+        let width = (w + delta).clamp(32.0_f32.min(w).min(max), max).round();
+        self.width = (width != w).then_some(width as u32);
+    }
+
+    /// Compensate for the paragraph's alignment while dragging so the
+    /// opposite corner stays fixed. The paragraph alignment itself is saved.
+    pub fn preview_offset(self, size: (f32, f32), align: &str) -> (f32, f32) {
+        let alignment = match align {
+            "center" => 0.5,
+            "right" => 1.,
+            _ => 0.,
+        };
+        let x = (size.0 - self.initial.0) * (alignment - if self.corner.left { 1. } else { 0. });
+        let y = if self.corner.top {
+            self.initial.1 - size.1
+        } else {
+            0.
+        };
+        (x, y)
+    }
+
+    fn preview_size(self) -> (f32, f32) {
+        self.width.map_or(self.initial, |width| {
+            let w = width as f32;
+            (w, (w * self.ratio).round().max(1.))
+        })
+    }
+
+    /// Shrinking the last image would otherwise clamp the scroll offset on
+    /// every frame, moving the entire page under the pointer. A top handle
+    /// already preserves the bottom edge through its frame margin.
+    pub(super) fn scroll_reserve(self) -> f32 {
+        if self.corner.top {
+            return 0.;
+        }
+        (self.initial.1 - self.preview_size().1).max(0.)
     }
 
     /// Put the dimensions beside the pointer even when the top of a tall
     /// image has scrolled out of view. Keep a resize cursor across the canvas.
-    pub(super) fn feedback(self, viewport: Bounds<Pixels>, palette: Palette) -> impl IntoElement {
+    pub(super) fn feedback(
+        self,
+        viewport: Bounds<Pixels>,
+        palette: Palette,
+        cx: &Context<Writer>,
+    ) -> impl IntoElement {
         let p = palette.floating();
-        let (w, h) = self.width.map_or(self.initial, |w| {
-            (w as f32, (w as f32 * self.ratio).round().max(1.))
-        });
+        let (w, h) = self.preview_size();
         let x = (self.pointer.x - viewport.left() + px(14.))
             .min(viewport.size.width - px(142.))
             .max(px(4.));
@@ -82,10 +128,32 @@ impl ImageResize {
             .min(viewport.size.height - px(35.))
             .max(px(4.));
         let diagonal = self.corner.left == self.corner.top;
+        // The feedback layer occludes the editor. Listen during capture so the
+        // drag also continues over other hitboxes and outside the text column.
+        let on_move = cx.listener(|writer, event: &MouseMoveEvent, window, cx| {
+            if writer.image_resize.is_some() {
+                cx.stop_propagation();
+                writer.mouse_move(event, window, cx);
+            }
+        });
         div()
             .absolute()
             .inset_0()
             .occlude()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                on_move(event, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .when(diagonal, |d| d.cursor_nwse_resize())
             .when(!diagonal, |d| d.cursor_nesw_resize())
             .child(
@@ -149,6 +217,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn single_axis_pulls_follow_the_pointer_on_tall_and_wide_images() {
+        let prose = ProseEngine::from_markdown("![](a.jpg)");
+        for (initial, dx, dy, expected) in [
+            ((200., 800.), 100., 0., 300),
+            ((400., 100.), 0., 25., 500),
+            ((200., 800.), -40., 0., 160),
+            ((400., 100.), 0., -10., 360),
+        ] {
+            let mut drag = ImageResize::new(
+                CardTarget::new(&prose, 0),
+                1,
+                ImageCorner {
+                    left: false,
+                    top: false,
+                },
+                point(px(100.), px(140.)),
+                initial,
+                (initial.0 as u32, initial.1 as u32),
+                740.,
+            );
+            drag.update(point(px(100. + dx), px(140. + dy)));
+            assert_eq!(drag.width, Some(expected));
+            drag.update(point(px(101.), px(139.)));
+            assert_eq!(drag.width, None);
+        }
+    }
+
+    #[test]
+    fn preview_anchors_the_opposite_corner_for_every_alignment() {
+        let prose = ProseEngine::from_markdown("![](a.jpg)");
+        for left in [true, false] {
+            for top in [true, false] {
+                let drag = resize(&prose, left, top);
+                for (align, factor) in [("left", 0.), ("center", 0.5), ("right", 1.)] {
+                    for (w, h) in [(480., 360.), (400., 300.), (320., 240.)] {
+                        let (x, y) = drag.preview_offset((w, h), align);
+                        let aligned_x = (740. - w) * factor + x;
+                        let fixed_x = aligned_x + if left { w } else { 0. };
+                        let fixed_y = y + if top { h } else { 0. };
+                        assert_eq!(fixed_x, 340. * factor + if left { 400. } else { 0. });
+                        assert_eq!(fixed_y, if top { 300. } else { 0. });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_preview_does_not_reduce_the_scrollable_height() {
+        let prose = ProseEngine::from_markdown("![](a.jpg)");
+        for top in [false, true] {
+            let mut drag = resize(&prose, false, top);
+            for dx in [-160., -80., 0., 80.] {
+                drag.update(point(px(dx), px(0.)));
+                let size = drag.preview_size();
+                let (_, margin) = drag.preview_offset(size, "left");
+                assert_eq!(
+                    size.1 + margin + drag.scroll_reserve(),
+                    (size.1 + margin).max(300.)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn returning_to_the_start_does_not_write_a_width_or_create_undo_history() {
+        let mut prose = ProseEngine::from_markdown("![photo](a.jpg)");
+        let mut drag = resize(&prose, true, true);
+        drag.update(point(px(-40.), px(-30.)));
+        assert_eq!(drag.width, Some(440));
+        drag.update(point(px(0.), px(0.)));
+        assert_eq!(drag.commit(&mut prose), None);
+        assert!(!prose.undo());
     }
 
     #[test]

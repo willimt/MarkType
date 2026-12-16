@@ -201,6 +201,9 @@ pub(crate) fn step_escape_overlay(
     recording_shortcut: &mut Option<String>,
     open_font_picker: &mut Option<usize>,
 ) -> bool {
+    if overlay.restore_pending_images().is_some() {
+        return true;
+    }
     if let OverlayKind::S3Config(form) = overlay {
         if !form.dismiss_confirmation() {
             *overlay = form.back();
@@ -243,6 +246,7 @@ mod image_properties;
 mod open;
 mod palette;
 mod pdf_preview;
+mod pending_images;
 mod s3_config;
 mod s3_form;
 mod save;
@@ -251,6 +255,7 @@ mod toc;
 mod workspace;
 
 use open::PreparedTab;
+use pending_images::PendingImageAction;
 use save::{AfterSave, SaveQueue};
 pub(crate) use toc::{clamp_toc_width, resolve_active_toc_heading};
 
@@ -396,6 +401,10 @@ pub(crate) enum OverlayKind {
     S3Config(Box<s3_form::S3Form>),
     ImageDrop(Rc<image_drop::DroppedImages>),
     ImageUploadResult,
+    PendingImages {
+        action: PendingImageAction,
+        previous: Box<OverlayKind>,
+    },
     Lightbox(LightboxContent),
     CloseConfirm {
         tab_id: usize,
@@ -2193,7 +2202,7 @@ impl Workbench {
             cx.notify();
             return false;
         }
-        if self.save_prompt_open {
+        if self.save_prompt_open || self.guard_pending_images(PendingImageAction::Quit, cx) {
             return false;
         }
         let dirty_count = self.tabs.iter().filter(|t| t.is_dirty(cx)).count();
@@ -2206,7 +2215,7 @@ impl Workbench {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
-        if self.save_prompt_open {
+        if self.save_prompt_open || self.guard_pending_images(PendingImageAction::Quit, cx) {
             return;
         }
         let dirty_count = self.tabs.iter().filter(|t| t.is_dirty(cx)).count();
@@ -2408,6 +2417,9 @@ impl Workbench {
         };
         if save_dirty_first {
             self.save_dirty_tabs(AfterSave::Update, window, cx);
+            return;
+        }
+        if self.guard_pending_images(PendingImageAction::Update, cx) {
             return;
         }
 
@@ -3633,6 +3645,7 @@ impl Workbench {
                 | OverlayKind::S3Config(_)
                 | OverlayKind::ImageDrop(_)
                 | OverlayKind::ImageUploadResult
+                | OverlayKind::PendingImages { .. }
                 | OverlayKind::Lightbox(_)
                 | OverlayKind::CloseConfirm { .. }
                 | OverlayKind::ExitConfirm
@@ -3642,6 +3655,9 @@ impl Workbench {
     }
 
     fn any_modal_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if matches!(self.overlay, OverlayKind::PendingImages { .. }) {
+            return false;
+        }
         if let OverlayKind::S3Config(form) = &self.overlay {
             return form.input_focused(window, cx);
         }
@@ -5212,7 +5228,10 @@ impl Render for Workbench {
                 self.focus_tab(self.active_tab, window, cx);
             }
         }
-        if entered_non_palette_modal && self.overlay != OverlayKind::LinkDialog {
+        if matches!(self.overlay, OverlayKind::PendingImages { .. }) {
+            // Esc must reach the confirmation even when a hidden form had focus.
+            window.focus(&self.wb_focus, cx);
+        } else if entered_non_palette_modal && self.overlay != OverlayKind::LinkDialog {
             if let OverlayKind::ImageProperties(form) = &self.overlay {
                 Self::focus_input(&form.src, window, cx);
             } else {
@@ -6844,6 +6863,7 @@ impl Render for Workbench {
                         ),
                 )
             }
+            OverlayKind::PendingImages { .. } => root.child(self.render_pending_images(pal, cx)),
             OverlayKind::ExitConfirm => {
                 let count = self.tabs.iter().filter(|t| t.is_dirty(cx)).count();
                 let ent_d = cx.entity();

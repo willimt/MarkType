@@ -71,6 +71,38 @@ impl Default for RecoveryJournal {
 }
 
 impl RecoveryJournal {
+    /// A clean named tab will reopen from disk. Restore a second window's
+    /// draft in that slot instead of opening two tabs for the same file.
+    /// Two edited versions must both survive, even if their paths match.
+    fn merge_drafts(&mut self, drafts: Vec<RecoveryDoc>) -> Result<(), String> {
+        let original_len = self.docs.len();
+        let mut replaced = Vec::new();
+        for draft in drafts {
+            let slot = draft.path.as_deref().and_then(|path| {
+                self.docs[..original_len].iter().position(|existing| {
+                    !existing.dirty
+                        && existing.content.is_empty()
+                        && existing.path.as_deref().is_some_and(|other| {
+                            crate::preferences::same_workspace_path(path, other)
+                        })
+                })
+            });
+            if let Some(index) = slot {
+                replaced.push((index, std::mem::replace(&mut self.docs[index], draft)));
+            } else {
+                self.docs.push(draft);
+            }
+        }
+        if let Err(error) = SplitManifest::check_merge(self) {
+            self.docs.truncate(original_len);
+            for (index, original) in replaced {
+                self.docs[index] = original;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Keep the workspace and named tabs so they reopen from disk. Drop only
     /// the unsaved changes, including untitled drafts which have no disk copy.
     pub fn discard_edits(&mut self) {
@@ -621,10 +653,7 @@ impl OrderedSessionWriter {
                     continue;
                 }
                 let combined = restored.get_or_insert_with(RecoveryJournal::default);
-                let previous_len = combined.docs.len();
-                combined.docs.extend(pending.docs);
-                if let Err(err) = SplitManifest::check_merge(combined) {
-                    combined.docs.truncate(previous_len);
+                if let Err(err) = combined.merge_drafts(pending.docs) {
                     warnings.push(format!(
                         "{err}. Open another window to recover {}",
                         other.path.display()
@@ -1129,6 +1158,67 @@ mod tests {
         assert_eq!(doc.cursor_byte, 3);
         assert_eq!(doc.cursor_prose, None);
         assert!(doc.draft_assets.is_empty());
+    }
+
+    #[test]
+    fn secondary_draft_replaces_a_clean_active_tab_even_at_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || OrderedSessionWriter::new(dir.path().to_owned());
+        let first = open();
+        let second = open();
+        let path = dir.path().join("河岸.md");
+        let mut main = RecoveryJournal {
+            generation: 1,
+            active_tab: 3,
+            docs: vec![RecoveryDoc::default(); MAX_RECOVERY_DOCS],
+            ..Default::default()
+        };
+        main.docs[3].path = Some(path.clone());
+        let mut other = large_draft("河岸.md", "水");
+        other.docs[0].path = Some(path);
+        other.docs[0].cursor_prose = Some(42);
+        first.write_if_newer(main).unwrap();
+        second.write_if_newer(other.clone()).unwrap();
+        drop((first, second));
+
+        let writer = open();
+        let mut warnings = Vec::new();
+        let mut restored = writer.restore(&mut warnings).unwrap().unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(restored.active_tab, 3);
+        assert_eq!(restored.docs.len(), MAX_RECOVERY_DOCS);
+        assert_eq!(restored.docs[3], other.docs[0]);
+        let secondary = dir.path().join("recovery/session-1.json");
+        assert!(secondary.exists());
+        restored.generation += 1;
+        writer.write_if_newer(restored).unwrap();
+        assert!(!secondary.exists());
+        assert_eq!(
+            load_recovery_journal(dir.path()).unwrap().unwrap().docs[3],
+            other.docs[0]
+        );
+    }
+
+    #[test]
+    fn distinct_drafts_survive_and_a_failed_merge_restores_every_replaced_slot() {
+        let path = Some(PathBuf::from("shared.md"));
+        let mut journal = draft("first edit");
+        journal.docs[0].path = path.clone();
+        let mut other = draft("second edit").docs.remove(0);
+        other.path = path.clone();
+        journal.merge_drafts(vec![other.clone()]).unwrap();
+        assert_eq!(journal.docs[0].content, "first edit");
+        assert_eq!(journal.docs[1], other);
+
+        journal.docs = vec![RecoveryDoc::default(); MAX_RECOVERY_DOCS];
+        journal.docs[2].path = path;
+        let original = journal.clone();
+        assert!(
+            journal
+                .merge_drafts(vec![other, draft("extra").docs.remove(0)])
+                .is_err()
+        );
+        assert_eq!(journal, original);
     }
 
     #[test]

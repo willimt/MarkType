@@ -399,11 +399,12 @@ impl Render for Writer {
         } else {
             px(48.)
         };
+        let resize = self.image_resize.filter(|drag| drag.valid_for(self));
         let pad_bottom = if self.typewriter && !self.read_only {
             px(320.)
         } else {
             px(200.)
-        };
+        } + px(resize.map_or(0., |drag| drag.scroll_reserve()));
         let is_prose_canvas = self.uses_prose_canvas();
         let is_prose = self.is_prose_mode();
         let canvas_empty = if is_prose_canvas {
@@ -614,8 +615,8 @@ impl Render for Writer {
             {
                 root = root.child(ghost);
             }
-            if let Some(drag) = self.image_resize.filter(|drag| drag.valid_for(self)) {
-                root = root.child(drag.feedback(viewport, self.palette));
+            if let Some(drag) = resize {
+                root = root.child(drag.feedback(viewport, self.palette, cx));
             }
         } else {
             for row in self.layout.iter().filter(|r| {

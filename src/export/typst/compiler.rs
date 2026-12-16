@@ -395,24 +395,38 @@ pub(super) fn markdown_options() -> Options {
 }
 
 /// Share plain text between title inference, duplicate detection and link slugs.
+/// Return whether the event introduced an image that a plain title would lose.
 pub(super) fn append_heading_text(
     plain: &mut String,
     image_start: &mut Option<usize>,
     event: &Event<'_>,
-) {
+) -> bool {
     match event {
-        Event::Start(Tag::Image { .. }) => *image_start = Some(plain.len()),
+        Event::Start(Tag::Image { .. }) => {
+            *image_start = Some(plain.len());
+            return true;
+        }
         Event::End(TagEnd::Image) => {
             if let Some(start) = image_start.take() {
                 let (caption, _) = crate::image_size::split_alt_size(&plain[start..]);
                 plain.truncate(start + caption.len());
             }
         }
+        // Editing an image's alignment or width can turn Markdown into an
+        // inline HTML image. Its alt text is literal, including any pipes.
+        Event::InlineHtml(html)
+            if image_start.is_none()
+                && let Some(image) = ExportImage::from_html(html) =>
+        {
+            plain.push_str(&image.alt);
+            return true;
+        }
         Event::Text(text) => crate::export::highlight_runs(text, |run, _| plain.push_str(run)),
         Event::Code(code) | Event::InlineMath(code) => plain.push_str(code),
         Event::SoftBreak | Event::HardBreak => plain.push(' '),
         _ => {}
     }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -465,17 +479,15 @@ fn scan_headings_and_anchors(
 
     for (position, event) in Parser::new_ext(body_md, md_opts).enumerate() {
         if in_heading {
-            append_heading_text(&mut heading_plain, &mut image_start, &event);
+            let image = append_heading_text(&mut heading_plain, &mut image_start, &event);
             // Plain title text cannot preserve inline media or footnotes.
             if heading_idx == 1
                 && matches!(title, OpeningTitle::Auto(_))
-                && matches!(
-                    event,
-                    Event::Start(Tag::Image { .. })
-                        | Event::FootnoteReference(_)
-                        | Event::InlineMath(_)
-                        | Event::DisplayMath(_)
-                )
+                && (image
+                    || matches!(
+                        event,
+                        Event::FootnoteReference(_) | Event::InlineMath(_) | Event::DisplayMath(_)
+                    ))
             {
                 hide_title = false;
             }
@@ -1119,17 +1131,18 @@ fn render_image(
     let mut img_args = vec![format!("\"{name}\"")];
     if let Some(width) = image.width {
         let points = width as f64 * 0.75;
-        if inline {
-            img_args.push(format!("width: {points}pt"));
-        } else {
-            img_args.push(format!("width: calc.min({points}pt, size.width)"));
-        }
+        img_args.push(format!("width: calc.min({points}pt, size.width)"));
     }
     if !image.alt.is_empty() {
         img_args.push(format!("alt: \"{}\"", escape_typst_string(&image.alt)));
     }
     let img_expr = format!("#image({})", img_args.join(", "));
     if inline {
+        // A linked image is inline even when it fills its own paragraph.
+        // Measure inside the box so the enclosing column or table cell wins.
+        if image.width.is_some() {
+            return format!("#box[#layout(size => [{img_expr}])]");
+        }
         return format!("#box[{img_expr}]");
     }
     let align = match image.align.as_deref() {
@@ -1310,7 +1323,11 @@ mod tests {
                   ![图注|640](https://example.org/a.svg)";
         assert_eq!(infer_first_heading(md).as_deref(), Some("A Map"));
         let result = compile_markdown_to_typst(md, Some(dir.path()), dir.path(), false, None);
-        assert!(result.body.contains("width: 480pt, alt: \"Map\""));
+        assert!(
+            result
+                .body
+                .contains("width: calc.min(480pt, size.width), alt: \"Map\"")
+        );
         assert!(result.body.contains("#link(<mt-h-1>)[Jump]"));
         assert!(result.body.contains("\\[Image: 图注\\]"));
         assert!(!result.body.contains("|640"));

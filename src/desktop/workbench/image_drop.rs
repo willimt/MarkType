@@ -10,6 +10,8 @@ use gpui_kit::EntityId;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 type Links = Vec<(String, String)>;
 
@@ -29,9 +31,40 @@ struct UploadProgress {
     completed: usize,
     total: usize,
     pasted: bool,
+    stopped: Arc<AtomicBool>,
 }
 
 impl ImageDrops {
+    pub(super) fn has_pending(&self) -> bool {
+        self.active.is_some() || !self.waiting.is_empty() || !self.ready.is_empty()
+    }
+
+    pub(super) fn discard_pending(&mut self) {
+        if let Some(job) = self.active.take() {
+            job.stopped.store(true, Ordering::Release);
+        }
+        self.waiting.clear();
+        self.ready.clear();
+    }
+
+    // An in-flight PUT may still complete. Keep its link, but require explicit
+    // review of every remaining item before using different credentials.
+    pub(super) fn storage_changed(&mut self, english: bool) {
+        if let Some(job) = &self.active {
+            job.stopped.store(true, Ordering::Release);
+        }
+        for (_, mut request) in self.waiting.drain(..) {
+            request.error = Some(storage_changed_message(english).into());
+            self.ready.push_back(request);
+        }
+    }
+
+    fn owns_upload(&self, token: &Arc<AtomicBool>) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.stopped, token))
+    }
+
     fn screenshot_slots_full(&self) -> bool {
         let active = usize::from(self.active.as_ref().is_some_and(|p| p.pasted));
         let waiting = self.waiting.iter().filter(|(_, r)| r.pasted).count();
@@ -88,31 +121,79 @@ impl InsertPoint {
     }
 }
 
+// A queued path may be reused for another screenshot. Capture metadata at
+// drop time, keeping the memory cost independent of the image size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileVersion {
+    fn read(metadata: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(metadata),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ImageFile {
+    path: PathBuf,
+    version: Option<FileVersion>,
+}
+
+impl ImageFile {
+    fn capture(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            version: path.metadata().ok().and_then(|m| FileVersion::read(&m)),
+        }
+    }
+}
+
 // Keep one slot per input in the original order. A successful PUT replaces
 // only that slot, so retry and local fallback cannot upload an image twice.
 #[derive(Clone, PartialEq)]
 enum ImageItem {
-    File(PathBuf),
+    File(ImageFile),
     Clipboard(Arc<ImagePayload>),
     Uploaded(String, String),
 }
 
 impl ImageItem {
+    fn resolve_link(
+        &self,
+        remote: bool,
+        english: bool,
+        save: impl FnOnce(&ImagePayload) -> Result<String, String>,
+    ) -> Result<(String, String), String> {
+        let owned;
+        let payload = match self {
+            Self::File(file) => {
+                owned = load_image(file, remote, english)?;
+                &owned
+            }
+            Self::Clipboard(payload) => payload.as_ref(),
+            Self::Uploaded(alt, url) => return Ok((alt.clone(), url.clone())),
+        };
+        save(payload).map(|url| (payload.alt.clone(), url))
+    }
+
     fn upload(
         &self,
         english: bool,
         send: impl FnOnce(&ImagePayload) -> Result<String, String>,
     ) -> Result<Self, String> {
-        let owned;
-        let payload = match self {
-            Self::File(path) => {
-                owned = load_image(path, true, english)?;
-                &owned
-            }
-            Self::Clipboard(payload) => payload.as_ref(),
-            Self::Uploaded(..) => return Ok(self.clone()),
-        };
-        send(payload).map(|url| Self::Uploaded(payload.alt.clone(), url))
+        self.resolve_link(true, english, send)
+            .map(|(alt, url)| Self::Uploaded(alt, url))
     }
 }
 
@@ -128,7 +209,10 @@ impl DroppedImages {
     fn files(target: InsertPoint, paths: &[PathBuf]) -> Self {
         Self {
             target,
-            items: paths.iter().cloned().map(ImageItem::File).collect(),
+            items: paths
+                .iter()
+                .map(|p| ImageItem::File(ImageFile::capture(p)))
+                .collect(),
             pasted: false,
             error: None,
         }
@@ -159,8 +243,8 @@ impl DroppedImages {
             Ok(done) => self.items[index] = done,
             Err(error) => {
                 self.error.get_or_insert_with(|| {
-                    if let ImageItem::File(path) = &self.items[index]
-                        && let Some(name) = path.file_name()
+                    if let ImageItem::File(file) = &self.items[index]
+                        && let Some(name) = file.path.file_name()
                     {
                         format!("{} · {error}", name.to_string_lossy())
                     } else {
@@ -185,13 +269,50 @@ impl DroppedImages {
             .collect()
     }
 
-    fn insert(&self, writer: &mut Writer, window: &mut Window, cx: &mut Context<Writer>) -> bool {
-        if self.pasted
-            && let [ImageItem::Uploaded(alt, url)] = self.items.as_slice()
+    fn local_links(
+        &self,
+        english: bool,
+        mut save: impl FnMut(&ImagePayload) -> Result<String, String>,
+    ) -> (Links, Self) {
+        let mut links = Vec::new();
+        let mut failed = Self {
+            target: self.target,
+            items: Vec::new(),
+            pasted: self.pasted,
+            error: None,
+        };
+        for item in &self.items {
+            match item.resolve_link(false, english, &mut save) {
+                Ok(link) => links.push(link),
+                Err(error) => {
+                    failed.items.push(item.clone());
+                    failed.record(failed.items.len() - 1, Err(error));
+                }
+            }
+        }
+        (links, failed)
+    }
+
+    fn inline_at(&self, target: InsertPoint) -> bool {
+        // A paste can replace its original selection. Choosing "Insert here"
+        // later must not replace text selected in another tab or revision.
+        self.pasted && (target == self.target || target.selection.0 == target.selection.1)
+    }
+
+    fn insert_links(
+        &self,
+        links: &[(String, String)],
+        target: InsertPoint,
+        writer: &mut Writer,
+        window: &mut Window,
+        cx: &mut Context<Writer>,
+    ) -> bool {
+        if self.inline_at(target)
+            && let [(alt, url)] = links
         {
             writer.insert_image_markdown(alt, url, window, cx)
         } else {
-            writer.insert_dropped_images(&self.links(), window, cx)
+            writer.insert_dropped_images(links, window, cx)
         }
     }
 }
@@ -200,7 +321,16 @@ fn label(english: bool, zh: &'static str, en: &'static str) -> &'static str {
     if english { en } else { zh }
 }
 
-fn load_image(path: &Path, remote: bool, english: bool) -> Result<ImagePayload, String> {
+fn storage_changed_message(english: bool) -> &'static str {
+    label(
+        english,
+        "存储配置或密钥已更改，请确认后重试。",
+        "Storage settings or keys changed. Review them before retrying.",
+    )
+}
+
+fn load_image(source: &ImageFile, remote: bool, english: bool) -> Result<ImagePayload, String> {
+    let path = &source.path;
     let invalid = label(
         english,
         "无法读取图片或格式不受支持。",
@@ -210,6 +340,15 @@ fn load_image(path: &Path, remote: bool, english: bool) -> Result<ImagePayload, 
     let metadata = file.metadata().map_err(|_| invalid)?;
     if !metadata.is_file() {
         return Err(invalid.into());
+    }
+    let changed = label(
+        english,
+        "图片文件已更改，请重新拖入。",
+        "Image file changed. Drop it again.",
+    );
+    let expected = source.version.ok_or(invalid)?;
+    if FileVersion::read(&metadata) != Some(expected) {
+        return Err(changed.into());
     }
     // Reject oversized or mislabeled files before reading their full contents.
     let limit = if remote {
@@ -239,11 +378,18 @@ fn load_image(path: &Path, remote: bool, english: bool) -> Result<ImagePayload, 
         .read_to_end(&mut bytes)
         .map_err(|_| invalid)?;
     let format = MediaFormat::sniff(&bytes, None).ok_or(invalid)?;
-    file.take((limit + 1 - bytes.len()) as u64)
+    file.by_ref()
+        .take((limit + 1 - bytes.len()) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| invalid)?;
     if bytes.len() > limit {
         return Err(too_large.into());
+    }
+    if bytes.len() as u64 != expected.len
+        || file.metadata().ok().and_then(|m| FileVersion::read(&m)) != Some(expected)
+        || path.metadata().ok().and_then(|m| FileVersion::read(&m)) != Some(expected)
+    {
+        return Err(changed.into());
     }
     let alt = path
         .file_stem()
@@ -290,14 +436,18 @@ impl Workbench {
             return;
         }
         if let [path] = paths.as_slice() {
-            match load_image(path, false, self.prefs.language.is_english()) {
+            match load_image(
+                &ImageFile::capture(path),
+                false,
+                self.prefs.language.is_english(),
+            ) {
                 Ok(payload) => {
                     self.save_pasted_image_locally(&payload, owner, window, cx);
                 }
                 Err(error) => self.show_toast(FeedbackTone::Error, error, cx),
             }
         } else {
-            self.save_dropped_images(&DroppedImages::files(target, &paths), window, cx);
+            self.save_dropped_images(&DroppedImages::files(target, &paths), None, window, cx);
         }
     }
 
@@ -394,7 +544,7 @@ impl Workbench {
                 cx.notify();
             }
             ImageDestination::Local => {
-                self.save_dropped_images(&request, window, cx);
+                self.save_dropped_images(&request, None, window, cx);
             }
             ImageDestination::Remote => self.upload_dropped_images(request, window, cx),
         }
@@ -403,56 +553,44 @@ impl Workbench {
     fn save_dropped_images(
         &mut self,
         request: &DroppedImages,
+        retry_at: Option<InsertPoint>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if InsertPoint::current(self, cx) != Some(request.target) {
-            return false;
-        }
-        if let [ImageItem::Clipboard(payload)] = request.items.as_slice() {
-            return self.save_pasted_image_locally(payload, request.target.owner, window, cx);
+    ) {
+        let target = retry_at.unwrap_or(request.target);
+        if InsertPoint::current(self, cx) != Some(target) {
+            if retry_at.is_some() {
+                self.image_drops.ready.push_front(request.clone());
+            }
+            return;
         }
         let en = self.prefs.language.is_english();
         let path = self.tabs[self.active_tab].path.clone();
         let mut pending = Vec::new();
-        let mut links = Vec::new();
-        let mut first_error = None;
-        for item in &request.items {
-            let file = match item {
-                ImageItem::Uploaded(alt, url) => {
-                    links.push((alt.clone(), url.clone()));
-                    continue;
-                }
-                ImageItem::File(path) => path,
-                ImageItem::Clipboard(_) => unreachable!("clipboard is a single image"),
-            };
-            let result = load_image(file, false, en).and_then(|payload| {
-                let rel = self
-                    .save_image_payload_for_tab(path.as_deref(), &payload.bytes, payload.format)
-                    .map_err(|e| e.to_string())?;
-                let url = crate::export::encode_url_path(&rel);
-                if path.is_none() {
-                    pending.push(rel);
-                }
-                links.push((payload.alt, url));
-                Ok(())
-            });
-            if let Err(e) = result {
-                first_error.get_or_insert(e);
+        let (links, mut failed) = request.local_links(en, |payload| {
+            let rel = self
+                .save_image_payload_for_tab(path.as_deref(), &payload.bytes, payload.format)
+                .map_err(|e| e.to_string())?;
+            let url = crate::export::encode_url_path(&rel);
+            if path.is_none() {
+                pending.push(rel);
             }
-        }
+            Ok(url)
+        });
 
         let inserted = !links.is_empty()
             && self.tabs[self.active_tab].writer.update(cx, |w, cx| {
-                if w.insert_dropped_images(&links, window, cx) {
+                if request.insert_links(&links, target, w, window, cx) {
                     w.draft_assets.extend(pending);
                     true
                 } else {
                     false
                 }
             });
-        if !inserted && first_error.is_none() {
-            first_error = Some(
+        if !inserted && !links.is_empty() {
+            // The writer rejected the entire transaction. No links were consumed.
+            failed.items.clone_from(&request.items);
+            failed.error = Some(
                 label(
                     en,
                     "图片已保存，但当前选区无法插入图片。",
@@ -461,10 +599,12 @@ impl Workbench {
                 .to_owned(),
             );
         }
-        if let Some(error) = first_error {
-            self.show_toast(FeedbackTone::Error, error, cx);
+        if let Some(error) = &failed.error {
+            self.show_toast(FeedbackTone::Error, error.clone(), cx);
         }
-        inserted
+        if retry_at.is_some() && !failed.items.is_empty() {
+            self.image_drops.ready.push_front(failed);
+        }
     }
 
     fn upload_dropped_images(
@@ -504,12 +644,7 @@ impl Workbench {
             let credentials = if settings == self.prefs.s3 {
                 self.s3_keys(&settings)
             } else {
-                Err(label(
-                    en,
-                    "存储配置已更改，请确认后重试。",
-                    "Storage settings changed. Review them before retrying.",
-                )
-                .into())
+                Err(storage_changed_message(en).into())
             };
             let (access, secret) = match credentials {
                 Ok(pair) => pair,
@@ -528,28 +663,40 @@ impl Workbench {
                     continue;
                 }
             };
+            let stopped = Arc::new(AtomicBool::new(false));
             self.image_drops.active = Some(UploadProgress {
                 completed: 0,
                 total: request.failed(),
                 pasted: request.pasted,
+                stopped: stopped.clone(),
             });
             let cache = self.image_cache.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let storage = Arc::new((settings, access, secret));
                 for index in 0..request.items.len() {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
                     if matches!(request.items[index], ImageItem::Uploaded(..)) {
                         continue;
                     }
                     let item = request.items[index].clone();
                     let cache = cache.clone();
                     let storage = storage.clone();
+                    let cancel = stopped.clone();
                     let result = cx
                         .background_executor()
                         .spawn(async move {
                             item.upload(en, |image| {
+                                // Credentials may have changed during the file read.
+                                if cancel.load(Ordering::Acquire) {
+                                    return Err(storage_changed_message(en).into());
+                                }
                                 let (settings, access, secret) = storage.as_ref();
                                 let url = s3::upload(settings, access, secret, image, en)?;
-                                cache.remember_upload(&url, image);
+                                if !cancel.load(Ordering::Acquire) {
+                                    cache.remember_upload(&url, image);
+                                }
                                 Ok(url)
                             })
                         })
@@ -560,7 +707,9 @@ impl Workbench {
                     if cx
                         .update(|_, cx| {
                             this.update(cx, |wb, cx| {
-                                if let Some(progress) = &mut wb.image_drops.active {
+                                if let Some(progress) = &mut wb.image_drops.active
+                                    && Arc::ptr_eq(&progress.stopped, &stopped)
+                                {
                                     progress.completed += 1;
                                     cx.notify();
                                 }
@@ -575,6 +724,12 @@ impl Workbench {
                 }
                 let _ = cx.update(|window, cx| {
                     let _ = this.update(cx, |wb, cx| {
+                        if !wb.image_drops.owns_upload(&stopped) {
+                            return;
+                        }
+                        if stopped.load(Ordering::Acquire) && request.failed() > 0 {
+                            request.error = Some(storage_changed_message(en).into());
+                        }
                         wb.finish_image_upload(request, window, cx);
                         wb.start_next_upload(window, cx);
                     });
@@ -591,10 +746,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.image_drops.active = None;
+        let stopped = self
+            .image_drops
+            .active
+            .take()
+            .is_some_and(|job| job.stopped.load(Ordering::Acquire));
         let en = self.prefs.language.is_english();
         let target = result.target;
-        let still_editing = self.overlay == OverlayKind::None
+        let still_editing = !stopped
+            && self.overlay == OverlayKind::None
             && !self.save_prompt_open
             && !self.find.open
             && self.pending_open.is_none()
@@ -609,9 +769,9 @@ impl Workbench {
 
         if result.can_auto_insert(current)
             && !self.image_drops.ready.iter().any(|r| r.target == target)
-            && self.tabs[self.active_tab]
-                .writer
-                .update(cx, |w, cx| result.insert(w, window, cx))
+            && self.tabs[self.active_tab].writer.update(cx, |w, cx| {
+                result.insert_links(&result.links(), target, w, window, cx)
+            })
         {
             if let Some(after) = InsertPoint::current(self, cx) {
                 self.image_drops.advance_queue(target, after);
@@ -734,7 +894,7 @@ impl Workbench {
                     .tone(ButtonTone::Primary)
                     .on_click(cx.listener(move |wb, _, w, c| {
                         wb.dismiss_drop(w, c);
-                        wb.save_dropped_images(&local, w, c);
+                        wb.save_dropped_images(&local, None, w, c);
                     })),
             )
             .footer_action(
@@ -878,7 +1038,8 @@ impl Workbench {
                     }
                     format!("{alt}   {url}")
                 }
-                ImageItem::File(path) => path
+                ImageItem::File(file) => file
+                    .path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
@@ -985,13 +1146,10 @@ impl Workbench {
                     .disabled(InsertPoint::current(self, cx).is_none())
                     .on_click(cx.listener(|wb, _, w, c| {
                         if let Some(target) = InsertPoint::current(wb, c)
-                            && let Some(mut request) = wb.image_drops.ready.pop_front()
+                            && let Some(request) = wb.image_drops.ready.pop_front()
                         {
                             wb.dismiss_drop(w, c);
-                            request.target = target;
-                            if !wb.save_dropped_images(&request, w, c) {
-                                wb.image_drops.ready.push_front(request);
-                            }
+                            wb.save_dropped_images(&request, Some(target), w, c);
                         }
                     })),
                 );
@@ -1029,12 +1187,12 @@ impl Workbench {
                 .disabled(InsertPoint::current(self, cx).is_none())
                 .tone(ButtonTone::Primary)
                 .on_click(cx.listener(|wb, _, w, c| {
-                    if InsertPoint::current(wb, c).is_some()
+                    if let Some(target) = InsertPoint::current(wb, c)
                         && let Some(result) = wb.image_drops.ready.front()
                         && let Some(tab) = wb.tabs.get(wb.active_tab)
-                        && tab
-                            .writer
-                            .update(c, |writer, c| result.insert(writer, w, c))
+                        && tab.writer.update(c, |writer, c| {
+                            result.insert_links(&result.links(), target, writer, w, c)
+                        })
                     {
                         wb.consume_uploaded_links(w, c);
                     }
@@ -1091,6 +1249,131 @@ mod tests {
                 original_name: None,
             }),
         )
+    }
+
+    #[::core::prelude::v1::test]
+    fn cancelling_exit_restores_the_only_copy_of_the_screenshot() {
+        let request = Rc::new(screenshot());
+        let mut overlay = OverlayKind::ImageDrop(request.clone());
+        assert!(overlay.confirm_pending_images(false, super::super::PendingImageAction::Quit));
+        assert!(step_escape_overlay(&mut overlay, &mut None, &mut None));
+        assert!(matches!(overlay, OverlayKind::ImageDrop(ref r) if Rc::ptr_eq(r, &request)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn manual_insertion_never_replaces_an_unrelated_selection() {
+        let mut request = screenshot();
+        request.target.selection = (11, 1);
+        assert!(request.inline_at(request.target));
+        let other = InsertPoint {
+            owner: EntityId::from(2),
+            ..request.target
+        };
+        assert!(!request.inline_at(other));
+        assert!(!request.inline_at(InsertPoint {
+            revision: request.target.revision + 1,
+            ..request.target
+        }));
+        assert!(!request.inline_at(InsertPoint {
+            selection: (0, 100),
+            ..request.target
+        }));
+        assert!(request.inline_at(InsertPoint {
+            selection: (7, 7),
+            ..other
+        }));
+        assert!(!DroppedImages::files(caret(), &[]).inline_at(caret()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn key_changes_stop_active_work_and_preserve_queued_screenshots_for_review() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut drops = ImageDrops {
+            active: Some(UploadProgress {
+                completed: 0,
+                total: 2,
+                pasted: false,
+                stopped: stopped.clone(),
+            }),
+            ..Default::default()
+        };
+        assert!(drops.has_pending());
+        drops
+            .waiting
+            .push_back((S3Settings::default(), screenshot()));
+        drops.storage_changed(true);
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(drops.owns_upload(&stopped));
+        assert!(drops.waiting.is_empty());
+        assert_eq!(drops.ready.len(), 1);
+        let retained = drops.ready.front().unwrap();
+        assert_eq!(retained.failed(), 1);
+        assert!(retained.error.is_some());
+        assert!(matches!(retained.items[0], ImageItem::Clipboard(_)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn discard_rejects_late_results_even_if_another_batch_started() {
+        let mut drops = ImageDrops::default();
+        assert!(!drops.has_pending());
+        drops.ready.push_back(screenshot());
+        assert!(drops.has_pending());
+        drops.discard_pending();
+        drops
+            .waiting
+            .push_back((S3Settings::default(), screenshot()));
+        assert!(drops.has_pending());
+        let job = || UploadProgress {
+            completed: 0,
+            total: 1,
+            pasted: true,
+            stopped: Arc::new(AtomicBool::new(false)),
+        };
+        drops.active = Some(job());
+        let old = drops.active.as_ref().unwrap().stopped.clone();
+        drops.discard_pending();
+        assert!(old.load(Ordering::Acquire));
+        assert!(!drops.has_pending());
+        drops.active = Some(job());
+        assert!(!drops.owns_upload(&old));
+    }
+
+    #[::core::prelude::v1::test]
+    fn partial_local_fallback_only_retains_unsaved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.png", "b.png", "c.png"].map(|name| dir.path().join(name));
+        for path in &files {
+            std::fs::write(path, b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+        let mut batch = DroppedImages::files(caret(), &files);
+        batch.record(
+            0,
+            Ok(ImageItem::Uploaded(
+                "a".into(),
+                "https://img.example/a".into(),
+            )),
+        );
+        let (links, retry) = batch.local_links(true, |image| match image.alt.as_str() {
+            "b" => Err("disk full".into()),
+            "c" => Ok("assets/c.png".into()),
+            _ => panic!("already uploaded items must not be saved again"),
+        });
+        assert_eq!(
+            links,
+            [
+                ("a".to_owned(), "https://img.example/a".to_owned()),
+                ("c".to_owned(), "assets/c.png".to_owned())
+            ]
+        );
+        assert_eq!(retry.items.len(), 1);
+        assert_eq!(retry.error.as_deref(), Some("b.png · disk full"));
+        let (recovered, remaining) = retry.local_links(true, |image| {
+            assert_eq!(image.alt, "b");
+            Ok("assets/b.png".into())
+        });
+        assert_eq!(recovered.len(), 1);
+        assert!(remaining.items.is_empty());
+        assert!(remaining.error.is_none());
     }
 
     #[::core::prelude::v1::test]
@@ -1166,7 +1449,7 @@ mod tests {
             .set_len(MAX_IMAGE_BYTES as u64 + 1)
             .unwrap();
         assert!(
-            load_image(&path, true, true)
+            load_image(&ImageFile::capture(&path), true, true)
                 .unwrap_err()
                 .contains("20 MiB")
         );
@@ -1187,7 +1470,11 @@ mod tests {
         assert!(report.can_auto_insert(Some(target)));
         assert!(!report.can_auto_insert(None));
 
-        report.items.push(ImageItem::File("missing.png".into()));
+        report
+            .items
+            .push(ImageItem::File(ImageFile::capture(Path::new(
+                "missing.png",
+            ))));
         assert!(!report.can_auto_insert(Some(target)));
     }
 
@@ -1201,6 +1488,31 @@ mod tests {
         assert!(!is_image_batch(&[png.clone(), folder]));
         assert!(!is_image_batch(&[png.clone(), dir.path().join("a.md")]));
         assert!(is_image_batch(&[png, dir.path().join("photo.JPEG")]));
+    }
+
+    #[::core::prelude::v1::test]
+    fn changed_file_never_reaches_storage_until_dropped_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latest.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nA").unwrap();
+        let item = ImageItem::File(ImageFile::capture(&path));
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nB").unwrap();
+        // Force a distinct modification time even on coarse clocks.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(file);
+        for remote in [true, false] {
+            let err = item
+                .resolve_link(remote, true, |_| panic!("wrong image sent"))
+                .unwrap_err();
+            assert!(err.contains("changed"));
+        }
+        let fresh = ImageFile::capture(&path);
+        assert_eq!(
+            load_image(&fresh, true, true).unwrap().bytes,
+            b"\x89PNG\r\n\x1a\nB"
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -1231,18 +1543,19 @@ mod tests {
                 assert_eq!(sent, ["a", "err", "b"]);
                 assert_eq!(report.failed(), 2);
                 assert_eq!(report.links()[1].0, "b");
+                // A replacement under the same path is not part of this drop.
                 std::fs::copy(&paths[0], &paths[1]).unwrap();
             }
         }
-        assert_eq!(sent, ["a", "err", "b", "fake", "err"]);
+        assert_eq!(sent, ["a", "err", "b", "err"]);
         assert_eq!(
             report
                 .links()
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>(),
-            ["a", "fake", "err", "b"]
+            ["a", "err", "b"]
         );
-        assert_eq!(report.failed(), 0);
+        assert_eq!(report.failed(), 1);
     }
 }
