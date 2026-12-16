@@ -1,7 +1,7 @@
 ; MarkType Windows Inno Setup Script
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.4.1"
 #endif
 #ifndef AppNumericVersion
   #define AppNumericVersion AppVersion
@@ -42,6 +42,19 @@ Source: "..\..\dist\MarkType\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\PDF_EXPORT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\template-gallery.png"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\assets\icons\marktype.svg"; DestDir: "{app}\assets\icons"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\assets\template-samples\formal-spec\zh-body.png"; DestDir: "{app}\assets\template-samples\formal-spec"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\assets\template-samples\field-notes\en-body.png"; DestDir: "{app}\assets\template-samples\field-notes"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\ARCHITECTURE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\PERFORMANCE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\workbench-overview.svg"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\markdown-comparison.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\templates-technical.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\templates-writing.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\formal-spec-detail.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\field-notes-detail.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\heading-navigation.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\theme-pairs.svg"; DestDir: "{app}\docs\images"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\MarkType"; Filename: "{app}\marktype.exe"

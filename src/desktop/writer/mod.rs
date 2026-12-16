@@ -257,8 +257,6 @@ pub struct Writer {
     pub(in crate::desktop) hovered_block: Option<usize>,
     pub(in crate::desktop) selected_card: Option<CardTarget>,
     pub(in crate::desktop) block_select_all_armed: bool,
-    pub(in crate::desktop) image_dims:
-        RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
     cached_stats: RefCell<
         Option<(
             u64,
@@ -546,7 +544,6 @@ impl Writer {
             hovered_block: None,
             selected_card: None,
             block_select_all_armed: false,
-            image_dims: RefCell::new(std::collections::HashMap::new()),
             cached_stats: RefCell::new(None),
             cached_headings: RefCell::new(None),
             block_drag: None,

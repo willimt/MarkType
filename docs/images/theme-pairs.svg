@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1056" height="344" viewBox="0 0 1056 344" role="img" aria-label="MarkType 六组主题的浅色与深色对比"
+     font-family="'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#192C2C">
+  <defs>
+    <rect id="paper" width="320" height="104" rx="12"/>
+    <path id="night" d="M160 0 H308 A12 12 0 0 1 320 12 V92 A12 12 0 0 1 308 104 H160 Z"/>
+    <g id="sample">
+      <text x="21" y="49" font-family="Georgia, 'Times New Roman', serif" font-size="43" stroke="none">Aa</text>
+      <path d="M24 66 H136 M24 81 H58 M68 81 H106" stroke-width="5" stroke-linecap="round" opacity=".55"/>
+      <path d="M116 0 H136 V37 L126 30 L116 37 Z" fill="currentColor" stroke="none"/>
+    </g>
+  </defs>
+  <rect width="1056" height="344" rx="16" fill="#F2F5F5"/>
+
+  <g transform="translate(24 24)">
+    <use xlink:href="#paper" fill="#FDFDFC" stroke="#E5E4DE"/>
+    <use xlink:href="#night" fill="#16181D"/>
+    <use xlink:href="#sample" fill="#1C1E22" stroke="#6E717A" color="#C85A36"/>
+    <use xlink:href="#sample" x="160" fill="#E8EBF2" stroke="#929AA8" color="#E07B59"/>
+    <text x="160" y="133" text-anchor="middle">原纸<tspan dx="10" fill="#5C6B6B" font-size="17" font-weight="400">Paper</tspan></text>
+  </g>
+  <g transform="translate(368 24)">
+    <use xlink:href="#paper" fill="#FBF8F2" stroke="#DFD7C8"/>
+    <use xlink:href="#night" fill="#1E1B18"/>
+    <use xlink:href="#sample" fill="#26211B" stroke="#746A5E" color="#B8562F"/>
+    <use xlink:href="#sample" x="160" fill="#EAE3D8" stroke="#A49A8E" color="#DB7F58"/>
+    <text x="160" y="133" text-anchor="middle">羊皮纸<tspan dx="10" fill="#5C6B6B" font-size="17" font-weight="400">Parchment</tspan></text>
+  </g>
+  <g transform="translate(712 24)">
+    <use xlink:href="#paper" fill="#FFF9FB" stroke="#E9D4DC"/>
+    <use xlink:href="#night" fill="#1D171A"/>
+    <use xlink:href="#sample" fill="#2A1F24" stroke="#7A666F" color="#C94E78"/>
+    <use xlink:href="#sample" x="160" fill="#F0E5EA" stroke="#A9949E" color="#E4769B"/>
+    <text x="160" y="133" text-anchor="middle">樱粉<tspan dx="10" fill="#5C6B6B" font-size="17" font-weight="400">Sakura</tspan></text>
+  </g>
+  <g transform="translate(24 184)">
+    <use xlink:href="#paper" fill="#F8FAFA" stroke="#D4DCDD"/>
+    <use xlink:href="#night" fill="#151B1C"/>
+    <use xlink:href="#sample" fill="#182121" stroke="#5C6B6B" color="#366D6B"/>
+    <use xlink:href="#sample" x="160" fill="#E3ECEC" stroke="#8FA3A3" color="#56A8A5"/>
+    <text x="160" y="133" text-anchor="middle">青瓷<tspan dx="10" fill="#5C6B6B" font-size="17" font-weight="400">Celadon</tspan></text>
+  </g>
+  <g transform="translate(368 184)">
+    <use xlink:href="#paper" fill="#F7FAF7" stroke="#D0DDD0"/>
+    <use xlink:href="#night" fill="#141A15"/>
+    <use xlink:href="#sample" fill="#19231B" stroke="#5B6C5E" color="#2F7449"/>
+    <use xlink:href="#sample" x="160" fill="#E2ECE4" stroke="#8DA191" color="#54AE76"/>
+    <text x="160" y="133" text-anchor="middle">松林<tspan dx="10" fill="#5C6B6B" font-size="17" font-weight="400">Forest</tspan></text>
+  </g>
+  <g transform="translate(712 184)">
+    <use xlink:href="#paper" fill="#FAFAFC" stroke="#D6D7E0"/>
+    <use xlink:href="#night" fill="#141519"/>
+    <use xlink:href="#sample" fill="#1C1D24" stroke="#626472" color="#4466CC"/>
+    <use xlink:href="#sample" x="160" fill="#E5E7F0" stroke="#9397A8" color="#6F8EF0"/>
+    <text x="160" y="133" text-anchor="middle">钴蓝<tspan dx="10" fill="#5C6B6B" font-size="17" font-weight="400">Cobalt</tspan></text>
+  </g>
+</svg>

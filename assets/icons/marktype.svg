@@ -1,57 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
   <defs>
-    <linearGradient id="paperGrad" x1="28" y1="18" x2="228" y2="238" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FDFEFE"/>
-      <stop offset="56%" stop-color="#F4F8F7"/>
-      <stop offset="100%" stop-color="#E6F1EF"/>
+    <linearGradient id="edge" x1="110" y1="12" x2="160" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#438F89"/>
+      <stop offset=".5" stop-color="#155352"/>
+      <stop offset="1" stop-color="#0A3638"/>
     </linearGradient>
-    <radialGradient id="ambientGlow" cx="192" cy="48" r="116" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6AA8A2" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#6AA8A2" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="ribbonGrad" x1="188" y1="14" x2="188" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6AA8A2"/>
-      <stop offset="100%" stop-color="#366D6B"/>
+    <linearGradient id="glaze" x1="72" y1="12" x2="174" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#40988D"/>
+      <stop offset=".5" stop-color="#206D69"/>
+      <stop offset="1" stop-color="#104245"/>
     </linearGradient>
-    <linearGradient id="inkGrad" x1="64" y1="78" x2="192" y2="168" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#223736"/>
-      <stop offset="100%" stop-color="#31504E"/>
+    <linearGradient id="spine" x1="80" y1="100" x2="66" y2="193" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#99BFB7"/>
+      <stop offset=".5" stop-color="#E2F2EB"/>
+      <stop offset="1" stop-color="#FFFFF9"/>
     </linearGradient>
-    <linearGradient id="celadonGrad" x1="128" y1="146" x2="188" y2="82" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#589A94"/>
-      <stop offset="100%" stop-color="#366D6B"/>
+    <linearGradient id="bookmark" x1="177" y1="99" x2="197" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#44AC99"/>
+      <stop offset=".5" stop-color="#77DDB7"/>
+      <stop offset="1" stop-color="#AEF2CB"/>
     </linearGradient>
-    <linearGradient id="ruleGrad" x1="64" y1="192" x2="140" y2="192" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#589A94"/>
-      <stop offset="100%" stop-color="#366D6B"/>
+    <linearGradient id="fold" x1="186" y1="74" x2="128" y2="115" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFEF8"/>
+      <stop offset=".5" stop-color="#EBF5EE"/>
+      <stop offset="1" stop-color="#9DC9BF"/>
     </linearGradient>
-    <clipPath id="cardClip">
-      <rect x="14" y="14" width="228" height="228" rx="54"/>
-    </clipPath>
+    <linearGradient id="paper" x1="52" y1="66" x2="125" y2="165" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset=".5" stop-color="#FFFEF8"/>
+      <stop offset="1" stop-color="#F1F8F1"/>
+    </linearGradient>
   </defs>
 
-  <!-- Soft moon-white celadon rice-paper squircle -->
-  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#paperGrad)"/>
-  <g clip-path="url(#cardClip)">
-    <rect x="14" y="14" width="228" height="228" fill="url(#ambientGlow)"/>
-    <!-- Delicate inner rim highlight -->
-    <rect x="15.2" y="15.2" width="225.6" height="225.6" rx="52.8" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="1.6"/>
-    <!-- Slim top-right celadon bookmark ribbon -->
-    <path d="M179 14 H197 V54 L188 46.5 L179 54 Z" fill="url(#ribbonGrad)"/>
-    <path d="M181.5 16.5 V49" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1.1" stroke-linecap="round"/>
-  </g>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#edge)"/>
+  <rect x="14" y="14" width="228" height="225" rx="54" fill="url(#glaze)"/>
+  <rect x="15" y="15" width="226" height="223" rx="53" stroke="#FFFFFF" stroke-opacity=".22" stroke-width="2"/>
 
-  <!-- Hairline celadon-mist frame -->
-  <rect x="14" y="14" width="228" height="228" rx="54" stroke="#C2D6D3" stroke-width="2.2"/>
-
-  <!-- Sculpted two-tone M monogram with concentric V-join and airy margins -->
-  <path d="M128 146 L185.25 84.5" stroke="url(#celadonGrad)" stroke-width="13" stroke-linecap="round"/>
-  <rect x="64" y="78" width="13.5" height="90" rx="5.5" fill="url(#inkGrad)"/>
-  <path d="M70.75 84.5 L128 146" stroke="url(#inkGrad)" stroke-width="13" stroke-linecap="round"/>
-  <rect x="178.5" y="78" width="13.5" height="90" rx="5.5" fill="url(#inkGrad)"/>
-
-  <!-- Slender typesetting baseline -->
-  <rect x="64" y="189" width="76" height="5.5" rx="2.75" fill="url(#ruleGrad)"/>
-  <rect x="148" y="189" width="28" height="5.5" rx="2.75" fill="#C2D6D3"/>
-  <circle cx="188.5" cy="191.75" r="3" fill="#4D8C86"/>
+  <!-- The book spine and bookmark form the two stems of the M. -->
+  <path fill="url(#spine)" d="M48 78 H84 V194 H48 Z"/>
+  <path fill="url(#bookmark)" d="M172 78 H208 V200 L190 184 L172 200 Z"/>
+  <path fill="url(#fold)" d="M116 131 L128 111 C150 78 177 60 208 60 V95 C184 100 163 118 145 143 L124 145 Z"/>
+  <path fill="url(#paper)" d="M48 60 C79 60 106 78 128 111 Q137 124 145 143 C139 151 133 161 128 170 C107 132 80 102 48 95 Z"/>
 </svg>

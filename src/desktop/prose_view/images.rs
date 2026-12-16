@@ -10,21 +10,69 @@ use crate::desktop::writer::{Changed, Writer};
 use crate::rich_editor::model::Node;
 use gpui_kit::{component::Sizable, prelude::*, *};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
-fn cached_image_dimensions(writer: &Writer, path: &std::path::Path) -> Option<(u32, u32)> {
-    const MAX_IMAGE_DIMS: usize = 256;
-    let mut cache = writer.image_dims.borrow_mut();
-    if let Some(&dims) = cache.get(path) {
-        return dims;
+const IMAGE_RECHECK: Duration = Duration::from_secs(2);
+
+struct ImageInfo {
+    checked: Instant,
+    stamp: Option<(u64, Option<SystemTime>)>,
+    dimensions: Option<(u32, u32)>,
+}
+
+// GPUI caches decoded images by path across all documents and windows.
+#[derive(Default)]
+struct ImageDimensions(HashMap<PathBuf, ImageInfo>);
+
+impl Global for ImageDimensions {}
+
+impl ImageDimensions {
+    /// Returns the layout size and whether GPUI needs a fresh decode.
+    fn lookup(&mut self, path: &Path, now: Instant) -> (Option<(u32, u32)>, bool) {
+        let previous = self.0.get_mut(path);
+        if let Some(info) = &previous
+            && now.duration_since(info.checked) < IMAGE_RECHECK
+        {
+            return (info.dimensions, false);
+        }
+
+        let stamp = path.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+        if let Some(info) = previous {
+            info.checked = now;
+            if info.stamp == stamp {
+                return (info.dimensions, false);
+            }
+        } else if self.0.len() >= 256 {
+            // Keep active images so large documents don't restart pending loads every frame.
+            self.0
+                .retain(|_, entry| now.duration_since(entry.checked) < Duration::from_secs(30));
+        }
+
+        let dimensions = image::image_dimensions(path)
+            .ok()
+            .filter(|&(w, h)| w > 0 && h > 0);
+        self.0.insert(
+            path.to_owned(),
+            ImageInfo {
+                checked: now,
+                stamp,
+                dimensions,
+            },
+        );
+        (dimensions, true)
     }
-    let probed = image::image_dimensions(path)
-        .ok()
-        .filter(|&(w, h)| w > 0 && h > 0);
-    if cache.len() >= MAX_IMAGE_DIMS {
-        cache.clear();
+}
+
+fn cached_image_dimensions(cx: &mut App, path: &Path) -> Option<(u32, u32)> {
+    let (dimensions, reload) = cx
+        .default_global::<ImageDimensions>()
+        .lookup(path, Instant::now());
+    if reload {
+        ImageSource::from(path.to_owned()).remove_asset(cx);
     }
-    cache.insert(path.to_path_buf(), probed);
-    probed
+    dimensions
 }
 
 fn fit_image_size(nat: (u32, u32), max_w: f32, max_h: f32, custom_w: Option<f32>) -> (f32, f32) {
@@ -34,9 +82,9 @@ fn fit_image_size(nat: (u32, u32), max_w: f32, max_h: f32, custom_w: Option<f32>
         let h = w * (nh / nw);
         if h > max_h {
             let s = max_h / h;
-            return ((w * s).round(), max_h.round());
+            return ((w * s).round().max(1.), max_h.round().max(1.));
         }
-        return (w.round(), h.round());
+        return (w.round(), h.round().max(1.));
     }
     let scale = (max_w / nw).min(max_h / nh).min(1.0);
     ((nw * scale).round().max(1.), (nh * scale).round().max(1.))
@@ -60,10 +108,7 @@ fn resolve_local_image_path(
     base_dir: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
     use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::time::{Duration, Instant};
     const MAX_ENTRIES: usize = 256;
-    const TTL: Duration = Duration::from_secs(2);
 
     let trimmed = src.trim();
     if trimmed.is_empty() {
@@ -85,7 +130,7 @@ fn resolve_local_image_path(
     if let Some(hit) = CACHE.with(|cell| {
         cell.borrow()
             .get(&key)
-            .filter(|(ts, _)| now.duration_since(*ts) < TTL)
+            .filter(|(ts, _)| now.duration_since(*ts) < IMAGE_RECHECK)
             .map(|(_, path)| path.clone())
     }) {
         return hit;
@@ -211,7 +256,7 @@ pub(in crate::desktop) fn render_inline_badge_image(
     }
 
     if let Some(path) = ready_path {
-        let natural = cached_image_dimensions(writer, &path);
+        let natural = cached_image_dimensions(cx, &path);
         let (w, h) = match natural {
             Some((nw, nh)) if nh > 0 => {
                 let (nw, nh) = (nw as f32, nh as f32);
@@ -226,7 +271,7 @@ pub(in crate::desktop) fn render_inline_badge_image(
             .object_fit(ObjectFit::Contain)
             .rounded(px(3.));
         if let Some(w) = w {
-            el = el.w(px(w));
+            el = el.w(px(w)).aspect_ratio(w / h);
         }
         return div()
             .id(("inline-badge", id_seed))
@@ -525,15 +570,17 @@ pub(in crate::desktop) fn render_image_card(
         );
         let max_w = (avail_col - 4.).max(180.);
         let max_h = 480.0_f32;
-        let fitted = cached_image_dimensions(writer, &path)
+        let fitted = cached_image_dimensions(cx, &path)
             .map(|nat| fit_image_size(nat, max_w, max_h, custom_width));
 
         let img_el = match fitted {
             Some((w, h)) => img(ImageSource::from(path))
                 .w(px(w))
                 .h(px(h))
+                // A stale intrinsic aspect ratio can otherwise enlarge the image after layout.
+                .aspect_ratio(w / h)
                 .rounded(px(6.))
-                .object_fit(ObjectFit::Fill),
+                .object_fit(ObjectFit::Contain),
             None => img(ImageSource::from(path))
                 .max_h(px(max_h))
                 .max_w_full()
@@ -572,6 +619,8 @@ pub(in crate::desktop) fn render_image_card(
                     .child(
                         div()
                             .id(("pm-img-hit", node_pos))
+                            .when_some(fitted, |d, (w, h)| d.w(px(w)).h(px(h)))
+                            .overflow_hidden()
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -845,5 +894,54 @@ pub(in crate::desktop) fn render_image_card(
                 },
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IMAGE_RECHECK, ImageDimensions, fit_image_size};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn replacing_an_image_refreshes_dimensions_and_requests_a_new_decode_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.png");
+        let mut cache = ImageDimensions::default();
+        let start = Instant::now();
+        image::GrayImage::new(518, 427).save(&path).unwrap();
+        assert_eq!(cache.lookup(&path, start), (Some((518, 427)), true));
+
+        image::GrayImage::new(2280, 1332).save(&path).unwrap();
+        assert_eq!(cache.lookup(&path, start), (Some((518, 427)), false));
+        let (size, reload) = cache.lookup(&path, start + IMAGE_RECHECK);
+        assert!(reload);
+        assert_eq!(size, Some((2280, 1332)));
+        assert_eq!(
+            fit_image_size(size.unwrap(), 756., 480., None),
+            (756., 442.)
+        );
+        assert_eq!(
+            cache.lookup(&path, start + IMAGE_RECHECK * 2),
+            (size, false)
+        );
+
+        // An edit can also leave both the pixel dimensions and file length unchanged.
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(cache.lookup(&path, start + IMAGE_RECHECK * 3), (size, true));
+    }
+
+    #[test]
+    fn custom_image_sizes_always_have_a_valid_layout_ratio() {
+        for natural in [(1, 100_000), (100_000, 1)] {
+            let (w, h) = fit_image_size(natural, 756., 480., Some(400.));
+            assert!((1.0..=400.).contains(&w));
+            assert!((1.0..=480.).contains(&h));
+        }
     }
 }
