@@ -115,6 +115,8 @@ pub(in crate::desktop) struct ProseLayout {
     pub top_blocks: Vec<(usize, Bounds<Pixels>)>,
     /// Exact visual bounding boxes `(table_node_pos, bounds)` of rendered tables.
     pub table_bounds: Vec<(usize, Bounds<Pixels>)>,
+    /// Used to place the selected image toolbar without moving the document.
+    pub image_bounds: Vec<(usize, Bounds<Pixels>)>,
     /// Persistent per-top-level-block height cache (in px) for large-document virtualization.
     pub measured_heights: Vec<f32>,
     /// End position and cumulative drag units for the prefix already scrolled past.
@@ -132,6 +134,7 @@ impl ProseLayout {
         self.blocks.clear();
         self.top_blocks.clear();
         self.table_bounds.clear();
+        self.image_bounds.clear();
         self.frame_block_spans.clear();
     }
 

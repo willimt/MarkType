@@ -1,7 +1,7 @@
 ; MarkType Windows Inno Setup Script
 
 #ifndef AppVersion
-  #define AppVersion "0.4.2"
+  #define AppVersion "0.5.0"
 #endif
 #ifndef AppNumericVersion
   #define AppNumericVersion AppVersion
@@ -49,6 +49,7 @@ Source: "..\..\dist\MarkType\docs\ARCHITECTURE.md"; DestDir: "{app}\docs"; Flags
 Source: "..\..\dist\MarkType\docs\PERFORMANCE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\images\workbench-overview.svg"; DestDir: "{app}\docs\images"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\images\markdown-comparison.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\images\image-workflow.svg"; DestDir: "{app}\docs\images"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\images\templates-technical.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\images\templates-writing.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\images\formal-spec-detail.png"; DestDir: "{app}\docs\images"; Flags: ignoreversion

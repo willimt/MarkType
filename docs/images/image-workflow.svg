@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="454" viewBox="0 0 1200 454"
+     role="img" aria-labelledby="title desc" font-family="'Microsoft YaHei','PingFang SC','Segoe UI',sans-serif"
+     fill="#1b3333" font-size="21">
+  <title id="title">在正文中调整图片，拖入或粘贴时选择保存位置</title>
+  <desc id="desc">左边是带有四角缩放手柄和图片工具栏的河谷插图。右边选择了每次询问，粘贴时可保存到本地或上传到腾讯云 COS。</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#bbdcd7"/><stop offset="1" stop-color="#fff0cb"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#f2e9cc"/><stop offset="1" stop-color="#8abcb5"/>
+    </linearGradient>
+    <clipPath id="photo"><rect x="74" y="133" width="474" height="238" rx="7"/></clipPath>
+  </defs>
+  <rect width="1200" height="454" rx="20" fill="#e5efec"/>
+  <g fill="#f9fbfa" stroke="#cddfda">
+    <rect x="21" y="21" width="578" height="412" rx="14"/>
+    <rect x="619" y="21" width="560" height="412" rx="14"/>
+  </g>
+  <g font-weight="bold" font-size="24" fill="#255c57">
+    <text x="52" y="67">拖动四角，等比缩放</text>
+    <text x="650" y="67">拖入图片与粘贴截图</text>
+  </g>
+  <g clip-path="url(#photo)">
+    <rect x="74" y="133" width="474" height="238" fill="url(#sky)"/>
+    <circle cx="403" cy="195" r="28" fill="#fffbdf"/>
+    <path fill="#afcbc0" d="M74 212 148 185 212 224 266 202 329 229 381 206 437 234 515 175 548 184V296H74Z"/>
+    <path fill="#74a49a" d="M74 183Q131 196 193 231T311 256Q350 244 399 237T548 202V297H74Z"/>
+    <path fill="#44827a" d="M74 217Q171 267 318 268Q425 263 548 221V302H74Z"/>
+    <path fill="url(#water)" d="M74 274H548V371H74Z"/>
+    <path fill="#285d58" d="M74 246Q143 288 293 293L74 322ZM548 253Q495 278 367 286Q473 289 548 303Z"/>
+    <path fill="#1e4a46" d="M74 302Q130 297 195 322T366 371H74ZM548 292Q509 317 423 323T260 371H548Z"/>
+    <path d="M352 280h55m-46 8h27m-145 14h117m-39 8h71m-105 10h45" stroke="#f9f4d9" stroke-width="3" stroke-linecap="round"/>
+    <path d="M234 184q8 -2 13 5 5 -8 13 -8m8-12q5 -1 9 4 4 -6 9 -6" fill="none" stroke="#3a726c" stroke-width="2.5" stroke-linecap="round"/>
+  </g>
+  <g stroke="#27796e" stroke-width="2.5">
+    <rect x="74" y="133" width="474" height="238" rx="7" fill="none"/>
+    <g fill="white">
+      <circle cx="74" cy="133" r="7"/><circle cx="548" cy="133" r="7"/>
+      <circle cx="74" cy="371" r="7"/><circle cx="548" cy="371" r="7"/>
+    </g>
+  </g>
+  <path d="M531 353l35 35m-35 -23v-12h12m11 35h12v-12" fill="none" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M531 353l35 35m-35 -23v-12h12m11 35h12v-12" fill="none" stroke="#153f3b" stroke-width="3.5" stroke-linejoin="round"/>
+  <text x="311" y="408" text-anchor="middle" font-size="19" fill="#526d69">清晨的河谷</text>
+  <g transform="translate(99 81)">
+    <rect width="424" height="46" rx="11" fill="#fff" stroke="#cadbd6" stroke-width="1.5"/>
+    <rect x="90" y="5" width="36" height="36" rx="6" fill="#d6ede6"/>
+    <path d="M16 27l15-15 5 5-15 15-6 1zm11-11 5 5M56 15h22M56 23h14M56 31h22M97 15h22M101 23h14M97 31h22M137 15h22M145 23h14M137 31h22M348 19v-6h6m8 0h6v6m0 8v6h-6m-8 0h-6v-6M387 16h21m-18 1 2 16h12l2-16m-12-5h7" fill="none" stroke="#2e605a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M177 10v26m152-26v26" stroke="#cadbd6" stroke-width="1.5"/>
+    <text x="193" y="30">小</text><text x="234" y="30">中</text><text x="274" y="30">原宽</text>
+  </g>
+  <text x="650" y="126">保存位置</text>
+  <rect x="798" y="88" width="348" height="58" rx="12" fill="#ebf1ef"/>
+  <rect x="903" y="93" width="138" height="48" rx="9" fill="#fff" stroke="#b7d2ca"/>
+  <g text-anchor="middle">
+    <text x="851" y="125">本地</text>
+    <text x="972" y="125" font-weight="bold" fill="#216d62">每次询问</text>
+    <text x="1093" y="125">远程</text>
+  </g>
+  <rect x="649" y="174" width="499" height="224" rx="14" fill="#fff" stroke="#cadbd6" stroke-width="1.5"/>
+  <text x="676" y="219" font-size="23" font-weight="bold">保存剪贴板图片</text>
+  <path d="M676 237H1120" stroke="#dae5e1" stroke-width="1.5"/>
+  <g font-size="20" fill="#48655f">
+    <text x="676" y="274">上传到存储桶「notes-1250000000」并插入</text>
+    <text x="676" y="303">HTTPS 链接，或将图片保存在文稿旁。</text>
+  </g>
+  <rect x="795" y="326" width="145" height="48" rx="9" fill="#276e64"/>
+  <rect x="952" y="326" width="168" height="48" rx="9" fill="#f7faf9" stroke="#bccfca"/>
+  <g text-anchor="middle" font-size="20">
+    <text x="744" y="358" fill="#526d69">取消</text>
+    <text x="867" y="358" fill="#fff">保存到本地</text>
+    <text x="1036" y="358">上传到 COS</text>
+  </g>
+</svg>

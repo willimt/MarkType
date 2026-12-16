@@ -566,7 +566,7 @@ impl Writer {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        if self.read_only {
+        if self.read_only || self.input_blocked {
             return;
         }
         let clipboard_item = c.read_from_clipboard();
@@ -585,74 +585,17 @@ impl Writer {
             }
             return;
         }
-        // 1. Clipboard bitmap image (e.g. screenshot / copied image)
-        if let Some(item) = &clipboard_item {
-            for entry in item.entries() {
-                if let ClipboardEntry::Image(img) = entry
-                    && !img.bytes.is_empty()
-                {
-                    let payload = if let Some(format) = crate::desktop::media::MediaFormat::sniff(
-                        &img.bytes, None,
-                    )
-                    .or(match img.format {
-                        ImageFormat::Png => Some(crate::desktop::media::MediaFormat::Png),
-                        ImageFormat::Jpeg => Some(crate::desktop::media::MediaFormat::Jpeg),
-                        ImageFormat::Webp => Some(crate::desktop::media::MediaFormat::Webp),
-                        ImageFormat::Gif => Some(crate::desktop::media::MediaFormat::Gif),
-                        ImageFormat::Svg => Some(crate::desktop::media::MediaFormat::Svg),
-                        _ => None,
-                    }) {
-                        Some((img.bytes.clone(), format))
-                    } else if img.format == ImageFormat::Bmp || img.bytes.starts_with(b"BM") {
-                        transcode_bmp_to_png(&img.bytes)
-                            .map(|png| (png, crate::desktop::media::MediaFormat::Png))
-                    } else {
-                        None
-                    };
-                    if let Some((bytes, format)) = payload {
-                        self.slash = None;
-                        c.emit(Changed::PasteImage(crate::desktop::media::ImagePayload {
-                            bytes,
-                            format,
-                            alt: String::new(),
-                            original_name: None,
-                        }));
-                        return;
-                    }
-                }
-            }
-            // 2. Copied image file(s) from Finder / File Explorer
-            let mut pasted_images = Vec::new();
-            for entry in item.entries() {
-                if let ClipboardEntry::ExternalPaths(ext) = entry {
-                    for path in ext.paths() {
-                        if crate::desktop::media::is_image_path(path) {
-                            pasted_images.push(path.clone());
-                        }
-                    }
-                }
-            }
-            if !pasted_images.is_empty() {
+        let entries = clipboard_item
+            .as_ref()
+            .map_or(&[][..], |item| item.entries());
+        if let Some(event) = clipboard_image(entries) {
+            if self.prose.preedit().is_none() && self.editor.marked_range().is_none() {
                 self.slash = None;
-                c.emit(Changed::PasteImageFiles(pasted_images));
-                return;
+                c.emit(event);
             }
-        }
-        // 2b. Native Windows bitmap/DIB screenshot fallback (e.g. Snipping Tool / Win+Shift+S)
-        #[cfg(target_os = "windows")]
-        if let Ok(Some(png_bytes)) = marktype_win::clipboard::read_clipboard_image_png()
-            && !png_bytes.is_empty()
-        {
-            self.slash = None;
-            c.emit(Changed::PasteImage(crate::desktop::media::ImagePayload {
-                bytes: png_bytes,
-                format: crate::desktop::media::MediaFormat::Png,
-                alt: String::new(),
-                original_name: None,
-            }));
             return;
         }
-        // 3. Standard text / rich Markdown paste
+        // Standard text / rich Markdown paste
         if let Some(text) = clipboard_item.as_ref().and_then(|item| item.text()) {
             self.slash = None;
             if self.is_prose_mode() {
@@ -763,6 +706,64 @@ impl Writer {
     }
 }
 
+fn clipboard_image(entries: &[ClipboardEntry]) -> Option<Changed> {
+    use crate::desktop::media::{ImagePayload, MediaFormat, is_image_path};
+
+    // Windows may offer a file list and a bitmap preview of the same copy.
+    // Keep the whole list on the local file path, never upload its preview.
+    let mut files = Vec::new();
+    let mut has_files = false;
+    for entry in entries {
+        if let ClipboardEntry::ExternalPaths(ext) = entry {
+            has_files |= !ext.paths().is_empty();
+            files.extend(ext.paths().iter().filter(|p| is_image_path(p)).cloned());
+        }
+    }
+    if has_files {
+        return (!files.is_empty()).then_some(Changed::PasteImageFiles(files));
+    }
+
+    let bitmap = |bytes, format| {
+        Changed::PasteImage(std::sync::Arc::new(ImagePayload {
+            bytes,
+            format,
+            alt: "image".into(),
+            original_name: None,
+        }))
+    };
+    for entry in entries {
+        let ClipboardEntry::Image(img) = entry else {
+            continue;
+        };
+        if img.bytes.is_empty() {
+            continue;
+        }
+        if let Some(format) = MediaFormat::sniff(&img.bytes, None).or(match img.format {
+            ImageFormat::Png => Some(MediaFormat::Png),
+            ImageFormat::Jpeg => Some(MediaFormat::Jpeg),
+            ImageFormat::Webp => Some(MediaFormat::Webp),
+            ImageFormat::Gif => Some(MediaFormat::Gif),
+            ImageFormat::Svg => Some(MediaFormat::Svg),
+            _ => None,
+        }) {
+            return Some(bitmap(img.bytes.clone(), format));
+        }
+        if (img.format == ImageFormat::Bmp || img.bytes.starts_with(b"BM"))
+            && let Some(png) = transcode_bmp_to_png(&img.bytes)
+        {
+            return Some(bitmap(png, MediaFormat::Png));
+        }
+    }
+    // Native Windows bitmap/DIB fallback for Snipping Tool and Win+Shift+S.
+    #[cfg(target_os = "windows")]
+    if let Ok(Some(png)) = marktype_win::clipboard::read_clipboard_image_png()
+        && !png.is_empty()
+    {
+        return Some(bitmap(png, MediaFormat::Png));
+    }
+    None
+}
+
 /// Transcode a Windows clipboard BMP (`CF_DIB` wrapped with a 14-byte `BM` header)
 /// into a compact lossless PNG so direct screenshot pastes work seamlessly.
 pub(super) fn transcode_bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
@@ -840,4 +841,27 @@ pub(super) fn transcode_bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
     )
     .ok()?;
     Some(png_bytes)
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[::core::prelude::v1::test]
+    fn file_list_wins_over_its_bitmap_preview_in_either_order() {
+        let bitmap = ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1]));
+        let paths = [PathBuf::from("one.png"), PathBuf::from("two.jpg")];
+        let files = ClipboardEntry::ExternalPaths(ExternalPaths(paths.iter().cloned().collect()));
+        for entries in [[bitmap.clone(), files.clone()], [files, bitmap.clone()]] {
+            let Some(Changed::PasteImageFiles(found)) = clipboard_image(&entries) else {
+                panic!("the preview must not be treated as a screenshot")
+            };
+            assert_eq!(found, paths);
+        }
+        assert!(matches!(
+            clipboard_image(&[bitmap]),
+            Some(Changed::PasteImage(_))
+        ));
+    }
 }

@@ -395,8 +395,19 @@ pub(super) fn markdown_options() -> Options {
 }
 
 /// Share plain text between title inference, duplicate detection and link slugs.
-pub(super) fn append_heading_text(plain: &mut String, event: &Event<'_>) {
+pub(super) fn append_heading_text(
+    plain: &mut String,
+    image_start: &mut Option<usize>,
+    event: &Event<'_>,
+) {
     match event {
+        Event::Start(Tag::Image { .. }) => *image_start = Some(plain.len()),
+        Event::End(TagEnd::Image) => {
+            if let Some(start) = image_start.take() {
+                let (caption, _) = crate::image_size::split_alt_size(&plain[start..]);
+                plain.truncate(start + caption.len());
+            }
+        }
         Event::Text(text) => crate::export::highlight_runs(text, |run, _| plain.push_str(run)),
         Event::Code(code) | Event::InlineMath(code) => plain.push_str(code),
         Event::SoftBreak | Event::HardBreak => plain.push(' '),
@@ -449,11 +460,12 @@ fn scan_headings_and_anchors(
     let mut heading_idx = 0usize;
     let mut in_heading = false;
     let mut heading_plain = String::new();
+    let mut image_start = None;
     let mut hide_title = false;
 
     for (position, event) in Parser::new_ext(body_md, md_opts).enumerate() {
         if in_heading {
-            append_heading_text(&mut heading_plain, &event);
+            append_heading_text(&mut heading_plain, &mut image_start, &event);
             // Plain title text cannot preserve inline media or footnotes.
             if heading_idx == 1
                 && matches!(title, OpeningTitle::Auto(_))
@@ -664,6 +676,7 @@ pub(super) fn compile_markdown_to_typst_localized(
                     image.alt.push_str(&t);
                 }
                 Event::End(TagEnd::Image) => {
+                    image.finish_markdown_alt();
                     let in_cell = table_buf.as_ref().is_some_and(|t| t.in_cell);
                     let ends_at_para =
                         matches!(events.peek(), Some((Event::End(TagEnd::Paragraph), _)));
@@ -1267,6 +1280,42 @@ mod tests {
             compile_typst_to_pdf(&path, &typ, &pdf)
                 .unwrap_or_else(|error| panic!("{}: {error}", template.id));
         }
+    }
+
+    #[test]
+    fn markdown_image_sizes_scale_to_the_column_without_changing_captions() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("figure.svg"), "<svg/>").unwrap();
+        let md = "![|640](figure.svg)\n\n![图注|640](figure.svg)\n\n![图注|640x480](figure.svg)";
+        let result = compile_markdown_to_typst(md, Some(dir.path()), dir.path(), false, None);
+        assert!(result.warnings.is_empty());
+        let body = result.body;
+        assert_eq!(
+            body.matches("width: calc.min(480pt, size.width)").count(),
+            3
+        );
+        assert_eq!(body.matches("alt: \"图注\"").count(), 2);
+        assert_eq!(body.matches("caption: [图注]").count(), 2);
+        assert_eq!(body.matches("#figure(").count(), 2);
+        assert!(!body.contains("|640") && !body.contains("height:"));
+    }
+
+    #[test]
+    fn image_width_is_not_part_of_the_cover_title_links_or_missing_image_label() {
+        use crate::export::typst::frontmatter::infer_first_heading;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("figure.svg"), "<svg/>").unwrap();
+        let md = "# A ![**Map**|640x480](figure.svg)\n\n[Jump](#a-map)\n\n\
+                  ![图注|640](https://example.org/a.svg)";
+        assert_eq!(infer_first_heading(md).as_deref(), Some("A Map"));
+        let result = compile_markdown_to_typst(md, Some(dir.path()), dir.path(), false, None);
+        assert!(result.body.contains("width: 480pt, alt: \"Map\""));
+        assert!(result.body.contains("#link(<mt-h-1>)[Jump]"));
+        assert!(result.body.contains("\\[Image: 图注\\]"));
+        assert!(!result.body.contains("|640"));
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("https://example.org/a.svg"));
     }
 
     #[test]

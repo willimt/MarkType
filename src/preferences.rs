@@ -25,6 +25,50 @@ pub enum LineEndingPref {
     Crlf,
 }
 
+/// Inserting a new image is independent of loading URLs in an existing document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageDestination {
+    #[default]
+    Local,
+    Ask,
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageProvider {
+    #[default]
+    S3,
+    TencentCos,
+    AliyunOss,
+}
+
+/// Public connection details only. Credentials stay outside preferences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3Settings {
+    pub provider: StorageProvider,
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub prefix: String,
+    pub public_base_url: String,
+}
+
+impl Default for S3Settings {
+    fn default() -> Self {
+        Self {
+            provider: StorageProvider::S3,
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: "auto".into(),
+            prefix: "images".into(),
+            public_base_url: String::new(),
+        }
+    }
+}
+
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 252.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 180.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
@@ -248,6 +292,8 @@ pub struct Preferences {
     pub column_tier: ColumnTier,
     pub external_open_readonly: bool,
     pub allow_remote_images: bool,
+    pub image_destination: ImageDestination,
+    pub s3: S3Settings,
     pub assets_subdir: String,
     pub line_ending: LineEndingPref,
     pub default_typst_template: String,
@@ -289,6 +335,8 @@ impl Default for Preferences {
             column_tier: ColumnTier::Standard,
             external_open_readonly: true,
             allow_remote_images: false,
+            image_destination: ImageDestination::Local,
+            s3: S3Settings::default(),
             assets_subdir: "assets".into(),
             line_ending: LineEndingPref::Preserve,
             default_typst_template: "tech-doc".into(),
@@ -900,6 +948,73 @@ mod tests {
         assert!(loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version, None);
         assert_eq!(loaded.last_update_check_epoch, 0);
+    }
+
+    #[test]
+    fn remote_previews_do_not_enable_uploads_in_older_preferences() {
+        let prefs: Preferences = serde_json::from_str(r#"{"allow_remote_images":true}"#).unwrap();
+        assert!(prefs.allow_remote_images);
+        assert_eq!(prefs.image_destination, ImageDestination::Local);
+        assert_eq!(prefs.s3, S3Settings::default());
+    }
+
+    #[test]
+    fn image_destination_and_public_storage_settings_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let s3: S3Settings = serde_json::from_str(
+            r#"{
+            "endpoint": "https://storage.example.org",
+            "bucket": "photos",
+            "public_base_url": "https://cdn.example.org",
+            "access_key": "ignored",
+            "secret_key": "ignored"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(s3.provider, StorageProvider::S3);
+        assert_eq!(s3.region, "auto");
+        assert_eq!(s3.prefix, "images");
+        for (destination, key) in [
+            (ImageDestination::Local, "local"),
+            (ImageDestination::Ask, "ask"),
+            (ImageDestination::Remote, "remote"),
+        ] {
+            let prefs = Preferences {
+                image_destination: destination,
+                s3: s3.clone(),
+                ..Default::default()
+            };
+            save_preferences(dir.path(), &prefs).unwrap();
+            let saved = fs::read_to_string(preferences_path(dir.path())).unwrap();
+            assert!(!saved.contains("ignored"));
+            let data: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(data["image_destination"], key);
+            assert_eq!(data["s3"].as_object().unwrap().len(), 6);
+            let loaded = read_preferences(dir.path()).unwrap();
+            assert_eq!(loaded.image_destination, destination);
+            assert_eq!(loaded.s3, s3);
+            assert!(!loaded.allow_remote_images);
+        }
+    }
+
+    #[test]
+    fn storage_provider_roundtrips_without_an_explicit_endpoint() {
+        for (provider, name, region) in [
+            (StorageProvider::TencentCos, "tencent-cos", "ap-guangzhou"),
+            (StorageProvider::AliyunOss, "aliyun-oss", "cn-hangzhou"),
+        ] {
+            let settings = S3Settings {
+                provider,
+                region: region.into(),
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["provider"], name);
+            assert_eq!(
+                serde_json::from_value::<S3Settings>(json).unwrap(),
+                settings
+            );
+        }
     }
 
     #[test]

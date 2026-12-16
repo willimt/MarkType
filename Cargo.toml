@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "marktype"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -24,6 +24,7 @@ desktop = [
     "dep:url",
     "dep:image",
     "dep:ureq",
+    "dep:ring",
 ]
 
 [[bin]]
@@ -32,6 +33,7 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [dependencies]
+ring = { version = "0.17.14", optional = true }
 pulldown-cmark = { version = "0.13.0", default-features = false }
 markdown = "=1.0.0"
 html5ever = "=0.27.0"

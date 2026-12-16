@@ -222,6 +222,7 @@ impl Writer {
     ) {
         cx.stop_propagation();
         self.scroll_anim = None;
+        self.image_resize = None;
         self.selected_card = None;
         self.table_picker = false;
         if self.uses_prose_canvas() {
@@ -376,6 +377,14 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(mut drag) = self.image_resize.take() {
+            if event.pressed_button == Some(MouseButton::Left) && drag.valid_for(self) {
+                drag.update(event.position);
+                self.image_resize = Some(drag);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(drag) = &mut self.block_drag {
             let dx = f32::from(event.position.x - drag.start_pos.x);
             let dy = f32::from(event.position.y - drag.start_pos.y);
@@ -465,7 +474,24 @@ impl Writer {
             cx.notify();
         }
     }
-    pub(super) fn finish_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut drag) = self.image_resize.take() {
+            drag.update(event.position);
+            if drag.valid_for(self)
+                && let Some(key) = drag.commit(&mut self.prose)
+            {
+                self.selected_card = Some(self.card_target(key));
+                self.after_prose_edit(window, cx);
+                self.reveal = false;
+            }
+            cx.notify();
+            return;
+        }
         if let Some(drag) = self.block_drag.take() {
             if drag.dragging
                 && !self.read_only

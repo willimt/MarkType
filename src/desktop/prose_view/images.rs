@@ -6,7 +6,8 @@ use crate::desktop::controls::IconButton;
 use crate::desktop::media::RemoteImageState;
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::{ButtonScale, ButtonTone, UiButton};
-use crate::desktop::writer::{Changed, Writer};
+use crate::desktop::writer::{CardTarget, Changed, ImageCorner, ImageResize, Writer};
+use crate::image_size::MAX_IMAGE_WIDTH;
 use crate::rich_editor::model::Node;
 use gpui_kit::{component::Sizable, prelude::*, *};
 use serde_json::Value;
@@ -78,7 +79,7 @@ fn cached_image_dimensions(cx: &mut App, path: &Path) -> Option<(u32, u32)> {
 fn fit_image_size(nat: (u32, u32), max_w: f32, max_h: f32, custom_w: Option<f32>) -> (f32, f32) {
     let (nw, nh) = (nat.0 as f32, nat.1 as f32);
     if let Some(cw) = custom_w {
-        let w = cw.min(max_w).max(64.);
+        let w = cw.min(max_w).max(1.);
         let h = w * (nh / nw);
         if h > max_h {
             let s = max_h / h;
@@ -310,14 +311,117 @@ pub(in crate::desktop) fn render_inline_badge_image(
         .into_any_element()
 }
 
+fn edit_image_button(
+    node_pos: usize,
+    target: CardTarget,
+    p: Palette,
+    cx: &Context<Writer>,
+) -> impl IntoElement {
+    div()
+        .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+        .child(
+            IconButton::new(
+                ("img-edit", node_pos),
+                "edit",
+                crate::desktop::editor_i18n::current().img_edit_tip,
+                p,
+            )
+            .compact()
+            .on_click(cx.listener(move |s, _, _, c| {
+                if s.is_prose_mode() && !s.input_blocked && target.resolve(&s.prose).is_some() {
+                    c.emit(Changed::EditImage(node_pos));
+                }
+            })),
+        )
+}
+
+fn resize_handles(
+    card: CardTarget,
+    node_pos: usize,
+    size: (f32, f32),
+    natural: (u32, u32),
+    max_width: f32,
+    p: Palette,
+    cx: &Context<Writer>,
+) -> Vec<AnyElement> {
+    let mut handles = Vec::with_capacity(4);
+    for (id, left, top) in [
+        ("img-nw", true, true),
+        ("img-ne", false, true),
+        ("img-sw", true, false),
+        ("img-se", false, false),
+    ] {
+        let corner = ImageCorner { left, top };
+        handles.push(
+            div()
+                .id((id, node_pos))
+                .absolute()
+                .size(px(18.))
+                .when(left, |d| d.left(px(-9.)))
+                .when(!left, |d| d.right(px(-9.)))
+                .when(top, |d| d.top(px(-9.)))
+                .when(!top, |d| d.bottom(px(-9.)))
+                .when(left == top, |d| d.cursor_nwse_resize())
+                .when(left != top, |d| d.cursor_nesw_resize())
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(10.))
+                        .rounded(px(3.))
+                        .border_2()
+                        .border_color(rgb(p.accent))
+                        .bg(rgb(p.paper)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, event: &MouseDownEvent, w, c| {
+                        c.stop_propagation();
+                        let drag = ImageResize::new(
+                            card,
+                            node_pos,
+                            corner,
+                            event.position,
+                            size,
+                            natural,
+                            max_width,
+                        );
+                        if drag.valid_for(s) {
+                            s.scroll_anim = None;
+                            s.dragging = false;
+                            s.drag_anchor = None;
+                            s.image_resize = Some(drag);
+                            s.focus(w, c);
+                            c.notify();
+                        }
+                    }),
+                )
+                .into_any_element(),
+        );
+    }
+    handles
+}
+
+/// Synthetic IDs in a composite HTML preview are never document offsets.
+pub(in crate::desktop) enum ImageLocation {
+    Document(usize),
+    HtmlPreview(usize),
+}
+
 pub(in crate::desktop) fn render_image_card(
     writer: &Writer,
     node: &Node,
-    node_pos: usize,
+    location: ImageLocation,
     delete_pos: Option<usize>,
     p: Palette,
     cx: &mut Context<Writer>,
 ) -> AnyElement {
+    let (node_pos, editable) = match location {
+        ImageLocation::Document(pos) => (pos, writer.is_prose_mode() && !writer.input_blocked),
+        ImageLocation::HtmlPreview(seed) => (seed, false),
+    };
     let select_key = delete_pos.unwrap_or(node_pos);
     let card = writer.card_target(select_key);
     let src = node
@@ -344,7 +448,7 @@ pub(in crate::desktop) fn render_image_card(
                 v.as_str()
                     .and_then(|s| s.trim().trim_end_matches("px").parse().ok())
             })
-            .map(|w| w.clamp(80, 1200) as f32)
+            .map(|w| w.clamp(1, u64::from(MAX_IMAGE_WIDTH)) as f32)
     });
     let is_http = crate::desktop::media::is_allowed_remote_url(&src);
     let is_other_remote =
@@ -384,11 +488,12 @@ pub(in crate::desktop) fn render_image_card(
         let lb_path = path.clone();
         let lb_alt = alt.clone();
         let lb_url = src.clone();
-        let lb_path_btn = path.clone();
-        let lb_alt_btn = alt.clone();
-        let lb_url_btn = src.clone();
-        let copy_url = src.clone();
-        let is_selected = !writer.read_only && writer.selected_card == Some(card);
+        let is_selected =
+            writer.is_prose_mode() && !writer.input_blocked && writer.selected_card == Some(card);
+        let resize = writer
+            .image_resize
+            .filter(|drag| drag.node_pos == node_pos && drag.valid_for(writer));
+        let max_w = (writer.prose_column_width() - 4.).max(1.);
         let sel = writer.prose.selection();
         let in_range_selection = !sel.empty() && sel.from() <= node_pos && node_pos < sel.to();
         let highlighted = is_selected || in_range_selection;
@@ -396,30 +501,52 @@ pub(in crate::desktop) fn render_image_card(
             alt.trim(),
             "" | "图片" | "圖片" | "Image" | "画像" | "이미지"
         );
-
         let cur_align = align.as_str();
-        let make_align_btn = |id_tag: &'static str,
-                              ic: &'static str,
-                              tip: &'static str,
-                              target: Option<&'static str>,
-                              active: bool| {
-            IconButton::new((id_tag, node_pos), ic, tip, fp)
-                .compact()
-                .quiet()
-                .active(active)
-                .on_click(cx.listener(move |s, _, w, c| {
-                    if !s.read_only
-                        && card.resolve(&s.prose).is_some()
-                        && s.prose.set_image_align(node_pos, target)
-                    {
-                        s.selected_card = Some(s.card_target(select_key));
-                        s.after_prose_edit(w, c);
+        let actions_bar = (is_selected && resize.is_none()).then(|| {
+            let lb_path_btn = path.clone();
+            let lb_alt_btn = alt.clone();
+            let lb_url_btn = src.clone();
+            let copy_url = src.clone();
+            let toolbar_top = writer
+                .prose_layout
+                .borrow()
+                .image_bounds
+                .iter()
+                .find(|(pos, _)| *pos == node_pos)
+                .map_or(-44., |(_, bounds)| {
+                    let top = f32::from(bounds.top() - writer.scroll.bounds().top());
+                    if top >= 44. || bounds.bottom() <= writer.scroll.bounds().top() {
+                        -44.
+                    } else {
+                        (10. - top).max(10.)
                     }
-                    s.focus(w, c);
-                }))
-        };
-        let make_width_btn =
-            |id_tag: &'static str, label: &'static str, tip: &'static str, target: Option<u32>| {
+                });
+            let make_align_btn = |id_tag: &'static str,
+                                  ic: &'static str,
+                                  tip: &'static str,
+                                  target: Option<&'static str>,
+                                  active: bool| {
+                IconButton::new((id_tag, node_pos), ic, tip, fp)
+                    .compact()
+                    .quiet()
+                    .active(active)
+                    .on_click(cx.listener(move |s, _, w, c| {
+                        if s.is_prose_mode()
+                            && !s.input_blocked
+                            && card.resolve(&s.prose).is_some()
+                            && s.prose.set_image_align(node_pos, target)
+                        {
+                            s.selected_card = Some(s.card_target(select_key));
+                            s.after_prose_edit(w, c);
+                            s.reveal = false;
+                        }
+                        s.focus(w, c);
+                    }))
+            };
+            let make_width_btn = |id_tag: &'static str,
+                                  label: &'static str,
+                                  tip: &'static str,
+                                  target: Option<u32>| {
                 let active = match (custom_width, target) {
                     (None, None) => true,
                     (Some(cur), Some(t)) => (cur - t as f32).abs() < 24.,
@@ -434,141 +561,159 @@ pub(in crate::desktop) fn render_image_card(
                     .scale(ButtonScale::Sm)
                     .tooltip(tip)
                     .on_click(cx.listener(move |s, _, w, c| {
-                        if !s.read_only
+                        if s.is_prose_mode()
+                            && !s.input_blocked
                             && card.resolve(&s.prose).is_some()
                             && s.prose.set_image_width(node_pos, target)
                         {
                             s.selected_card = Some(s.card_target(select_key));
                             s.after_prose_edit(w, c);
+                            s.reveal = false;
                         }
                         s.focus(w, c);
                     }))
             };
 
-        let actions_bar = div()
-            .id(("pm-img-actions", node_pos))
-            .role(Role::Toolbar)
-            .aria_label(crate::desktop::editor_i18n::current().img_toolbar_aria)
-            .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-            .mb(px(6.))
-            .h(px(34.))
-            .px(px(6.))
-            .rounded(px(9.))
-            .bg(rgb(fp.paper))
-            .border_1()
-            .border_color(rgb(fp.edge()))
-            .shadow_md()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(make_align_btn(
-                "img-align-l",
-                "align-left",
-                crate::desktop::editor_i18n::current().img_align_left,
-                None,
-                cur_align != "center" && cur_align != "right",
-            ))
-            .child(make_align_btn(
-                "img-align-c",
-                "align-center",
-                crate::desktop::editor_i18n::current().img_align_center,
-                Some("center"),
-                cur_align == "center",
-            ))
-            .child(make_align_btn(
-                "img-align-r",
-                "align-right",
-                crate::desktop::editor_i18n::current().img_align_right,
-                Some("right"),
-                cur_align == "right",
-            ))
-            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(fp.edge())))
-            .child(make_width_btn(
-                "img-w-sm",
-                crate::desktop::editor_i18n::current().img_size_sm,
-                crate::desktop::editor_i18n::current().img_size_sm_tip,
-                Some(280),
-            ))
-            .child(make_width_btn(
-                "img-w-md",
-                crate::desktop::editor_i18n::current().img_size_md,
-                crate::desktop::editor_i18n::current().img_size_md_tip,
-                Some(480),
-            ))
-            .child(make_width_btn(
-                "img-w-auto",
-                crate::desktop::editor_i18n::current().img_size_orig,
-                crate::desktop::editor_i18n::current().img_size_orig_tip,
-                None,
-            ))
-            .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(fp.edge())))
-            .child(
-                IconButton::new(
-                    ("img-zoom", node_pos),
-                    "focus",
-                    crate::desktop::editor_i18n::current().img_zoom_tip,
-                    fp,
+            div()
+                .id(("pm-img-actions", node_pos))
+                .role(Role::Toolbar)
+                .aria_label(crate::desktop::editor_i18n::current().img_toolbar_aria)
+                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
+                .absolute()
+                .top(px(toolbar_top))
+                .occlude()
+                .h(px(34.))
+                .px(px(6.))
+                .rounded(px(9.))
+                .bg(rgb(fp.paper))
+                .border_1()
+                .border_color(rgb(fp.edge()))
+                .shadow_md()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .when(editable, |d| {
+                    d.child(edit_image_button(node_pos, card, fp, cx))
+                })
+                .when(editable && max_w >= 380., |d| {
+                    d.child(make_align_btn(
+                        "img-align-l",
+                        "align-left",
+                        crate::desktop::editor_i18n::current().img_align_left,
+                        None,
+                        cur_align != "center" && cur_align != "right",
+                    ))
+                    .child(make_align_btn(
+                        "img-align-c",
+                        "align-center",
+                        crate::desktop::editor_i18n::current().img_align_center,
+                        Some("center"),
+                        cur_align == "center",
+                    ))
+                    .child(make_align_btn(
+                        "img-align-r",
+                        "align-right",
+                        crate::desktop::editor_i18n::current().img_align_right,
+                        Some("right"),
+                        cur_align == "right",
+                    ))
+                    .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(fp.edge())))
+                    .child(make_width_btn(
+                        "img-w-sm",
+                        crate::desktop::editor_i18n::current().img_size_sm,
+                        crate::desktop::editor_i18n::current().img_size_sm_tip,
+                        Some(280),
+                    ))
+                    .child(make_width_btn(
+                        "img-w-md",
+                        crate::desktop::editor_i18n::current().img_size_md,
+                        crate::desktop::editor_i18n::current().img_size_md_tip,
+                        Some(480),
+                    ))
+                    .child(make_width_btn(
+                        "img-w-auto",
+                        crate::desktop::editor_i18n::current().img_size_orig,
+                        crate::desktop::editor_i18n::current().img_size_orig_tip,
+                        None,
+                    ))
+                })
+                .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(fp.edge())))
+                .child(
+                    IconButton::new(
+                        ("img-zoom", node_pos),
+                        "focus",
+                        crate::desktop::editor_i18n::current().img_zoom_tip,
+                        fp,
+                    )
+                    .compact()
+                    .quiet()
+                    .on_click(cx.listener(move |_, _, _, c| {
+                        c.emit(Changed::Lightbox(
+                            crate::desktop::writer::LightboxContent::Image {
+                                path: lb_path_btn.clone(),
+                                caption: lb_alt_btn.clone(),
+                                url: lb_url_btn.clone(),
+                            },
+                        ));
+                    })),
                 )
-                .compact()
-                .quiet()
-                .on_click(cx.listener(move |_, _, _, c| {
-                    c.emit(Changed::Lightbox(
-                        crate::desktop::writer::LightboxContent::Image {
-                            path: lb_path_btn.clone(),
-                            caption: lb_alt_btn.clone(),
-                            url: lb_url_btn.clone(),
-                        },
-                    ));
-                })),
-            )
-            .child(
-                IconButton::new(
-                    ("img-copy", node_pos),
-                    "copy",
-                    crate::desktop::editor_i18n::current().dlg_copy_image_url,
-                    fp,
+                .child(
+                    IconButton::new(
+                        ("img-copy", node_pos),
+                        "copy",
+                        crate::desktop::editor_i18n::current().dlg_copy_image_url,
+                        fp,
+                    )
+                    .compact()
+                    .quiet()
+                    .on_click(cx.listener(move |_, _, _, c| {
+                        c.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                    })),
                 )
-                .compact()
-                .quiet()
-                .on_click(cx.listener(move |_, _, _, c| {
-                    c.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                })),
-            )
-            .when_some(
-                (!writer.read_only).then_some(delete_pos).flatten(),
-                |d, dpos| {
-                    d.child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(fp.edge())))
-                        .child(
-                            IconButton::new(
-                                ("img-del", node_pos),
-                                "trash",
-                                crate::desktop::editor_i18n::current().img_delete_tip,
-                                fp,
+                .when_some(
+                    (!writer.read_only).then_some(delete_pos).flatten(),
+                    |d, dpos| {
+                        d.child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(fp.edge())))
+                            .child(
+                                IconButton::new(
+                                    ("img-del", node_pos),
+                                    "trash",
+                                    crate::desktop::editor_i18n::current().img_delete_tip,
+                                    fp,
+                                )
+                                .compact()
+                                .quiet()
+                                .danger()
+                                .on_click(cx.listener(
+                                    move |s, _, w, c| {
+                                        s.selected_card = None;
+                                        if !s.read_only
+                                            && card.resolve(&s.prose) == Some(dpos)
+                                            && s.prose.delete_block_at(dpos)
+                                        {
+                                            s.after_prose_edit(w, c);
+                                        }
+                                        s.focus(w, c);
+                                    },
+                                )),
                             )
-                            .compact()
-                            .quiet()
-                            .danger()
-                            .on_click(cx.listener(
-                                move |s, _, w, c| {
-                                    s.selected_card = None;
-                                    if !s.read_only
-                                        && card.resolve(&s.prose) == Some(dpos)
-                                        && s.prose.delete_block_at(dpos)
-                                    {
-                                        s.after_prose_edit(w, c);
-                                    }
-                                    s.focus(w, c);
-                                },
-                            )),
-                        )
-                },
-            );
+                    },
+                )
+        });
 
-        let avail_col = writer.prose_column_width();
-        let max_w = (avail_col - 4.).max(180.);
-        let max_h = 480.0_f32;
-        let fitted = cached_image_dimensions(cx, &path)
-            .map(|nat| fit_image_size(nat, max_w, max_h, custom_width));
+        let width = resize
+            .and_then(|drag| drag.width)
+            .map(|w| w as f32)
+            .or(custom_width);
+        // Automatic sizing keeps tall images compact. An explicit width can
+        // enlarge them, subject to the column and a bounded layout height.
+        let max_h = if width.is_some() {
+            MAX_IMAGE_WIDTH as f32
+        } else {
+            480.
+        };
+        let natural = cached_image_dimensions(cx, &path);
+        let fitted = natural.map(|nat| fit_image_size(nat, max_w, max_h, width));
 
         let img_el = match fitted {
             Some((w, h)) => img(ImageSource::from(path))
@@ -581,13 +726,14 @@ pub(in crate::desktop) fn render_image_card(
             None => img(ImageSource::from(path))
                 .max_h(px(max_h))
                 .max_w_full()
-                .when_some(custom_width, |el, w| el.w(px(w)))
+                .when_some(width, |el, w| el.w(px(w)))
                 .rounded(px(6.))
                 .object_fit(ObjectFit::Contain),
         };
 
         let mut container = div()
             .id(("pm-img", node_pos))
+            .relative()
             .w_full()
             .my(px(8.))
             .flex()
@@ -599,8 +745,8 @@ pub(in crate::desktop) fn render_image_card(
             _ => container.items_start(),
         };
 
+        let layout = writer.prose_layout.clone();
         return container
-            .when(is_selected, |d| d.child(actions_bar))
             .child(
                 div()
                     .id(("pm-img-frame", node_pos))
@@ -615,6 +761,11 @@ pub(in crate::desktop) fn render_image_card(
                     })
                     .child(
                         div()
+                            .on_children_prepainted(move |children, _, _| {
+                                if let Some(&bounds) = children.first() {
+                                    layout.borrow_mut().image_bounds.push((node_pos, bounds));
+                                }
+                            })
                             .id(("pm-img-hit", node_pos))
                             .when_some(fitted, |d, (w, h)| d.w(px(w)).h(px(h)))
                             .overflow_hidden()
@@ -633,6 +784,7 @@ pub(in crate::desktop) fn render_image_card(
                                             },
                                         ));
                                     } else {
+                                        s.image_resize = None;
                                         s.selected_card = Some(card);
                                         let h = s.prose.selection().head();
                                         s.prose.set_text_selection(h, h);
@@ -651,11 +803,18 @@ pub(in crate::desktop) fn render_image_card(
                                 .rounded(px(5.5))
                                 .bg(p.selection_bg()),
                         )
-                    }),
+                    })
+                    .when_some(
+                        fitted.zip(natural).filter(|_| editable && is_selected),
+                        |d, (size, natural)| {
+                            d.children(resize_handles(card, node_pos, size, natural, max_w, p, cx))
+                        },
+                    ),
             )
             .when(show_caption, |d| {
                 d.child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(alt))
             })
+            .children(actions_bar)
             .into_any_element();
     }
 
@@ -679,6 +838,15 @@ pub(in crate::desktop) fn render_image_card(
         .flex_col()
         .items_center()
         .justify_center()
+        .when(editable, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .child(edit_image_button(node_pos, card, p, cx)),
+            )
+        })
         .gap(px(8.));
 
     if remote_loading {
@@ -828,6 +996,9 @@ pub(in crate::desktop) fn render_image_card(
             .items_center()
             .justify_between()
             .gap(px(8.))
+            .when(editable, |d| {
+                d.child(edit_image_button(node_pos, card, p, cx))
+            })
             .child(
                 div()
                     .min_w_0()

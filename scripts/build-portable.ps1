@@ -51,6 +51,7 @@ $packageFiles = @(
     'assets/template-samples/field-notes/en-body.png',
     'docs/ARCHITECTURE.md', 'docs/PERFORMANCE.md',
     'docs/images/workbench-overview.svg', 'docs/images/markdown-comparison.png',
+    'docs/images/image-workflow.svg',
     'docs/images/templates-technical.png', 'docs/images/templates-writing.png',
     'docs/images/formal-spec-detail.png', 'docs/images/field-notes-detail.png',
     'docs/images/heading-navigation.png', 'docs/images/theme-pairs.svg'

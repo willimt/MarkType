@@ -25,7 +25,7 @@ pub(super) use bubble_menu::{
     floating_palette, render_block_drag_ghost, render_prose_bubble_menu, render_prose_link_popover,
 };
 pub(super) use canvas::render_prose_canvas;
-pub(super) use images::{render_image_card, render_inline_badge_image};
+pub(super) use images::{ImageLocation, render_image_card, render_inline_badge_image};
 pub(super) use inline::parse_hex_rgb;
 pub(super) use layout::{BlockDrag, ProseLayout};
 pub(super) use slash_overlays::{render_slash_preview_card, render_slash_table_picker};

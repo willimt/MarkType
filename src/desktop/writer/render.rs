@@ -334,6 +334,10 @@ impl Render for Writer {
                 } else {
                     false
                 };
+                if s.image_resize.take().is_some() {
+                    c.notify();
+                    return;
+                }
                 let had_transient = had_table_picker
                     | dismissed_link_pop
                     | s.slash.take().is_some()
@@ -420,14 +424,8 @@ impl Render for Writer {
         let optical_shift = self.viewport.column_shift(max_box_w);
         root = root
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, w, c| s.finish_mouse_up(w, c)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|s, _, w, c| s.finish_mouse_up(w, c)),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_mouse_up))
             .child(
                 div()
                     .id("writer-scroll")
@@ -615,6 +613,9 @@ impl Render for Writer {
                     crate::desktop::prose_view::render_block_drag_ghost(self, viewport)
             {
                 root = root.child(ghost);
+            }
+            if let Some(drag) = self.image_resize.filter(|drag| drag.valid_for(self)) {
+                root = root.child(drag.feedback(viewport, self.palette));
             }
         } else {
             for row in self.layout.iter().filter(|r| {

@@ -2,7 +2,9 @@
 
 use super::bubble_menu::floating_palette;
 use super::hooks::{CodeHorizontalScroll, TableBoundsHook};
-use super::images::{parse_frontmatter_entries, render_image_card, render_inline_badge_image};
+use super::images::{
+    ImageLocation, parse_frontmatter_entries, render_image_card, render_inline_badge_image,
+};
 use super::inline::{
     collect_code_spans, collect_inline_spans, detect_callout, is_standalone_math_paragraph,
     render_inline_math_paragraph, render_math_editor_card, trim_leading_spans,
@@ -164,7 +166,14 @@ pub(super) fn render_block_node(
             // Check if this paragraph contains ONLY a standalone inline image node
             if node.child_count() == 1 && node.child(0).ty().name() == "image" {
                 let img_node = node.child(0);
-                return render_image_card(writer, img_node, node_pos + 1, Some(node_pos), p, cx);
+                return render_image_card(
+                    writer,
+                    img_node,
+                    ImageLocation::Document(node_pos + 1),
+                    Some(node_pos),
+                    p,
+                    cx,
+                );
             }
             let mut inline_images: Vec<(Node, usize)> = Vec::new();
             let mut scan_pos = node_pos + 1;
@@ -261,8 +270,14 @@ pub(super) fn render_block_node(
                 });
             if inline_images.len() == 1 {
                 let (img_node, img_pos) = &inline_images[0];
-                para_box =
-                    para_box.child(render_image_card(writer, img_node, *img_pos, None, p, cx));
+                para_box = para_box.child(render_image_card(
+                    writer,
+                    img_node,
+                    ImageLocation::Document(*img_pos),
+                    None,
+                    p,
+                    cx,
+                ));
             } else if inline_images.len() > 1 {
                 let mut row = div()
                     .w_full()
@@ -1261,7 +1276,14 @@ pub(super) fn render_block_node(
                 }))
                 .into_any_element()
         }
-        "image" => render_image_card(writer, node, node_pos, Some(node_pos), p, cx),
+        "image" => render_image_card(
+            writer,
+            node,
+            ImageLocation::Document(node_pos),
+            Some(node_pos),
+            p,
+            cx,
+        ),
         _ => {
             // Generic container fallback
             let mut box_div = div().w_full().flex().flex_col().gap(px(2.));

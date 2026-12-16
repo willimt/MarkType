@@ -19,6 +19,7 @@ mod article;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions};
 use crate::{
+    image_size::split_alt_size,
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
@@ -918,7 +919,20 @@ impl<'a> Reader<'a> {
             mdast::Node::Image(i) => {
                 let mut attrs = Attrs::new();
                 attrs.insert("src".into(), Value::from(i.url.as_str()));
-                attrs.insert("alt".into(), Value::from(i.alt.as_str()));
+                // A custom schema without a width attribute must keep the full caption.
+                let (alt, width) = if self
+                    .schema
+                    .node_type(&n.image)
+                    .is_some_and(|ty| ty.spec().attrs.iter().any(|(name, _)| name == "width"))
+                {
+                    split_alt_size(&i.alt)
+                } else {
+                    (i.alt.as_str(), None)
+                };
+                attrs.insert("alt".into(), Value::from(alt));
+                if let Some(width) = width {
+                    attrs.insert("width".into(), Value::from(width));
+                }
                 attrs.insert(
                     "title".into(),
                     i.title.as_deref().map_or(Value::Null, Value::from),
@@ -1042,6 +1056,8 @@ fn escape_html_attr(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('\r', "&#13;")
+        .replace('\n', "&#10;")
 }
 
 fn is_block(node: &mdast::Node) -> bool {
@@ -1149,7 +1165,7 @@ impl Writer<'_> {
         } else if table_role(node.ty()) == Some(TableRole::Table) {
             self.table(node)
         } else if node.is_textblock() {
-            self.inline(node.content())
+            self.inline_with_opts(node.content(), false, name == n.paragraph)
         } else if node.is_leaf() {
             String::new()
         } else {
@@ -1194,7 +1210,7 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                let text = self.inline_with_opts(paragraph.content(), true);
+                let text = self.inline_with_opts(paragraph.content(), true, false);
                 if text.contains('\n') {
                     return None;
                 }
@@ -1283,10 +1299,10 @@ impl Writer<'_> {
 
     /// A textblock's inline content with its marks.
     fn inline(&self, block: &Fragment) -> String {
-        self.inline_with_opts(block, false)
+        self.inline_with_opts(block, false, false)
     }
 
-    fn inline_with_opts(&self, block: &Fragment, in_table_cell: bool) -> String {
+    fn inline_with_opts(&self, block: &Fragment, in_table_cell: bool, paragraph: bool) -> String {
         let n = self.names;
         let mut out = String::new();
         let mut open: Vec<Mark> = Vec::new();
@@ -1355,9 +1371,15 @@ impl Writer<'_> {
                     })
                 });
                 let has_align = matches!(align.as_str(), "center" | "right");
-                if has_align || width_px.is_some() {
+                let alt = attr("alt");
+                // Keep a literal caption ending in e.g. "|640" unambiguous.
+                if has_align
+                    || width_px.is_some()
+                    || alt.contains(['\r', '\n'])
+                    || split_alt_size(&alt).1.is_some()
+                {
                     let src = escape_html_attr(&attr("src"));
-                    let alt = escape_html_attr(&attr("alt"));
+                    let alt = escape_html_attr(&alt);
                     let title = attr("title");
                     let mut img_html = format!("<img src=\"{src}\"");
                     if !alt.is_empty() {
@@ -1369,8 +1391,14 @@ impl Writer<'_> {
                     if let Some(w) = width_px {
                         img_html.push_str(&format!(" width=\"{w}\""));
                     }
+                    // A paragraph wrapper would break an enclosing link or
+                    // split a text run. Keep such images entirely inline.
+                    let wrap = paragraph && block.child_count() == 1 && child.marks().is_empty();
+                    if has_align && !wrap {
+                        img_html.push_str(&format!(" align=\"{align}\""));
+                    }
                     img_html.push_str(" />");
-                    if has_align {
+                    if has_align && wrap {
                         format!("<p align=\"{align}\">{img_html}</p>")
                     } else {
                         img_html
@@ -1378,7 +1406,7 @@ impl Writer<'_> {
                 } else {
                     format!(
                         "![{}]({})",
-                        escape(&attr("alt"), false, self.minimal),
+                        escape(&alt, false, self.minimal),
                         destination(&attr("src"), &attr("title"))
                     )
                 }

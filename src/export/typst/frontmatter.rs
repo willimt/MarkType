@@ -390,11 +390,12 @@ pub fn infer_first_heading(markdown: &str) -> Option<String> {
                 ..
             }) if depth == 0 => {
                 let mut heading = String::new();
+                let mut image_start = None;
                 for inline in events.by_ref() {
                     if matches!(inline, Event::End(TagEnd::Heading(_))) {
                         break;
                     }
-                    append_heading_text(&mut heading, &inline);
+                    append_heading_text(&mut heading, &mut image_start, &inline);
                 }
                 let text = heading.trim();
                 if !text.is_empty() {

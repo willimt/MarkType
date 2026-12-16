@@ -12,8 +12,8 @@ use crate::desktop::updater::UpdateState;
 use crate::export::typst::templates::TemplateConfig;
 use crate::i18n::{UiLanguage, tr, tr_name};
 use crate::preferences::{
-    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, ColumnTier, LineEndingPref, Preferences, TocPosition,
-    format_shortcut_display,
+    AppearanceMode, CUSTOMIZABLE_SHORTCUTS, ColumnTier, ImageDestination, LineEndingPref,
+    Preferences, StorageProvider, TocPosition, format_shortcut_display,
 };
 use crate::updater::{CURRENT_VERSION, GITHUB_REPO, InstallKind, RELEASES_PAGE_URL};
 use gpui_kit::assets::IconName;
@@ -103,10 +103,22 @@ pub(crate) struct SettingsDialogCallbacks {
     pub on_reset_defaults: UiCb,
     pub on_assoc_action: BoolCb,
     pub on_open_dir: SettingsDirCb,
+    pub on_configure_s3: UiCb,
     pub on_template_library: UiCb,
     pub on_check_updates: UiCb,
     pub on_open_update_dialog: UiCb,
     pub on_close: UiCb,
+}
+
+pub(crate) fn storage_provider_label(provider: StorageProvider, lang: UiLanguage) -> String {
+    tr(
+        lang,
+        match provider {
+            StorageProvider::S3 => "settings.provider_s3",
+            StorageProvider::TencentCos => "settings.provider_cos",
+            StorageProvider::AliyunOss => "settings.provider_oss",
+        },
+    )
 }
 
 pub(crate) fn render_settings_dialog(
@@ -144,6 +156,7 @@ pub(crate) fn render_settings_dialog(
         on_reset_defaults,
         on_assoc_action,
         on_open_dir,
+        on_configure_s3,
         on_template_library,
         on_check_updates,
         on_open_update_dialog,
@@ -1003,12 +1016,63 @@ pub(crate) fn render_settings_dialog(
         }
         SettingsTab::Media => {
             let u_img = on_update_prefs.clone();
+            let mut destination = UiSegmented::new("set-image-destination", fp);
+            for (mode, key) in [
+                (ImageDestination::Local, "settings.image_local"),
+                (ImageDestination::Ask, "settings.image_ask"),
+                (ImageDestination::Remote, "settings.image_remote"),
+            ] {
+                let update = on_update_prefs.clone();
+                destination = destination.item(
+                    tr(lang, key),
+                    prefs.image_destination == mode,
+                    move |w, cx| {
+                        update(Box::new(move |p| p.image_destination = mode), w, cx);
+                    },
+                );
+            }
+            let bucket = prefs.s3.bucket.trim();
+            let s3_status = if bucket.is_empty() {
+                tr(lang, "settings.s3_unconfigured")
+            } else {
+                format!(
+                    "{} · {bucket}",
+                    storage_provider_label(prefs.s3.provider, lang)
+                )
+            };
             let subdir = prefs.assets_subdir.trim();
             let clean_subdir = if subdir.is_empty() { "assets" } else { subdir };
             let clean_subdir = clean_subdir.trim_matches(|c| c == '/' || c == '\\');
             let preview_path = format!("![screenshot](./{clean_subdir}/image-20261212.png)");
 
             body = body
+                .child(
+                    setting_group(
+                        "set-grp-insert-img",
+                        Some(tr(lang, "settings.sec_insert_images").into()),
+                    )
+                    .child(setting_row(
+                        tr(lang, "settings.image_destination"),
+                        tr(lang, "settings.image_destination_desc"),
+                        fp,
+                        destination,
+                    ))
+                    .child(
+                        setting_row(
+                            tr(lang, "settings.s3_storage"),
+                            s3_status,
+                            fp,
+                            UiButton::new(
+                                "set-configure-s3",
+                                tr(lang, "settings.configure_s3"),
+                                fp,
+                            )
+                            .tone(ButtonTone::Secondary)
+                            .on_click(move |_, w, cx| on_configure_s3(w, cx)),
+                        )
+                        .border_b_0(),
+                    ),
+                )
                 .child(
                     setting_group(
                         "set-grp-remote-img",

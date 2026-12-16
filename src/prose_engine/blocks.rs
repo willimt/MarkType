@@ -1,12 +1,30 @@
 //! Block-level structural mutations, formatting, tables, images, math, and Mermaid blocks.
 
 use super::ProseEngine;
+use crate::image_size::MAX_IMAGE_WIDTH;
 use crate::rich_editor::{
+    extensions::history::close_history,
     model::{Attrs, Fragment, Node},
     state::{Selection, TextSelection, TransactionOrigin},
     tables::selected_rect,
 };
 use serde_json::{Value, json};
+
+fn image_width(width: Option<u32>) -> Option<Value> {
+    match width {
+        None => Some(Value::Null),
+        Some(w @ 1..=MAX_IMAGE_WIDTH) => Some(Value::from(w)),
+        _ => None,
+    }
+}
+
+fn image_align(align: Option<&str>) -> Option<Value> {
+    match align {
+        None | Some("left") => Some(Value::Null),
+        Some(a @ ("center" | "right")) => Some(Value::from(a)),
+        _ => None,
+    }
+}
 
 impl ProseEngine {
     /// Toggle a `taskItem`'s checked attribute at ProseMirror node position `node_pos`.
@@ -40,38 +58,72 @@ impl ProseEngine {
         }
         false
     }
-    /// Update an `image` node's alignment (`None` / `"left"` | `"center"` | `"right"`) in one undo step.
-    pub fn set_image_align(&mut self, img_pos: usize, align: Option<&str>) -> bool {
+    // Attribute steps preserve the selection, link marks and unrelated metadata.
+    // Apply them together so undo restores the entire image in one step.
+    fn update_image(
+        &mut self,
+        img_pos: usize,
+        changes: impl IntoIterator<Item = (&'static str, Value)>,
+    ) -> bool {
         let Some(node) = self.state.doc().node_at(img_pos) else {
             return false;
         };
         if node.ty().name() != "image" {
             return false;
         }
-        let val = match align {
-            Some("center") => Value::String("center".into()),
-            Some("right") => Value::String("right".into()),
-            _ => Value::Null,
-        };
-        self.close_history();
         let mut tr = self.state.tr();
-        let _ = tr.set_node_attribute(img_pos, "align", val);
-        self.apply(tr)
+        close_history(&mut tr);
+        for (key, value) in changes {
+            if node.attrs().get(key) != Some(&value)
+                && tr.set_node_attribute(img_pos, key, value).is_err()
+            {
+                return false;
+            }
+        }
+        tr.doc_changed() && self.apply(tr)
+    }
+
+    /// Change the image source, caption and layout together. Omitted width
+    /// and alignment restore natural sizing and left alignment.
+    pub fn set_image_properties(
+        &mut self,
+        img_pos: usize,
+        src: &str,
+        alt: &str,
+        width: Option<u32>,
+        align: Option<&str>,
+    ) -> bool {
+        if src.trim().is_empty() || src.contains(['\r', '\n', '\0']) || alt.contains('\0') {
+            return false;
+        }
+        let (Some(width), Some(align)) = (image_width(width), image_align(align)) else {
+            return false;
+        };
+        self.update_image(
+            img_pos,
+            [
+                ("src", Value::from(src)),
+                ("alt", Value::from(alt)),
+                ("width", width),
+                ("align", align),
+            ],
+        )
+    }
+
+    /// Update an `image` node's alignment in one undo step.
+    pub fn set_image_align(&mut self, img_pos: usize, align: Option<&str>) -> bool {
+        let Some(value) = image_align(align) else {
+            return false;
+        };
+        self.update_image(img_pos, [("align", value)])
     }
 
     /// Update an `image` node's display width in DIP (`None` = natural/auto fit) in one undo step.
     pub fn set_image_width(&mut self, img_pos: usize, width: Option<u32>) -> bool {
-        let Some(node) = self.state.doc().node_at(img_pos) else {
+        let Some(value) = image_width(width) else {
             return false;
         };
-        if node.ty().name() != "image" {
-            return false;
-        }
-        let val = width.map_or(Value::Null, |w| Value::from(u64::from(w.clamp(80, 1200))));
-        self.close_history();
-        let mut tr = self.state.tr();
-        let _ = tr.set_node_attribute(img_pos, "width", val);
-        self.apply(tr)
+        self.update_image(img_pos, [("width", value)])
     }
 
     /// Update a `codeBlock`'s language attribute at ProseMirror node position `node_pos`.
@@ -411,18 +463,21 @@ impl ProseEngine {
     /// Insert a standalone Markdown image block at the current selection (in one
     /// undoable transaction) and place the caret ready to continue writing below it.
     pub fn insert_image(&mut self, src: &str, alt: &str) -> bool {
-        self.cancel_preedit();
-        let schema = self.state.schema();
-        let Some(img_ty) = schema.node_type("image") else {
-            return false;
-        };
-        let Some(para_ty) = schema.node_type("paragraph") else {
+        let Some(img_ty) = self.state.schema().node_type("image") else {
             return false;
         };
         let mut attrs = Attrs::new();
         attrs.insert("src".into(), Value::String(src.to_owned()));
         attrs.insert("alt".into(), Value::String(alt.to_owned()));
         let Ok(img_node) = img_ty.create(Some(attrs), Fragment::empty(), vec![]) else {
+            return false;
+        };
+        self.insert_image_node(img_node)
+    }
+
+    pub(super) fn insert_image_node(&mut self, img_node: Node) -> bool {
+        self.cancel_preedit();
+        let Some(para_ty) = self.state.schema().node_type("paragraph") else {
             return false;
         };
         let Ok(img_para) = para_ty.create(None, Fragment::from(img_node), vec![]) else {

@@ -3,6 +3,8 @@
 mod actions;
 mod blocks_catalog;
 mod commands;
+mod dropped_images;
+mod image_resize;
 mod ime;
 mod navigation;
 mod render;
@@ -13,6 +15,7 @@ mod tests;
 
 pub use actions::*;
 pub use blocks_catalog::*;
+pub(super) use image_resize::{ImageCorner, ImageResize};
 
 use crate::desktop::theme::Palette;
 use crate::mv_core::document::Selection;
@@ -137,9 +140,10 @@ pub enum Changed {
     Link,
     OpenTarget(String),
     ContextMenu(Point<Pixels>),
-    PasteImage(crate::desktop::media::ImagePayload),
+    PasteImage(std::sync::Arc<crate::desktop::media::ImagePayload>),
     PasteImageFiles(Vec<std::path::PathBuf>),
     PickImage,
+    EditImage(usize),
     Lightbox(LightboxContent),
     EnterWriteMode,
     ReadOnlyHint,
@@ -322,6 +326,7 @@ pub struct Writer {
     source_virtual: Rc<RefCell<SourceVirtualState>>,
     pub(in crate::desktop) hovered_block: Option<usize>,
     pub(in crate::desktop) selected_card: Option<CardTarget>,
+    pub(in crate::desktop) image_resize: Option<ImageResize>,
     pub(in crate::desktop) block_select_all_armed: bool,
     cached_stats: RefCell<
         Option<(
@@ -613,6 +618,7 @@ impl Writer {
             source_virtual: Rc::new(RefCell::new(SourceVirtualState::default())),
             hovered_block: None,
             selected_card: None,
+            image_resize: None,
             block_select_all_armed: false,
             cached_stats: RefCell::new(cached_stats),
             cached_headings: RefCell::new(cached_headings),
@@ -739,6 +745,7 @@ impl Writer {
     }
 
     pub fn sync_from_source(&mut self) {
+        self.image_resize = None;
         self.selected_card = None;
         self.prose.set_markdown(self.editor.document.source());
         self.synced_prose_revision = self.prose.revision();
@@ -749,6 +756,7 @@ impl Writer {
         self.prose_overlay_dirty = true;
     }
     pub fn replace_prose_from_source(&mut self) {
+        self.image_resize = None;
         self.selected_card = None;
         self.prose.replace_markdown(self.editor.document.source());
         self.synced_prose_revision = self.prose.revision();
@@ -1102,6 +1110,7 @@ impl Writer {
         }
         self.read_only = read_only;
         self.slash = None;
+        self.image_resize = None;
         self.block_drag = None;
         self.hovered_block = None;
         self.selected_card = None;
@@ -1173,6 +1182,7 @@ impl Writer {
         if self.input_blocked != blocked {
             self.input_blocked = blocked;
             if blocked {
+                self.image_resize = None;
                 self.slash = None;
                 self.table_picker = false;
                 self.prose.cancel_preedit();
@@ -1266,27 +1276,44 @@ impl Writer {
         }
     }
 
+    fn apply_image_paste(&mut self, alt: &str, url: &str) -> bool {
+        // A confirmed upload may be applied before the closing modal's next
+        // render. The clipboard command, not this callback, checks input_blocked.
+        if self.read_only {
+            return false;
+        }
+        let inserted = if self.is_prose_mode() {
+            dropped_images::paste_visual(&mut self.prose, alt, url)
+        } else {
+            dropped_images::paste_source(&mut self.editor, alt, url)
+        };
+        if inserted {
+            self.caret_placed = true;
+            self.slash = None;
+            self.selected_card = None;
+            self.image_resize = None;
+            self.prose_overlay_dirty = true;
+        }
+        inserted
+    }
+
     pub fn insert_image_markdown(
         &mut self,
         alt: &str,
         url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.read_only {
-            return;
+    ) -> bool {
+        if !self.apply_image_paste(alt, url) {
+            return false;
         }
         if self.is_prose_mode() {
-            if self.prose.insert_image(url, alt) {
-                self.after_prose_edit(window, cx);
-            }
+            self.after_prose_edit(window, cx);
         } else {
-            self.caret_placed = true;
-            let md = format!("![{alt}]({url})");
-            let _ = self.editor.insert(&md);
             self.changed(window, cx);
         }
         self.focus(window, cx);
+        true
     }
 
     pub fn current_link_href(&self) -> Option<String> {
@@ -1518,22 +1545,13 @@ impl Writer {
     }
 
     pub fn insert_image_markdown_cx(&mut self, alt: &str, url: &str, cx: &mut Context<Self>) {
-        if self.read_only {
+        if !self.apply_image_paste(alt, url) {
             return;
         }
         if self.is_prose_mode() {
-            if self.prose.insert_image(url, alt) {
-                self.caret_placed = true;
-                self.sync_prose_to_editor();
-                self.prose_overlay_dirty = true;
-                self.changed_cx(cx);
-            }
-        } else {
-            self.caret_placed = true;
-            let md = format!("![{alt}]({url})");
-            let _ = self.editor.insert(&md);
-            self.changed_cx(cx);
+            self.sync_prose_to_editor();
         }
+        self.changed_cx(cx);
     }
 
     pub fn jump_to_source_offset_cx(&mut self, byte_offset: usize, cx: &mut Context<Self>) {

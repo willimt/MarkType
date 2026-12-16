@@ -96,6 +96,108 @@ fn mixed_html_stays_raw_and_single_image_wrappers_remain_editable() {
 }
 
 #[test]
+fn image_size_suffix_keeps_the_original_markdown_until_edited() {
+    for (alt, caption, width) in [
+        ("|640", "", Some(640)),
+        ("图注|640x480", "图注", Some(640)),
+        ("图|注|12X9", "图|注", Some(12)),
+        ("图|注", "图|注", None),
+        ("图|0", "图|0", None),
+        ("图|640x", "图|640x", None),
+    ] {
+        let md = format!("![{alt}](image.png \"标题\")\r\n");
+        let mut engine = ProseEngine::from_markdown(&md);
+        let image = engine.doc().child(0).child(0);
+        assert_eq!(image.attrs()["alt"], caption);
+        assert_eq!(image.attrs()["width"].as_u64(), width);
+        assert_eq!(image.attrs()["title"], "标题");
+        assert_eq!(engine.to_markdown(), md);
+    }
+}
+
+#[test]
+fn image_properties_preserve_the_link_and_undo_together() {
+    let md = r#"[![原图|640x480](a.png "标题")](target "链接")"#;
+    let mut engine = ProseEngine::from_markdown(md);
+    let revision = engine.revision();
+    assert!(engine.set_image_properties(1, "b.png", "图 & 注", Some(2500), Some("right")));
+    assert_eq!(engine.revision(), revision + 1);
+    let edited = engine.to_markdown();
+    assert_eq!(
+        edited.trim_end(),
+        r#"[<img src="b.png" alt="图 &amp; 注" title="标题" width="2500" align="right" />](target "链接")"#
+    );
+    assert_eq!(ProseEngine::from_markdown(&edited).doc(), engine.doc());
+    assert!(engine.undo());
+    assert_eq!(engine.to_markdown(), md);
+    assert!(!engine.undo());
+    assert!(engine.redo());
+    assert_eq!(engine.to_markdown(), edited);
+    assert!(engine.set_image_properties(1, "b.png", "新图", None, Some("left")));
+    assert_eq!(
+        engine.to_markdown().trim_end(),
+        r#"[![新图](b.png "标题")](target "链接")"#
+    );
+}
+
+#[test]
+fn editing_an_image_caption_keeps_blank_lines_and_literal_size_text() {
+    let src = "https://example.org/demo.png?x=1&y=2";
+    for caption in ["第一行\n\n第二行 <图> & 说明", "图注|640"] {
+        let mut prose = ProseEngine::from_markdown("![|640](a.png)\n\n下一段\n");
+        assert!(prose.set_image_properties(1, src, caption, None, None));
+        let saved = prose.to_markdown();
+        assert_eq!(
+            ProseEngine::from_markdown(&saved).doc(),
+            prose.doc(),
+            "{saved}"
+        );
+        assert_eq!(prose.doc().child(0).child(0).attrs()["alt"], caption);
+        assert!(prose.doc().child(0).child(0).attrs()["width"].is_null());
+        assert!(!prose.set_image_properties(1, src, caption, None, None));
+        assert!(prose.undo());
+        assert_eq!(prose.to_markdown(), "![|640](a.png)\n\n下一段\n");
+    }
+}
+
+#[test]
+fn image_properties_reject_invalid_edits_and_allow_the_full_width_range() {
+    let md = "![原图](a.png)";
+    let mut engine = ProseEngine::from_markdown(md);
+    assert!(!engine.set_image_properties(0, "b.png", "", None, None));
+    assert!(!engine.set_image_properties(1, " ", "", None, None));
+    assert!(!engine.set_image_properties(1, "b.png", "", None, Some("bad")));
+    for width in [0, 12001] {
+        assert!(!engine.set_image_properties(1, "b.png", "", Some(width), None));
+        assert!(!engine.set_image_width(1, Some(width)));
+    }
+    assert!(!engine.undo());
+    assert_eq!(engine.to_markdown(), md);
+    for width in [1, 12000] {
+        assert!(engine.set_image_width(1, Some(width)));
+        assert_eq!(engine.doc().child(0).child(0).attrs()["width"], width);
+    }
+    assert!(engine.undo());
+    assert_eq!(engine.doc().child(0).child(0).attrs()["width"], 1);
+}
+
+#[test]
+fn pasting_a_single_image_keeps_its_attributes_and_marks() {
+    for source in [
+        r#"[![图|320](a.png "title")](link)"#,
+        r#"<p align="center"><img src="a.png" alt="图" width="320" /></p>"#,
+        r#"<img src="a.png" alt="图" width="320" />"#,
+    ] {
+        let mut target = ProseEngine::from_markdown("before");
+        assert!(target.paste_text(source));
+        assert_eq!(
+            target.doc().child(1),
+            ProseEngine::from_markdown(source).doc().child(0)
+        );
+    }
+}
+
+#[test]
 fn editing_frontmatter_preserves_format_and_line_endings() {
     for (fence, sep, lang) in [("+++", " =", "toml"), ("---", ":", "yaml")] {
         for eol in ["\n", "\r\n"] {

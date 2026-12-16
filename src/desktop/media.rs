@@ -49,7 +49,15 @@ impl MediaFormat {
         if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
             return Some(Self::Gif);
         }
-        let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok();
+        // A short probe can end in the middle of a multibyte SVG character.
+        let probe = &bytes[..bytes.len().min(512)];
+        let head = match std::str::from_utf8(probe) {
+            Ok(text) => Some(text),
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&probe[..e.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
         if let Some(s) = head {
             let trimmed = s.trim_start_matches('\u{feff}').trim_start();
             if trimmed.starts_with("<svg")
@@ -81,7 +89,7 @@ pub fn is_image_path(path: &Path) -> bool {
     path.to_str().and_then(MediaFormat::from_path_str).is_some()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ImagePayload {
     pub bytes: Vec<u8>,
     pub format: MediaFormat,
@@ -181,6 +189,18 @@ impl RemoteImageCache {
         next
     }
 
+    /// Reuse the bytes of a successful PUT for the editor preview. This must
+    /// neither enable external downloads nor turn a cache miss into a failed PUT.
+    pub(super) fn remember_upload(&self, url: &str, image: &ImagePayload) {
+        if is_allowed_remote_url(url)
+            && image.bytes.len() <= MAX_IMAGE_BYTES
+            && let Ok(path) = self.store(url, image.format, &image.bytes)
+            && let Ok(mut states) = self.states.lock()
+        {
+            insert_bounded(&mut states, url.to_owned(), RemoteImageState::Ready(path));
+        }
+    }
+
     fn download_to_disk(&self, url: &str) -> Result<PathBuf, String> {
         if !is_allowed_remote_url(url) {
             return Err("Only HTTPS remote images are supported".into());
@@ -221,20 +241,14 @@ impl RemoteImageCache {
         let format = MediaFormat::sniff(&bytes, Some(url_path))
             .ok_or_else(|| "Remote response is not a supported image format".to_owned())?;
 
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("Failed to create image cache directory: {e}"))?;
+        self.store(url, format, &bytes)
+    }
+
+    fn store(&self, url: &str, format: MediaFormat, bytes: &[u8]) -> Result<PathBuf, String> {
         let key = url_hash(url);
         let final_path = self.dir.join(format!("{key}.{}", format.extension()));
-        let tmp_path = self.dir.join(format!("{key}.tmp"));
-        std::fs::write(&tmp_path, &bytes)
-            .map_err(|e| format!("Failed to write image cache file: {e}"))?;
-        if final_path.exists() {
-            let _ = std::fs::remove_file(&final_path);
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Failed to persist cached image: {e}"));
-        }
+        crate::storage::write_atomic_bytes(&final_path, bytes)
+            .map_err(|e| format!("Failed to persist cached image: {e}"))?;
         let pruned = prune_cache_dir(&self.dir, MAX_CACHE_BYTES);
         if !pruned.is_empty()
             && let Ok(mut g) = self.states.lock()
@@ -299,6 +313,9 @@ fn prune_cache_dir(dir: &PathBuf, max_bytes: u64) -> Vec<PathBuf> {
     let mut total = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
+        if !is_image_path(&path) {
+            continue;
+        }
         if let Ok(meta) = entry.metadata()
             && meta.is_file()
         {
@@ -323,4 +340,46 @@ fn prune_cache_dir(dir: &PathBuf, max_bytes: u64) -> Vec<PathBuf> {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_preview_reuses_the_local_payload_without_fetching_other_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = RemoteImageCache {
+            dir: dir.path().join("cache"),
+            states: Default::default(),
+        };
+        let url = "https://img.example/photos/1.png";
+        let payload = ImagePayload {
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            format: MediaFormat::Png,
+            alt: String::new(),
+            original_name: None,
+        };
+        cache.remember_upload(url, &payload);
+        let RemoteImageState::Ready(path) = cache.state(url) else {
+            panic!("missing uploaded preview")
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), payload.bytes);
+        assert!(!cache.begin_fetch(url, false));
+        assert_eq!(
+            cache.state("https://img.example/another.png"),
+            RemoteImageState::Idle
+        );
+        cache.states.lock().unwrap().clear();
+        assert_eq!(cache.state(url), RemoteImageState::Ready(path));
+    }
+
+    #[test]
+    fn svg_header_can_end_mid_character() {
+        let svg = format!("<svg> {}</svg>", "中".repeat(200));
+        assert_eq!(
+            MediaFormat::sniff(svg.as_bytes(), None),
+            Some(MediaFormat::Svg)
+        );
+    }
 }

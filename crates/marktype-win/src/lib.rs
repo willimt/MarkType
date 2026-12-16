@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod credentials;
 pub mod file_assoc;
 #[cfg(windows)]
 pub mod installation;

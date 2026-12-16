@@ -10,7 +10,7 @@
 
 use super::{
     assets::icon,
-    prose_view::{render_image_card, render_inline_badge_image},
+    prose_view::{ImageLocation, render_image_card, render_inline_badge_image},
     theme::Palette,
     ui::UiRichText,
     writer::Writer,
@@ -681,7 +681,14 @@ fn render_inline_group(
                 let seed = *id_counter;
                 *id_counter += 1;
                 let del = (allow_delete && !has_text).then_some(root_pos);
-                group = group.child(render_image_card(writer, &img_node, seed, del, p, cx));
+                group = group.child(render_image_card(
+                    writer,
+                    &img_node,
+                    ImageLocation::HtmlPreview(seed),
+                    del,
+                    p,
+                    cx,
+                ));
             }
         } else {
             let mut row = div()
@@ -818,7 +825,14 @@ fn render_block_element(
             let seed = *id_counter;
             *id_counter += 1;
             let del = allow_single_image_delete.then_some(root_pos);
-            Some(render_image_card(writer, &img_node, seed, del, p, cx))
+            Some(render_image_card(
+                writer,
+                &img_node,
+                ImageLocation::HtmlPreview(seed),
+                del,
+                p,
+                cx,
+            ))
         }
         "hr" => Some(
             div()

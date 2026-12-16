@@ -93,7 +93,13 @@ impl ProseEngine {
                     .is_some_and(u8::is_ascii_digit)
                     && md_trimmed.contains(". "));
 
-        let parsed_doc = if looks_html {
+        let parsed_doc = if trimmed.starts_with('<')
+            && crate::rich_editor::formats::markdown::parse_html_image(trimmed).is_some()
+        {
+            // Our Markdown writer uses HTML for image size and alignment.
+            // The generic DOM reader loses the enclosing paragraph's alignment.
+            self.markdown.parse(self.state.schema(), trimmed).ok()
+        } else if looks_html {
             let doc = DomParser::from_schema(self.state.schema())
                 .parse(&normalized, &ParseOptions::default());
             (doc.child_count() > 0).then_some(doc)
@@ -137,7 +143,7 @@ impl ProseEngine {
                 }
             }
 
-            // Case 1b: Single standalone image block — insert cleanly via `insert_image`
+            // Case 1b: Preserve the parsed image's size, title and link marks.
             if parsed.child_count() == 1 && Self::is_standalone_image_block(parsed.child(0)) {
                 let img = if parsed.child(0).ty().name() == "image" {
                     parsed.child(0)
@@ -145,8 +151,7 @@ impl ProseEngine {
                     parsed.child(0).child(0)
                 };
                 let src = img.attrs().get("src").and_then(Value::as_str).unwrap_or("");
-                let alt = img.attrs().get("alt").and_then(Value::as_str).unwrap_or("");
-                if !src.is_empty() && self.insert_image(src, alt) {
+                if !src.is_empty() && self.insert_image_node(img.clone()) {
                     return true;
                 }
             }

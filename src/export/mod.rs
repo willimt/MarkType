@@ -142,6 +142,14 @@ struct ExportImage {
 }
 
 impl ExportImage {
+    // Markdown alt text can arrive in several parser events. Interpret its
+    // suffix once the entire label is available, leaving raw HTML untouched.
+    fn finish_markdown_alt(&mut self) {
+        let (caption, width) = crate::image_size::split_alt_size(&self.alt);
+        self.alt.truncate(caption.len());
+        self.width = width.map(u64::from);
+    }
+
     fn from_html(html: &str) -> Option<Self> {
         let mut attrs = crate::rich_editor::formats::markdown::parse_html_image(html)?;
         let width = attrs.get("width").and_then(serde_json::Value::as_u64);

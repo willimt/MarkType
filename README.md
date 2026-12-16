@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icons/marktype.svg" width="76" height="76" alt="MarkType" />
   <h1>MarkType</h1>
-  <p><strong>在本地用 Markdown 写长文，按章节浏览，导出 PDF 或单文件 HTML。</strong></p>
+  <p><strong>用 Markdown 写长文，在正文里排图，导出 PDF 或单文件 HTML。</strong></p>
   <p>
     <a href="https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64-setup.exe"><strong>下载 Windows x64 安装版</strong></a> ·
     <a href="https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64.zip">便携版 ZIP</a> ·
@@ -12,9 +12,9 @@
 
 ![青瓷主题下的河谷观察笔记与「墨韵随笔」封面示意](docs/images/workbench-overview.svg)
 
-MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生编辑器。打开已有文件夹，就能沿用原来的目录结构写笔记、整理长文和编写技术文档。
+MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生 Markdown 编辑器。打开已有文件夹，沿用原来的目录结构写笔记、整理长文和编写技术文档。文稿保存在本地，图片按需上传。
 
-**[v0.4.2 更新](https://github.com/willimt/MarkType/releases/tag/v0.4.2)**　首次打开长文更快，切换文件和中文输入更流畅，展开或收起侧边栏和大纲时页面更稳定。应用也换上了新的青绿色书签图标。
+**[v0.5.0 更新](https://github.com/willimt/MarkType/releases/tag/v0.5.0)**　拖动图片四角调整大小，直接修改图注和对齐方式。拖入图片或粘贴截图时，可选择保存在本地，或上传到腾讯云 COS、阿里云 OSS、R2 和 MinIO 等服务。
 
 **快速开始**　安装版可关联 `.md` 和 `.markdown` 文件。便携版解压后运行 `marktype.exe`。按 `Ctrl+O` 打开文稿，或按 `Ctrl+Shift+O` 打开整个文件夹。
 
@@ -25,8 +25,49 @@ MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生编辑器。打开�
 ![源码与即时渲染对照示意，展示月均值公式和 Python 代码](docs/images/markdown-comparison.png)
 
 - **写技术文档**　支持 LaTeX 公式、Mermaid 图表和多语言代码高亮。表格可直接增删行列，列宽可按内容分配或均分。
-- **整理素材**　用 `Ctrl+V` 粘贴截图。保存文稿时，草稿中引用的图片会复制到文稿旁的资源目录，默认为 `assets/`。
 - **写长文**　按 `F8` 聚焦当前段落，按 `F9` 让光标保持在窗口中部。查找替换支持正则表达式，也能限定在选区内。
+
+## 在正文里编辑图片
+
+拖入一张或多张图片，或按 `Ctrl+V` 粘贴截图。**默认保存在本地**，随文稿放入旁边的 `assets/` 目录。未保存的草稿会在首次保存时带上引用的图片。
+
+![图片操作示意，左侧拖动四角调整大小，右侧选择保存到本地或上传到 COS](docs/images/image-workflow.svg)
+
+- **调整大小**　单击图片，拖动任一角等比缩放，按 `Esc` 取消。工具栏的「小」「中」「原宽」分别对应 280 px、480 px 和自适应。
+- **修改属性**　点铅笔图标编辑图片地址、图注、宽度和对齐方式。双击图片可放大预览。
+- **指定宽度**　在源码里写 `![河谷|640](river.jpg)`，图注只显示「河谷」。省略图注可写 `![|640](river.jpg)`。也支持 `640x480`，按宽度等比显示。编辑器和 HTML、Typst 导出都能识别这些写法。
+
+### 选择图片保存位置
+
+按 `Ctrl+,` 打开「设置 → 图片」。点「配置云存储」填写服务信息，再选择保存位置。
+
+| 保存位置 | 拖入图片或粘贴截图时 |
+| --- | --- |
+| **本地**（默认） | 保存到文稿的资源目录，插入相对路径。 |
+| **每次询问** | 每批图片选择一次，适合交替处理私密截图和公开配图。 |
+| **远程** | 后台自动上传，成功后插入 HTTPS 链接。 |
+
+未配置云存储时，截图保存在本地。从资源管理器复制的图片文件和通过文件选择器插入的图片始终保存在本地。
+
+上传时可以继续写作。切换文稿或移动光标后，点状态栏的「上传结果」查看缩略图、插入当前文稿或复制 Markdown。部分上传失败时，可只重试失败项，或把失败项改存本地，按原顺序插入整批图片。**关闭窗口前请处理待插入的结果。**
+
+<details>
+<summary><strong>配置图片上传 · 腾讯云 COS、阿里云 OSS、R2、MinIO</strong></summary>
+
+填写存储桶、区域和两项访问密钥。Windows 版将密钥保存在凭据管理器中。每张上传图片最大 20 MiB。
+
+| 服务 | 存储桶示例 | 区域示例 | 配置说明 |
+| --- | --- | --- | --- |
+| [腾讯云 COS](https://cloud.tencent.com/document/practice/436/41284) | `notes-1250000000` | `ap-guangzhou` | 桶名含 APPID，填写 SecretId 和 SecretKey |
+| [阿里云 OSS](https://help.aliyun.com/zh/oss/developer-reference/putobject/) | `notes` | `cn-hangzhou` | 填写 AccessKey ID 和 AccessKey Secret |
+| [Cloudflare R2](https://developers.cloudflare.com/r2/api/s3/api/) | `notes` | `auto` | 选「兼容 S3」，服务地址填 `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` |
+| MinIO | `notes` | `us-east-1` | 选「兼容 S3」，填写实际区域和服务地址，例如 `https://s3.example.com` |
+
+**图片访问地址** 应指向可直接读取图片的 HTTPS 桶根目录，例如 `https://img.example.com` 或 `https://s3.example.com/notes`。COS 和 OSS 留空时使用桶域名。目录前缀单独填写，默认为 `images`。MarkType 不会更改桶权限。使用 R2 时可参考[公开访问配置](https://developers.cloudflare.com/r2/buckets/public-buckets/)。
+
+配置页会显示示例图链。刚上传的图片使用本地缓存预览，分享前请在浏览器的隐私窗口中确认链接可直接访问。要自动加载文稿里的其他外链，请开启「设置 → 图片 → 允许加载远程 HTTPS 图片」。
+
+</details>
 
 ## 切换文稿，定位章节
 

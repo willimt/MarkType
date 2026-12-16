@@ -661,6 +661,7 @@ fn export_html(
                     image.alt.push_str(&t);
                 }
                 Event::End(TagEnd::Image) => {
+                    image.finish_markdown_alt();
                     push_target(
                         &mut in_heading,
                         &mut body,
@@ -1043,6 +1044,37 @@ mod tests {
             assert!(html.contains(&format!("href=\"#{id}\"")));
         }
         assert!(html.contains("href=\"#中文-a-1\">Jump</a>"));
+    }
+
+    #[test]
+    fn markdown_image_sizes_set_only_width_and_keep_the_caption_clean() {
+        let html = simple_export(
+            r#"![|640](one.png)
+
+![图注|640](two.png "标题")
+
+# 示意 ![**图注**|640x480](three.png)"#,
+        );
+        assert!(html.contains(r#"<img src="one.png" alt="" width="640" loading="lazy" />"#));
+        assert!(html.contains(r#"<img src="two.png" alt="图注" title="标题" width="640""#));
+        assert!(html.contains(r#"<img src="three.png" alt="图注" width="640" loading="lazy" />"#));
+        assert!(!html.contains("|640"));
+        assert!(html.contains("href=\"#示意-图注\""));
+    }
+
+    #[test]
+    fn image_size_syntax_respects_html_attributes_and_url_restrictions() {
+        let html = simple_export(
+            r#"![图注|640x0](bad.png)
+
+![图注|640](javascript:evil)
+
+<img src="raw.png" alt="图注|640" width="120" />"#,
+        );
+        assert!(html.contains(r#"<img src="bad.png" alt="图注|640x0" loading="lazy" />"#));
+        assert!(html.contains(r#"<img src="" alt="图注" width="640""#));
+        assert!(!html.contains("javascript:evil"));
+        assert!(html.contains(r#"<img src="raw.png" alt="图注|640" width="120""#));
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod document;
 pub mod editing;
 pub mod export;
 pub mod i18n;
+pub(crate) mod image_size;
 pub mod markdown;
 pub(crate) mod mdast_tree;
 pub(crate) mod mv_core;

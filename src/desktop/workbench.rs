@@ -201,6 +201,12 @@ pub(crate) fn step_escape_overlay(
     recording_shortcut: &mut Option<String>,
     open_font_picker: &mut Option<usize>,
 ) -> bool {
+    if let OverlayKind::S3Config(form) = overlay {
+        if !form.dismiss_confirmation() {
+            *overlay = form.back();
+        }
+        return true;
+    }
     if matches!(overlay, OverlayKind::Settings(SettingsTab::Shortcuts))
         && recording_shortcut.is_some()
     {
@@ -232,9 +238,13 @@ pub(crate) struct NewTabArgs {
 }
 
 mod find;
+mod image_drop;
+mod image_properties;
 mod open;
 mod palette;
 mod pdf_preview;
+mod s3_config;
+mod s3_form;
 mod save;
 mod template_gallery;
 mod toc;
@@ -382,6 +392,10 @@ pub(crate) enum OverlayKind {
     Settings(SettingsTab),
     Export,
     LinkDialog,
+    ImageProperties(image_properties::ImageProperties),
+    S3Config(Box<s3_form::S3Form>),
+    ImageDrop(Rc<image_drop::DroppedImages>),
+    ImageUploadResult,
     Lightbox(LightboxContent),
     CloseConfirm {
         tab_id: usize,
@@ -479,6 +493,7 @@ pub struct Workbench {
     exp_document_id_input: Entity<InputState>,
     font_search_input: Entity<InputState>,
     set_assets_input: Entity<InputState>,
+    image_drops: image_drop::ImageDrops,
     link_input: Entity<InputState>,
     link_input_needs_focus: bool,
     sidebar_scroll: ScrollHandle,
@@ -702,6 +717,7 @@ impl Workbench {
             exp_document_id_input,
             font_search_input,
             set_assets_input,
+            image_drops: Default::default(),
             link_input,
             link_input_needs_focus: false,
             sidebar_scroll: ScrollHandle::new(),
@@ -1358,6 +1374,9 @@ impl Workbench {
                 Changed::PickImage => {
                     this.prompt_insert_image(tab_writer_id, window, cx);
                 }
+                Changed::EditImage(pos) => {
+                    this.open_image_properties(tab_writer_id, *pos, window, cx);
+                }
                 Changed::Lightbox(content) => {
                     this.overlay = OverlayKind::Lightbox(content.clone());
                     cx.notify();
@@ -1428,19 +1447,19 @@ impl Workbench {
         Ok(rel)
     }
 
-    fn handle_paste_image_payload(
+    fn save_pasted_image_locally(
         &mut self,
-        payload: ImagePayload,
+        payload: &ImagePayload,
         writer_id: gpui_kit::EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(pos) = self
             .tabs
             .iter()
             .position(|t| t.writer.entity_id() == writer_id)
         else {
-            return;
+            return false;
         };
         let doc_path = self.tabs[pos].path.clone();
         match self.save_image_payload_for_tab(doc_path.as_deref(), &payload.bytes, payload.format) {
@@ -1451,52 +1470,28 @@ impl Workbench {
                 } else {
                     payload.alt.as_str()
                 };
-                self.tabs[pos].writer.update(cx, |v, cx| {
+                let inserted = self.tabs[pos].writer.update(cx, |v, cx| {
+                    if !v.insert_image_markdown(alt, &url, window, cx) {
+                        return false;
+                    }
                     if doc_path.is_none() {
                         v.draft_assets.push(rel);
                     }
-                    v.insert_image_markdown(alt, &url, window, cx);
+                    true
                 });
-            }
-            Err(err) => self.show_toast(FeedbackTone::Error, err.to_string(), cx),
-        }
-    }
-
-    fn handle_paste_image_files(
-        &mut self,
-        paths: Vec<PathBuf>,
-        writer_id: gpui_kit::EntityId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pos) = self
-            .tabs
-            .iter()
-            .position(|t| t.writer.entity_id() == writer_id)
-        else {
-            return;
-        };
-        let doc_path = self.tabs[pos].path.clone();
-        for path in paths {
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Some(fmt) = MediaFormat::sniff(&bytes, path.extension().and_then(|e| e.to_str()))
-            else {
-                continue;
-            };
-            match self.save_image_payload_for_tab(doc_path.as_deref(), &bytes, fmt) {
-                Ok(rel) => {
-                    let url = crate::export::encode_url_path(&rel);
-                    let alt = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-                    self.tabs[pos].writer.update(cx, |v, cx| {
-                        if doc_path.is_none() {
-                            v.draft_assets.push(rel);
-                        }
-                        v.insert_image_markdown(alt, &url, window, cx);
-                    });
+                if !inserted {
+                    let msg = if self.prefs.language.is_english() {
+                        "Image saved, but it could not be inserted here."
+                    } else {
+                        "图片已保存，但当前选区无法插入图片。"
+                    };
+                    self.show_toast(FeedbackTone::Error, msg, cx);
                 }
-                Err(err) => self.show_toast(FeedbackTone::Error, err.to_string(), cx),
+                inserted
+            }
+            Err(err) => {
+                self.show_toast(FeedbackTone::Error, err.to_string(), cx);
+                false
             }
         }
     }
@@ -3634,6 +3629,10 @@ impl Workbench {
                 | OverlayKind::Settings(_)
                 | OverlayKind::Export
                 | OverlayKind::LinkDialog
+                | OverlayKind::ImageProperties(_)
+                | OverlayKind::S3Config(_)
+                | OverlayKind::ImageDrop(_)
+                | OverlayKind::ImageUploadResult
                 | OverlayKind::Lightbox(_)
                 | OverlayKind::CloseConfirm { .. }
                 | OverlayKind::ExitConfirm
@@ -3643,6 +3642,12 @@ impl Workbench {
     }
 
     fn any_modal_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if let OverlayKind::S3Config(form) = &self.overlay {
+            return form.input_focused(window, cx);
+        }
+        if let OverlayKind::ImageProperties(form) = &self.overlay {
+            return form.input_focused(window, cx);
+        }
         let inputs = [
             &self.cmd_palette_input,
             &self.ws_switcher_input,
@@ -4543,7 +4548,15 @@ impl Render for Workbench {
             if writer.read(cx).viewport != viewport {
                 writer.update(cx, |view, _| view.viewport = viewport);
             }
-            editor_pane = editor_pane.child(writer);
+            let owner = writer.entity_id();
+            editor_pane = editor_pane
+                .on_drop(cx.listener(move |wb, paths: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    if wb.can_open_external_paths() {
+                        wb.drop_in_editor(owner, paths.paths(), window, cx);
+                    }
+                }))
+                .child(writer);
         }
         if has_headings && !wide_toc_open {
             if self.toc_narrow_open {
@@ -4579,6 +4592,7 @@ impl Render for Workbench {
             editor_pane = editor_pane.child(
                 div()
                     .id("toc-float-zone")
+                    .occlude()
                     .absolute()
                     .top(px(10.0))
                     .when(toc_on_right, |d| d.right(px(16.0)).items_end())
@@ -5157,6 +5171,9 @@ impl Render for Workbench {
             );
         }
 
+        if let Some(upload) = self.image_upload_status(pal, cx) {
+            footer_left = footer_left.child(upload);
+        }
         let status_bar = div()
             .h(px(34.0))
             .w_full()
@@ -5196,7 +5213,11 @@ impl Render for Workbench {
             }
         }
         if entered_non_palette_modal && self.overlay != OverlayKind::LinkDialog {
-            window.focus(&self.wb_focus, cx);
+            if let OverlayKind::ImageProperties(form) = &self.overlay {
+                Self::focus_input(&form.src, window, cx);
+            } else {
+                window.focus(&self.wb_focus, cx);
+            }
         }
         self.modal_was_palette = is_palette;
         self.modal_was_settings = is_settings;
@@ -6151,6 +6172,7 @@ impl Render for Workbench {
                 let ent10 = cx.entity();
                 let ent11 = cx.entity();
                 let ent_library = cx.entity();
+                let ent_s3 = cx.entity();
                 if self.preview {
                     self.cached_custom_themes.clear();
                     self.cached_custom_themes_dark = Some(pal.dark);
@@ -6202,6 +6224,9 @@ impl Render for Workbench {
                         install_kind: self.install_kind,
                     },
                     SettingsDialogCallbacks {
+                        on_configure_s3: Rc::new(move |w, cx| {
+                            ent_s3.update(cx, |wb, cx| wb.open_s3_config(w, cx));
+                        }),
                         on_switch_tab: Rc::new(move |t, w, cx| {
                             ent1.update(cx, |wb, cx| {
                                 wb.open_font_picker = None;
@@ -6220,6 +6245,7 @@ impl Render for Workbench {
                                 let prev_lang = wb.prefs.language;
                                 let prev_multi = wb.prefs.multi_tab;
                                 let prev_toc_auto = wb.prefs.toc_auto_open;
+                                let previous_destination = wb.prefs.image_destination;
                                 mutator(&mut wb.prefs);
                                 wb.prefs = wb.prefs.clone().clamped();
                                 crate::i18n::set_language(wb.prefs.language);
@@ -6234,6 +6260,12 @@ impl Render for Workbench {
                                 }
                                 wb.apply_prefs_to_tabs(cx);
                                 wb.persist_prefs();
+                                if wb.prefs_error.is_some()
+                                    && wb.prefs.image_destination
+                                        == crate::preferences::ImageDestination::Remote
+                                {
+                                    wb.prefs.image_destination = previous_destination;
+                                }
                                 wb.sync_theme(w, cx);
                                 cx.notify();
                             });
@@ -6588,6 +6620,14 @@ impl Render for Workbench {
                         ),
                 )
             }
+            OverlayKind::ImageProperties(form) => {
+                root.child(self.render_image_properties(&form, pal, cx))
+            }
+            OverlayKind::S3Config(form) => root.child(self.render_s3_config(&form, pal, cx)),
+            OverlayKind::ImageDrop(request) => {
+                root.child(self.render_drop_choice(request, pal, cx))
+            }
+            OverlayKind::ImageUploadResult => root.child(self.render_upload_result(pal, cx)),
             OverlayKind::Lightbox(ref content) => {
                 let ent_d = cx.entity();
                 let close_lbl = if english { "Close" } else { "关闭" };
