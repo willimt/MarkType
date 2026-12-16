@@ -260,6 +260,39 @@ fn check_full_roundtrip(engine: &mut ProseEngine) {
 }
 
 #[test]
+fn opening_a_long_article_preserves_heading_offsets_edits_and_crlf() {
+    let mut source = String::new();
+    for i in 0..180 {
+        let body = if i % 20 == 0 {
+            "含有 **强调** 的一段。"
+        } else {
+            "普通段落。"
+        };
+        source.push_str(&format!("## 第 {i} 节🙂\r\n\r\n{body}沿河的树影映在水中，岸边有一座小桥。\r\n第二行内容。\r\n\r\n"));
+    }
+    assert!(source.len() > 16 * 1024);
+    let mut engine = ProseEngine::from_markdown(&source);
+    let (full, _) = engine
+        .markdown
+        .parse_blocks(engine.schema(), &source.replace("\r\n", "\n"))
+        .unwrap();
+    assert_eq!(engine.doc(), &full);
+    assert_eq!(engine.markdown(), source);
+    let headings = engine.headings();
+    assert_eq!(headings.len(), 180);
+    let pos = headings[137].0;
+    assert!(engine.set_text_selection(pos, pos));
+    assert!(engine.insert_text("新"));
+    assert_eq!(
+        engine.markdown(),
+        source.replace("## 第 137 节", "## 新第 137 节")
+    );
+    assert!(engine.undo());
+    assert_eq!(engine.markdown(), source);
+    assert_eq!(engine.headings(), headings);
+}
+
+#[test]
 fn isolated_heading_and_rich_paragraph_edits_match_full_validation() {
     for eol in ["\n", "\r\n"] {
         let source = "## Heading\n\n中文 **bold** text and [a](https://example.org/).\n\nLast\n"
@@ -290,6 +323,68 @@ fn isolated_heading_and_rich_paragraph_edits_match_full_validation() {
         assert!(engine.redo());
         check_full_roundtrip(&mut engine);
     }
+}
+
+#[test]
+fn switching_blocks_rebases_utf8_ranges_after_insertions_and_deletions() {
+    for eol in ["\n", "\r\n"] {
+        let src = "## First\n\n编辑 **bold** text\n\nLast paragraph\n".replace('\n', eol);
+        let mut engine = ProseEngine::from_markdown(&src);
+        engine.set_text_selection(2, 2);
+        check_full_roundtrip(&mut engine);
+        for (index, remove, text) in [
+            (0, 0, "🙂中"),
+            (2, 0, "é"),
+            (1, 0, "汉字"),
+            (0, 3, "x"),
+            (2, 1, "a"),
+            (1, 2, "短"),
+        ] {
+            let at = 2 + engine.doc().content().children()[..index]
+                .iter()
+                .map(Node::node_size)
+                .sum::<usize>();
+            assert!(engine.set_text_selection(at, at + remove));
+            assert!(engine.insert_text(text));
+            let cache = engine.cached_markdown.as_ref().unwrap();
+            let selected = cache
+                .verified
+                .as_ref()
+                .unwrap()
+                .for_block(index, &cache.text)
+                .unwrap();
+            let splice = engine.splice(engine.doc(), true);
+            assert!(
+                selected
+                    .validate_edit(&engine.markdown, engine.doc(), &cache.text, &splice)
+                    .is_some()
+            );
+            check_full_roundtrip(&mut engine);
+        }
+        assert_eq!(
+            engine.markdown(),
+            "## Fxirst\n\n编短辑 **bold** text\n\nLaast paragraph\n".replace('\n', eol)
+        );
+    }
+}
+
+#[test]
+fn ime_commit_reuses_only_the_verified_source_and_keeps_undo() {
+    let mut engine = ProseEngine::from_markdown("First\n\n中文\n");
+    engine.set_text_selection(9, 9);
+    check_full_roundtrip(&mut engine);
+    engine.set_preedit("p");
+    engine.set_preedit("pin");
+    assert_eq!(engine.snapshot_markdown(), "First\n\n中文\n");
+    assert!(engine.commit_preedit("拼"));
+    let cache = engine.cached_markdown.as_ref().unwrap();
+    assert_ne!(cache.revision, engine.revision());
+    assert!(cache.verified.is_some());
+    assert_eq!(engine.markdown(), "First\n\n中拼文\n");
+    assert!(engine.undo());
+    assert_eq!(engine.markdown(), "First\n\n中文\n");
+    assert!(engine.redo());
+    assert_eq!(engine.markdown(), "First\n\n中拼文\n");
 }
 
 #[test]

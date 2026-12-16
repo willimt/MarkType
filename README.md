@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icons/marktype.svg" width="76" height="76" alt="MarkType" />
   <h1>MarkType</h1>
-  <p><strong>在本地写 Markdown，将同一份文稿排成 PDF，或导出为单文件 HTML。</strong></p>
+  <p><strong>在本地用 Markdown 写长文，按章节浏览，导出 PDF 或单文件 HTML。</strong></p>
   <p>
     <a href="https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64-setup.exe"><strong>下载 Windows x64 安装版</strong></a> ·
     <a href="https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64.zip">便携版 ZIP</a> ·
@@ -12,9 +12,11 @@
 
 ![青瓷主题下的河谷观察笔记与「墨韵随笔」封面示意](docs/images/workbench-overview.svg)
 
-MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生编辑器。直接打开本地文件夹，就能沿用已有的目录结构，继续写笔记、长文和技术文档。
+MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生编辑器。打开已有文件夹，就能沿用原来的目录结构写笔记、整理长文和编写技术文档。
 
-**第一次使用**　安装版可关联 `.md` 和 `.markdown` 文件。便携版解压后运行 `marktype.exe`。打开欢迎文稿，按 `Ctrl+Shift+P`，再按 `Alt+T`，就能离线浏览六套模板。
+**[v0.4.2 更新](https://github.com/willimt/MarkType/releases/tag/v0.4.2)**　首次打开长文更快，切换文件和中文输入更流畅，展开或收起侧边栏和大纲时页面更稳定。应用也换上了新的青绿色书签图标。
+
+**快速开始**　安装版可关联 `.md` 和 `.markdown` 文件。便携版解压后运行 `marktype.exe`。按 `Ctrl+O` 打开文稿，或按 `Ctrl+Shift+O` 打开整个文件夹。
 
 ## 边写边看排版
 
@@ -26,6 +28,18 @@ MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生编辑器。直接�
 - **整理素材**　用 `Ctrl+V` 粘贴截图。保存文稿时，草稿中引用的图片会复制到文稿旁的资源目录，默认为 `assets/`。
 - **写长文**　按 `F8` 聚焦当前段落，按 `F9` 让光标保持在窗口中部。查找替换支持正则表达式，也能限定在选区内。
 
+## 切换文稿，定位章节
+
+在「数据分析」中按 `Ctrl+P`，输入「月均值」，选中「从读数到月均值」即可跳转。命令面板也能查找文件和执行命令。
+
+![命令面板示意，选中「从读数到月均值」可跳转到对应小节](docs/images/heading-navigation.png)
+
+- **按章节阅读**　用 `Ctrl+Shift+L` 打开文档大纲，折叠暂时不读的章节，点击标题跳转。用 `Ctrl+\` 收起文件侧边栏，给正文留出更多空间。
+- **切换文件**　从侧边栏打开新文稿时，MarkType 会在后台读取并整理大纲。连续选择多个文件时，以最后一次选择为准。
+- **切换工作区**　按 `Ctrl+Alt+O` 切换工作区。每个工作区都会记住标签页和当前文稿，并保留尚未保存的编辑。
+
+在一篇约 1 MB、含 1,000 个标题和 2,000 段中文正文的测试稿上，文稿解析、大纲和字数统计的总耗时从 **117 毫秒降至 10 毫秒**。测试不含磁盘读取和窗口绘制，复杂排版的耗时会有所不同。[查看测试方法与结果](docs/PERFORMANCE.md)
+
 ## 导出 PDF 或单文件 HTML
 
 | 用途 | 默认快捷键 | 导出效果 |
@@ -34,6 +48,8 @@ MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生编辑器。直接�
 | **离线分享** | `Ctrl+Shift+E` | HTML 内含主题、折叠目录、MathML 公式和 SVG 图表。可嵌入文稿目录中的本地图片，网络图片仍需联网。 |
 
 ### 同一篇《山径与城市之间》，六种版式
+
+在文稿中按 `Ctrl+Shift+P`，再按 `Alt+T`，即可离线浏览中英文封面和正文样张。点击样张可放大查看。
 
 ![现代技术文档、正式规格书和简洁汇报的首页](docs/images/templates-technical.png)
 
@@ -53,14 +69,6 @@ MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生编辑器。直接�
 浏览内置样张和导出 `.typ` 源码无需额外安装。**预览自己的文稿、预览自定义模板和生成 PDF 需要 [Typst CLI](https://typst.app/)**。将 `typst.exe` 加入 `PATH`，或用 `MARKTYPE_TYPST_BIN` 指定路径。
 
 要沿用团队版式，可以从内置模板创建副本，在「设置 → 导出」中设为默认。请仅导入可信模板。详见[模板制作、导入与文档级配置](docs/PDF_EXPORT.md)。
-
-## 在多篇文稿间切换
-
-按 `Ctrl+P` 搜索文件、标题或命令。比如在「数据分析」中输入「月均值」，选中结果即可跳到对应小节。
-
-![命令面板示意，选中「从读数到月均值」可跳转到对应小节](docs/images/heading-navigation.png)
-
-用 `Ctrl+Shift+O` 打开文件夹，按 `Ctrl+Alt+O` 切换工作区。MarkType 会记住各工作区的标签页和当前文档，切换时保留尚未保存的编辑。
 
 ## 选择适合阅读的主题
 
@@ -111,6 +119,9 @@ cargo run --locked -- --preview
 
 # 复现无界面编辑基准
 cargo run --locked --release --no-default-features --example editor_perf
+
+# 测量首次打开中文长文时的解析、大纲和字数统计耗时
+cargo run --locked --release --no-default-features --example editor_perf -- --large-open
 
 # 构建可执行文件，或同时生成便携包和安装包
 .\build.bat

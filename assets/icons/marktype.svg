@@ -1,44 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
-  <defs>
-    <linearGradient id="edge" x1="110" y1="12" x2="160" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#438F89"/>
-      <stop offset=".5" stop-color="#155352"/>
-      <stop offset="1" stop-color="#0A3638"/>
-    </linearGradient>
-    <linearGradient id="glaze" x1="72" y1="12" x2="174" y2="240" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#40988D"/>
-      <stop offset=".5" stop-color="#206D69"/>
-      <stop offset="1" stop-color="#104245"/>
-    </linearGradient>
-    <linearGradient id="spine" x1="80" y1="100" x2="66" y2="193" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#99BFB7"/>
-      <stop offset=".5" stop-color="#E2F2EB"/>
-      <stop offset="1" stop-color="#FFFFF9"/>
-    </linearGradient>
-    <linearGradient id="bookmark" x1="177" y1="99" x2="197" y2="196" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#44AC99"/>
-      <stop offset=".5" stop-color="#77DDB7"/>
-      <stop offset="1" stop-color="#AEF2CB"/>
-    </linearGradient>
-    <linearGradient id="fold" x1="186" y1="74" x2="128" y2="115" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFEF8"/>
-      <stop offset=".5" stop-color="#EBF5EE"/>
-      <stop offset="1" stop-color="#9DC9BF"/>
-    </linearGradient>
-    <linearGradient id="paper" x1="52" y1="66" x2="125" y2="165" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset=".5" stop-color="#FFFEF8"/>
-      <stop offset="1" stop-color="#F1F8F1"/>
-    </linearGradient>
-  </defs>
-
-  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#edge)"/>
-  <rect x="14" y="14" width="228" height="225" rx="54" fill="url(#glaze)"/>
-  <rect x="15" y="15" width="226" height="223" rx="53" stroke="#FFFFFF" stroke-opacity=".22" stroke-width="2"/>
-
-  <!-- The book spine and bookmark form the two stems of the M. -->
-  <path fill="url(#spine)" d="M48 78 H84 V194 H48 Z"/>
-  <path fill="url(#bookmark)" d="M172 78 H208 V200 L190 184 L172 200 Z"/>
-  <path fill="url(#fold)" d="M116 131 L128 111 C150 78 177 60 208 60 V95 C184 100 163 118 145 143 L124 145 Z"/>
-  <path fill="url(#paper)" d="M48 60 C79 60 106 78 128 111 Q137 124 145 143 C139 151 133 161 128 170 C107 132 80 102 48 95 Z"/>
+  <rect x="11" y="11" width="234" height="234" rx="57" fill="#F6F8F4" stroke="#BDCEC7" stroke-width="2"/>
+  <path fill="#739F92" d="M128 117 Q157 70 197 64 Q204 63 204 70 V196 L192 186 L180 196 V98 Q160 111 140 143 L124 125 Z"/>
+  <path fill="#355C58" d="M52 70 Q52 63 59 64 Q99 70 128 117 Q135 128 142 140 Q135 152 128 165 Q102 115 76 98 V190 Q76 194 72 194 H56 Q52 194 52 190 Z"/>
 </svg>

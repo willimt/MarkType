@@ -80,17 +80,18 @@ impl ProseEngine {
     /// Number of draggable visual units in the document (top-level non-list blocks +
     /// each direct item of every top-level `bulletList`, `orderedList`, and `taskList`).
     pub fn drag_unit_count(&self) -> usize {
-        let doc = self.state.doc();
-        let mut count = 0usize;
-        for i in 0..doc.child_count() {
-            let child = doc.child(i);
-            if matches!(child.ty().name(), "bulletList" | "orderedList" | "taskList") {
-                count += child.child_count();
-            } else {
-                count += 1;
-            }
+        self.doc()
+            .content()
+            .iter()
+            .map(Self::drag_units_for_block)
+            .sum()
+    }
+
+    pub(crate) fn drag_units_for_block(node: &Node) -> usize {
+        match node.ty().name() {
+            "bulletList" | "orderedList" | "taskList" => node.child_count(),
+            _ => 1,
         }
-        count
     }
 
     /// Move draggable unit `from_unit` to land right before slot `drop_before` (`0..=drag_unit_count()`).

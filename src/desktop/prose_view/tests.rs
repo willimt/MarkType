@@ -1,4 +1,5 @@
-use super::layout::ProseLayout;
+use super::canvas::estimate_text;
+use super::layout::{ProseLayout, virtual_block_window, virtual_viewport};
 use super::preview::compute_table_col_shares;
 use gpui_kit::*;
 
@@ -59,6 +60,89 @@ fn prose_layout_table_at_distinguishes_table_interior_from_side_margins() {
     // Click inside the table box hits the table.
     assert_eq!(layout.table_at(point(px(210.), px(160.))), Some(12));
     assert_eq!(layout.table_at(point(px(790.), px(230.))), Some(12));
+}
+
+#[::core::prelude::v1::test]
+fn height_estimates_borrow_plain_text_and_preserve_formatted_content() {
+    let prose = crate::prose_engine::ProseEngine::from_markdown(
+        "# 简介 🙂\n\nPlain 中文 text.\n\nMixed **bold** and `code`.\n",
+    );
+    for index in 0..2 {
+        let node = prose.doc().child(index);
+        let text = estimate_text(node);
+        assert!(matches!(text, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(text, node.text_content());
+    }
+    let formatted = prose.doc().child(2);
+    assert!(formatted.child_count() > 1);
+    assert_eq!(estimate_text(formatted), formatted.text_content());
+}
+
+#[::core::prelude::v1::test]
+fn medium_documents_render_a_buffered_first_screen_and_cover_scroll_updates() {
+    let mut layout = ProseLayout::default();
+    layout.total_blocks = 96;
+    assert!(layout.is_virtualized());
+    let heights = vec![40.0; layout.total_blocks];
+    let (initial, margin) = virtual_viewport(px(0.), px(800.));
+    assert_eq!(initial, 800.0);
+    let (start, end, _, _) = virtual_block_window(&heights, 0.0, initial, margin);
+    assert_eq!(start, 0);
+    assert!(end < heights.len() / 2);
+    assert!(heights[..end].iter().sum::<f32>() >= initial + 480.0);
+
+    // A background tab can still have the old bounds after maximizing the window.
+    let (previous, margin) = virtual_viewport(px(500.), px(1600.));
+    assert!(previous + margin >= 1600.0);
+
+    let (height, margin) = virtual_viewport(px(700.), px(800.));
+    assert_eq!(height, 700.0);
+    let scroll = 1960.0;
+    let (start, end, top, bottom) = virtual_block_window(&heights, scroll, height, margin);
+    assert!(start > 0 && end < heights.len());
+    assert_eq!(top, heights[..start].iter().sum::<f32>());
+    assert_eq!(bottom, heights[end..].iter().sum::<f32>());
+    assert!(top <= scroll - 480.0);
+    assert!(top + heights[start..end].iter().sum::<f32>() >= scroll + height + 480.0);
+}
+
+#[::core::prelude::v1::test]
+fn jumps_to_the_end_keep_the_last_viewport_filled_after_scroll_clamping() {
+    let heights = [40.0; 100];
+    let (height, margin) = virtual_viewport(px(1600.), px(1700.));
+    for scroll in [3960.0, 6000.0] {
+        let (start, end, top, bottom) = virtual_block_window(&heights, scroll, height, margin);
+        assert_eq!(end, heights.len());
+        assert_eq!(bottom, 0.0);
+        assert_eq!(top, heights[..start].iter().sum::<f32>());
+        assert!(heights[start..end].iter().sum::<f32>() >= height + margin);
+    }
+}
+
+#[::core::prelude::v1::test]
+fn scrolling_reuses_block_offsets_and_invalidates_them_on_ime_and_edits() {
+    let mut layout = ProseLayout::default();
+    let mut prose = crate::prose_engine::ProseEngine::from_markdown(
+        "A🙂\n\n- a\n- b\n- c\n\n- [ ] x\n- [x] y\n\nLast\n",
+    );
+    let count = prose.doc().child_count();
+    assert_eq!(
+        layout.block_start(&prose, count),
+        (prose.doc().content().size(), prose.drag_unit_count())
+    );
+    assert_eq!(layout.block_start(&prose, 3).1, 6);
+    layout.clear();
+    assert_eq!(layout.block_start(&prose, 1), (5, 1));
+    prose.set_text_selection(1, 1);
+    prose.set_preedit("pin");
+    assert_eq!(layout.block_start(&prose, 1), (8, 1));
+    prose.cancel_preedit();
+    assert_eq!(layout.block_start(&prose, 1), (5, 1));
+    assert!(prose.insert_text("拼"));
+    assert_eq!(layout.block_start(&prose, 1), (6, 1));
+    assert_eq!(layout.block_start(&prose, 0), (0, 0));
+    assert!(prose.undo());
+    assert_eq!(layout.block_start(&prose, 1), (5, 1));
 }
 
 #[::core::prelude::v1::test]

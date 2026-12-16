@@ -72,14 +72,17 @@ impl ContentMatch {
 
     /// The state after a node of type `ty`, if one may come next.
     pub fn match_type(&self, ty: &NodeType) -> Option<ContentMatch> {
+        self.next_state(ty).map(|state| self.at(state))
+    }
+
+    fn next_state(&self, ty: &NodeType) -> Option<usize> {
         if ty.schema != self.schema {
             return None;
         }
         self.data()
             .next
             .iter()
-            .find(|&&(t, _)| t == ty.index)
-            .map(|&(_, s)| self.at(s))
+            .find_map(|&(t, state)| (t == ty.index).then_some(state))
     }
 
     /// The state after the children `start..end` of `fragment`, if they
@@ -92,7 +95,7 @@ impl ContentMatch {
     ) -> Option<ContentMatch> {
         let mut cur = self.clone();
         for i in start..end.min(fragment.child_count()) {
-            cur = cur.match_type(fragment.child(i).ty())?;
+            cur.state = cur.next_state(fragment.child(i).ty())?;
         }
         Some(cur)
     }

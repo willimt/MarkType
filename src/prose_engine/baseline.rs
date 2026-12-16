@@ -4,7 +4,7 @@ use crate::rich_editor::{
     formats::{BlockSpan, MarkdownFormat},
     model::Node,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 /// The source the document was read from, block by block, so writing the
 /// document back keeps the exact bytes of every block left untouched.
@@ -104,13 +104,14 @@ pub(super) fn same_blocks(a: &Node, b: &Node) -> bool {
     blocks(a).eq(blocks(b))
 }
 
-/// A fully round-tripped document with one independently readable block.
-/// Only this block can change before the next full-document validation.
+/// A round-tripped document. While typing, only the active block's length
+/// can change. Rebase the other source ranges only when changing blocks.
+#[derive(Clone)]
 pub(super) struct VerifiedBlock {
     doc: Node,
     index: usize,
-    prefix: usize,
     suffix: usize,
+    ranges: Arc<[Range<usize>]>,
 }
 
 impl VerifiedBlock {
@@ -130,11 +131,24 @@ impl VerifiedBlock {
             return None;
         }
         let (index, _) = doc.content().find_index(head, -1);
-        let span = spans.get(index)?;
-        let start = offsets.original(span.range.start);
-        let end = offsets.original(span.range.end);
-        let line = text.get(start..end)?.trim_end_matches(['\r', '\n']);
-        let end = start + line.len();
+        let mut ranges = Vec::with_capacity(spans.len());
+        let mut last_end = 0;
+        for span in spans {
+            let start = offsets.original(span.range.start);
+            let end = offsets.original(span.range.end);
+            if start < last_end {
+                return None;
+            }
+            let line = text.get(start..end)?.trim_end_matches(['\r', '\n']);
+            last_end = start + line.len();
+            ranges.push(start..last_end);
+        }
+        Self::select(doc, index, text, ranges.into())
+    }
+
+    fn select(doc: &Node, index: usize, text: &str, ranges: Arc<[Range<usize>]>) -> Option<Self> {
+        let Range { start, end } = *ranges.get(index)?;
+        let line = text.get(start..end)?;
         let left = &text[..start];
         let right = &text[end..];
         if !(left.is_empty() || left.ends_with("\n\n") || left.ends_with("\r\n\r\n"))
@@ -148,9 +162,27 @@ impl VerifiedBlock {
         Some(Self {
             doc: doc.clone(),
             index,
-            prefix: start,
             suffix: right.len(),
+            ranges,
         })
+    }
+
+    pub(super) fn for_block(&self, index: usize, previous: &str) -> Option<Cow<'_, Self>> {
+        if index == self.index {
+            return Some(Cow::Borrowed(self));
+        }
+        let mut ranges = self.ranges.clone();
+        let old_end = ranges[self.index].end;
+        let new_end = previous.len().checked_sub(self.suffix)?;
+        if old_end != new_end {
+            let ranges = Arc::make_mut(&mut ranges);
+            ranges[self.index].end = new_end;
+            for range in &mut ranges[self.index + 1..] {
+                range.start = new_end + (range.start - old_end);
+                range.end = new_end + (range.end - old_end);
+            }
+        }
+        Self::select(&self.doc, index, previous, ranges).map(Cow::Owned)
     }
 
     // A single line starting as plain prose or an ATX heading cannot start a
@@ -187,7 +219,7 @@ impl VerifiedBlock {
             return None;
         }
         let line = candidate
-            .strip_prefix(&previous[..self.prefix])?
+            .strip_prefix(&previous[..self.ranges[self.index].start])?
             .strip_suffix(&previous[previous.len() - self.suffix..])?;
         let block = doc.child(self.index);
         if !block.same_markup(self.doc.child(self.index))
@@ -202,7 +234,7 @@ impl VerifiedBlock {
         }
         Some(Self {
             doc: doc.clone(),
-            ..*self
+            ..self.clone()
         })
     }
 }

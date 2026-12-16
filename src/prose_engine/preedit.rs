@@ -74,8 +74,9 @@ impl ProseEngine {
         self.preedit = None;
         if let Some(before) = self.preedit_saved.take() {
             self.state = before;
+            // A new revision prevents returning stale text. Keep the last verified
+            // Markdown as a comparison point for the upcoming IME commit.
             self.revision += 1;
-            self.cached_markdown = None;
         }
     }
 }

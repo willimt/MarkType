@@ -1,6 +1,62 @@
 //! Document outline (TOC) layout math, collapsible heading tree, and positioning.
 
 use super::*;
+use gpui_kit::{ListSizingBehavior, UniformListScrollHandle, uniform_list};
+
+const VIRTUAL_TOC_THRESHOLD: usize = 64;
+const ROW_HEIGHT: f32 = 31.0;
+const ROW_GAP: f32 = 3.0;
+
+/// Keep the original heading indices for folding, active highlighting and jumps.
+/// An expanded outline needs no index map or copies of the heading strings.
+struct TocRows {
+    headings: Rc<[(usize, u8, String)]>,
+    visible: Option<Vec<usize>>,
+    min_level: u8,
+}
+
+impl TocRows {
+    fn new(headings: Rc<[(usize, u8, String)]>, collapsed: &HashSet<usize>) -> Self {
+        let mut min_level = headings.first().map_or(1, |h| h.1);
+        for heading in headings.iter() {
+            if min_level == 1 {
+                break;
+            }
+            min_level = min_level.min(heading.1);
+        }
+        let visible = (!collapsed.is_empty()).then(|| {
+            let mut indices = Vec::new();
+            let mut folded_level = None;
+            for (index, &(_, level, _)) in headings.iter().enumerate() {
+                if folded_level.is_some_and(|parent| level > parent) {
+                    continue;
+                }
+                indices.push(index);
+                folded_level = collapsed.contains(&index).then_some(level);
+            }
+            indices
+        });
+        Self {
+            headings,
+            visible,
+            min_level,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.visible.as_ref().map_or(self.headings.len(), Vec::len)
+    }
+
+    fn heading_index(&self, row: usize) -> usize {
+        self.visible.as_ref().map_or(row, |indices| indices[row])
+    }
+
+    fn has_children(&self, index: usize) -> bool {
+        self.headings
+            .get(index + 1)
+            .is_some_and(|next| next.1 > self.headings[index].1)
+    }
+}
 
 /// Clamp docked outline width against fixed bounds and available canvas space
 /// so the editor always retains at least 480px.
@@ -55,32 +111,27 @@ impl Workbench {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_toc_nodes(
         &self,
-        headings: &[(usize, u8, String)],
+        rows: &TocRows,
         range: std::ops::Range<usize>,
-        min_level: u8,
         active_heading: Option<usize>,
         surface: Palette,
         close_overlay: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut nodes = Vec::new();
-        let mut idx = range.start;
-        while idx < range.end {
-            let (pos, level, ref text) = headings[idx];
-            let mut child_end = idx + 1;
-            while child_end < range.end && headings[child_end].1 > level {
-                child_end += 1;
-            }
-            let has_children = child_end > idx + 1;
+        let mut nodes = Vec::with_capacity(range.len());
+        let min_level = rows.min_level;
+        let ui_sz = f32::from(self.prefs.ui_scale) + 0.5;
+        let subtle_ink = mix_rgb(surface.ink, surface.muted, 0.58);
+        for row_index in range {
+            let idx = rows.heading_index(row_index);
+            let (pos, level, ref text) = rows.headings[idx];
+            let has_children = rows.has_children(idx);
             let is_open = !self.toc_collapsed.contains(&idx);
             let is_current = active_heading == Some(idx);
             let rel_depth = f32::from(level.saturating_sub(min_level));
             let indent = rel_depth * 14.0;
-            let ui_sz = f32::from(self.prefs.ui_scale) + 0.5;
-            let subtle_ink = mix_rgb(surface.ink, surface.muted, 0.58);
             let title = if text.is_empty() {
                 "#".to_owned()
             } else {
@@ -97,7 +148,10 @@ impl Workbench {
 
             let row = div()
                 .w_full()
-                .h(px(31.0))
+                .h(px(ROW_HEIGHT))
+                .when(rows.len() > VIRTUAL_TOC_THRESHOLD, |row| {
+                    row.h(px(ROW_HEIGHT + ROW_GAP)).pb(px(ROW_GAP))
+                })
                 .pl(px(indent))
                 .flex()
                 .items_center()
@@ -191,61 +245,114 @@ impl Workbench {
                         })),
                 );
             nodes.push(row.into_any_element());
-            if has_children && is_open {
-                let mut children = self.build_toc_nodes(
-                    headings,
-                    (idx + 1)..child_end,
-                    min_level,
-                    active_heading,
-                    surface,
-                    close_overlay,
-                    cx,
-                );
-                nodes.append(&mut children);
-            }
-            idx = child_end;
         }
         nodes
     }
 
     pub(super) fn render_toc_tree(
         &self,
-        headings: &[(usize, u8, String)],
+        headings: &Rc<[(usize, u8, String)]>,
         active_heading: Option<usize>,
         surface: Palette,
         close_overlay: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let min_level = headings.iter().map(|h| h.1).min().unwrap_or(1);
-        let nodes = self.build_toc_nodes(
-            headings,
-            0..headings.len(),
-            min_level,
-            active_heading,
-            surface,
-            close_overlay,
-            cx,
-        );
-        let list = div()
-            .id(if close_overlay {
-                "toc-peek-list"
-            } else {
-                "toc-inline-list"
-            })
+        let rows = TocRows::new(Rc::clone(headings), &self.toc_collapsed);
+        let id = if close_overlay {
+            "toc-peek-list"
+        } else {
+            "toc-inline-list"
+        };
+        let list = if rows.len() > VIRTUAL_TOC_THRESHOLD {
+            // Keep the same offset when folding switches between the two list layouts.
+            let scroll = UniformListScrollHandle::new();
+            scroll.0.borrow_mut().base_handle = self.toc_scroll.clone();
+            uniform_list(
+                id,
+                rows.len(),
+                cx.processor(move |wb, range, _, cx| {
+                    wb.build_toc_nodes(&rows, range, active_heading, surface, close_overlay, cx)
+                }),
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer)
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.toc_scroll)
+            .track_scroll(&scroll)
             .px(px(10.0))
-            .py(px(4.0))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .children(nodes);
+            .pt(px(4.0))
+            .pb(px(4.0 - ROW_GAP))
+            .into_any_element()
+        } else {
+            div()
+                .id(id)
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.toc_scroll)
+                .px(px(10.0))
+                .py(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(ROW_GAP))
+                .children(self.build_toc_nodes(
+                    &rows,
+                    0..rows.len(),
+                    active_heading,
+                    surface,
+                    close_overlay,
+                    cx,
+                ))
+                .into_any_element()
+        };
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .child(list)
             .vertical_scrollbar(&self.toc_scroll)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_outline_preserves_nested_folds_and_original_heading_indices() {
+        let headings: Rc<[_]> = [2, 4, 5, 4, 3, 2, 5, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, level)| (10 * i, level, format!("Heading {i}")))
+            .collect();
+        let visible = |rows: &TocRows| {
+            (0..rows.len())
+                .map(|row| rows.heading_index(row))
+                .collect::<Vec<_>>()
+        };
+        let mut collapsed = HashSet::from([0, 1, 5]);
+        let rows = TocRows::new(headings.clone(), &collapsed);
+        assert_eq!(rows.min_level, 2);
+        assert_eq!(visible(&rows), [0, 5, 7]);
+        assert!(rows.has_children(0));
+        assert!(rows.has_children(5));
+        assert!(!rows.has_children(7));
+        collapsed.remove(&0);
+        let rows = TocRows::new(headings, &collapsed);
+        assert_eq!(visible(&rows), [0, 1, 3, 4, 5, 7]);
+        assert_eq!(rows.headings[rows.heading_index(4)].0, 50);
+    }
+
+    #[test]
+    fn long_outline_shares_titles_and_maps_a_scrolled_range_after_folding() {
+        let headings: Rc<[_]> = (0..500)
+            .map(|i| (i * 10, if i % 5 == 0 { 1 } else { 2 }, format!("#{i}")))
+            .collect();
+        let all = TocRows::new(headings.clone(), &HashSet::new());
+        assert!(Rc::ptr_eq(&all.headings, &headings));
+        assert!(all.visible.is_none());
+        assert_eq!(all.heading_index(499), 499);
+        let folded = TocRows::new(headings, &HashSet::from([0, 450]));
+        assert_eq!(folded.len(), 492);
+        assert_eq!(folded.heading_index(446), 450);
+        assert_eq!(folded.heading_index(447), 455);
+        assert_eq!(folded.heading_index(491), 499);
     }
 }

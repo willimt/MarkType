@@ -24,6 +24,14 @@ impl std::fmt::Display for ReplacementTooLarge {
 
 impl std::error::Error for ReplacementTooLarge {}
 
+// Scan for a single byte first. Most documents use LF only, and a bare CR
+// must not affect the size limit or the post-replacement caret.
+fn crlf_count(text: &str) -> usize {
+    text.match_indices('\r')
+        .filter(|(at, _)| text.as_bytes().get(at + 1) == Some(&b'\n'))
+        .count()
+}
+
 /// The save preference may add or remove a byte per line. Count the exact
 /// persisted bytes without allocating another full copy of the document.
 pub(crate) fn check_saved_size(
@@ -32,10 +40,8 @@ pub(crate) fn check_saved_size(
 ) -> Result<(), ReplacementTooLarge> {
     let size = match ending {
         LineEndingPref::Preserve => source.len(),
-        LineEndingPref::Lf => source.len() - source.matches("\r\n").count(),
-        LineEndingPref::Crlf => {
-            source.len() + source.matches('\n').count() - source.matches("\r\n").count()
-        }
+        LineEndingPref::Lf => source.len() - crlf_count(source),
+        LineEndingPref::Crlf => source.len() + source.matches('\n').count() - crlf_count(source),
     };
     if size > MAX_DOC_BYTES as usize {
         Err(ReplacementTooLarge)
@@ -404,7 +410,7 @@ pub fn try_replace_scoped_text(
         return Ok(None);
     }
     out.push_str(&slice[last..]);
-    let caret = out.len() - out[search_range.start..].matches("\r\n").count();
+    let caret = out.len() - crlf_count(&out[search_range.start..]);
     out.push_str(&source[search_range.end..]);
     check_saved_size(&out, ending)?;
     Ok(Some((out, caret, count)))
@@ -413,6 +419,13 @@ pub fn try_replace_scoped_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crlf_count_only_includes_complete_pairs() {
+        for text in ["", "\r", "\n", "\r\r\n", "a\r\nb\r\n", "中文\r🙂\n\r\n\r"] {
+            assert_eq!(crlf_count(text), text.matches("\r\n").count());
+        }
+    }
 
     #[test]
     fn oversized_expansions_never_change_the_document_or_selection() {

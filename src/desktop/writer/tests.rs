@@ -228,6 +228,63 @@ fn transcodes_windows_32bit_zero_alpha_bmp_screenshot_to_opaque_png() {
 }
 
 #[::core::prelude::v1::test]
+fn widening_the_editor_keeps_the_virtual_window_inside_the_document() {
+    let mut lines = SourceVirtualState::default();
+    lines.reconcile((14., 600.), 400, |_| 40.);
+    let view_h = 900.;
+    let old_top = lines.line_y(400) - view_h;
+    lines.reconcile((14., 900.), 400, |_| 20.);
+    let height = lines.line_y(400);
+    assert!(old_top > height);
+    assert_eq!(reflow_window_top(old_top, height, view_h), 7100.);
+    assert_eq!(reflow_window_top(1250., height, view_h), 1250.);
+    assert_eq!(reflow_window_top(old_top, 400., view_h), 0.);
+}
+
+#[::core::prelude::v1::test]
+fn toggling_docks_preserves_the_window_center_when_the_column_fits() {
+    let window = 1920.0;
+    let column = crate::preferences::ColumnTier::Standard.width_px();
+    // Panel widths include their resize handles. Switch sides, then close the outline.
+    for (left, right) in [
+        (0., 0.),
+        (234., 0.),
+        (0., 234.),
+        (258., 234.),
+        (258., 0.),
+        (0., 0.),
+    ] {
+        let viewport = WriterViewport::new(window, left, right);
+        for prose in [true, false] {
+            let (cap, _, _) = resolve_column_layout(column, prose, viewport.width);
+            let center = left + viewport.width * 0.5 - viewport.column_shift(cap);
+            assert_eq!(center, window * 0.5);
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn narrow_docks_limit_the_shift_and_reflow_full_width_content_immediately() {
+    let column = crate::preferences::ColumnTier::Standard.width_px();
+    let left = WriterViewport::new(1280., 234., 0.);
+    let right = WriterViewport::new(1280., 0., 234.);
+    let (cap, _, _) = resolve_column_layout(column, true, left.width);
+    assert_eq!(left.column_shift(cap), 41.);
+    assert_eq!(right.column_shift(cap), -41.);
+    assert_eq!(left.column_shift(None), 0.);
+    assert_eq!(
+        effective_prose_column(COLUMN_FULL_SENTINEL, left.width),
+        924.
+    );
+
+    let compact = WriterViewport::new(1040., 0., 234.);
+    let (cap, _, right_pad) = resolve_column_layout(column, true, compact.width);
+    assert_eq!(right_pad, 36.);
+    assert_eq!(compact.column_shift(cap), 0.);
+    assert_eq!(effective_prose_column(column, compact.width), 684.);
+}
+
+#[::core::prelude::v1::test]
 fn column_layout_tiers_stay_distinct_on_compact_and_wide_screens() {
     // 13" MacBook (1280 DIP minus 216 DIP TOC = 1064 DIP available)
     let avail_13 = 1064.0;

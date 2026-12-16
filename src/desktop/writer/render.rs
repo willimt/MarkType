@@ -55,7 +55,6 @@ impl Render for Writer {
                 self.heading_flash = None;
             }
         }
-        self.last_focused = self.focus.is_focused(window);
         let p = self.palette;
         let mut root = div()
             .id("writer")
@@ -409,35 +408,16 @@ impl Render for Writer {
             self.editor.document.source().is_empty()
         };
         let canvas_body = if is_prose_canvas {
-            crate::desktop::prose_view::render_prose_canvas(self, cx)
+            crate::desktop::prose_view::render_prose_canvas(self, window.viewport_size().height, cx)
         } else {
             Surface {
                 writer: cx.entity(),
             }
             .into_any_element()
         };
-        let viewport_w = f32::from(window.viewport_size().width);
-        let scroll_bounds = self.scroll.bounds();
-        let avail_w = f32::from(scroll_bounds.size.width);
         let (max_box_w, pad_left, pad_right) =
-            resolve_column_layout(self.column, is_prose_canvas, avail_w);
-        // Optical window-compensated centering: gently pull the prose column toward the
-        // true window center when asymmetric side chrome (sidebar/TOC on left, or future
-        // AI drawer on right) is open, while keeping comfortable clearance and a flush
-        // right-edge scrollbar.
-        let optical_shift = if let Some(box_w) = max_box_w
-            && avail_w > 1.0
-            && viewport_w > 1.0
-        {
-            let left_chrome = f32::from(scroll_bounds.left()).max(0.0);
-            let right_chrome = (viewport_w - f32::from(scroll_bounds.right())).max(0.0);
-            let imbalance = left_chrome - right_chrome;
-            let free_half = ((avail_w - box_w) * 0.5).max(0.0);
-            let max_pull = (free_half - 16.0).max(0.0);
-            (imbalance * 0.45).clamp(-max_pull, max_pull)
-        } else {
-            0.0
-        };
+            resolve_column_layout(self.column, is_prose_canvas, self.viewport.width);
+        let optical_shift = self.viewport.column_shift(max_box_w);
         root = root
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(

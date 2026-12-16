@@ -564,10 +564,7 @@ pub(in crate::desktop) fn render_image_card(
                 },
             );
 
-        let avail_col = crate::desktop::writer::effective_prose_column(
-            writer.column,
-            f32::from(writer.scroll.bounds().size.width),
-        );
+        let avail_col = writer.prose_column_width();
         let max_w = (avail_col - 4.).max(180.);
         let max_h = 480.0_f32;
         let fitted = cached_image_dimensions(cx, &path)

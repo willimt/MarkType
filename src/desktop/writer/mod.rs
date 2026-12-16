@@ -24,12 +24,37 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 /// Persisted sentinel value in `Preferences::column` representing Full-Width ("通栏") mode.
 pub(crate) const COLUMN_FULL_SENTINEL: f32 = 960.0;
 
+/// Horizontal space for this frame. ScrollHandle bounds are only updated in prepaint.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct WriterViewport {
+    width: f32,
+    center_offset: f32,
+}
+
+impl WriterViewport {
+    pub(super) fn new(window_width: f32, left: f32, right: f32) -> Self {
+        Self {
+            width: (window_width - left - right).max(0.0),
+            center_offset: (left - right) * 0.5,
+        }
+    }
+
+    /// Keep the column at the window center until a dock needs the space.
+    fn column_shift(self, max_box_width: Option<f32>) -> f32 {
+        let Some(box_width) = max_box_width else {
+            return 0.0;
+        };
+        let limit = ((self.width - box_width) * 0.5 - 16.0).max(0.0);
+        self.center_offset.clamp(-limit, limit)
+    }
+}
+
 /// Compute `(max_box_w, pad_left, pad_right)` for the writing canvas given the
 /// configured column tier, canvas mode, and available scroll viewport width.
 ///
 /// - `column >= 960` ("通栏") removes the fixed width cap so the column fills the
 ///   available canvas width on both 13" laptops and wide desktop monitors.
-/// - Constrained tiers (`640` / `720` / `840`) keep symmetric optical margins on
+/// - Constrained tiers (`640` / `760` / `880`) keep symmetric optical margins on
 ///   wide canvases and gracefully trim right-side slack on tighter viewports so
 ///   `宽栏` stays distinct from `通栏` on 13" screens.
 pub(crate) fn resolve_column_layout(
@@ -78,6 +103,13 @@ pub(crate) fn effective_prose_column(column: f32, avail_w: f32) -> f32 {
     } else {
         column.max(180.0)
     }
+}
+
+/// After widening the column, the old offset can be past the new end of the
+/// document. Limit the virtual range for this layout pass without moving the
+/// actual scrollbar or revealing the caret.
+pub(super) fn reflow_window_top(scroll_y: f32, content_h: f32, view_h: f32) -> f32 {
+    scroll_y.min((content_h - view_h).max(0.0))
 }
 
 /// Content displayed inside MarkType's unified visual-block Lightbox modal.
@@ -184,6 +216,39 @@ impl SourceVirtualState {
 type Headings = Rc<[(usize, u8, String)]>;
 type CachedHeadings = (u64, bool, Headings);
 
+/// The document can be parsed before a window-bound Writer is created.
+pub(super) struct PreparedDocument {
+    pub(super) source: String,
+    pub(super) prose: crate::prose_engine::ProseEngine,
+    summary: Option<DocumentSummary>,
+}
+
+struct DocumentSummary {
+    stats: crate::mv_core::document::DocumentStats,
+    has_crlf: bool,
+    headings: Vec<(usize, u8, String)>,
+}
+
+impl PreparedDocument {
+    pub(super) fn new(source: String) -> Self {
+        Self {
+            prose: crate::prose_engine::ProseEngine::from_markdown(&source),
+            source,
+            summary: None,
+        }
+    }
+
+    /// Populate the first frame's caches on the file worker. Session restore
+    /// can still defer this work until a tab first becomes visible.
+    pub(super) fn prepare_summary(&mut self) {
+        self.summary = Some(DocumentSummary {
+            stats: crate::mv_core::document::count_document_stats(&self.source),
+            has_crlf: self.source.contains("\r\n"),
+            headings: self.prose.headings(),
+        });
+    }
+}
+
 fn source_line_col(editor: &Editor) -> (usize, usize) {
     let source = editor.document.source();
     let head = crate::document::clamp_to_char_boundary(source, editor.selection().head);
@@ -228,6 +293,7 @@ pub struct Writer {
     pub line_height_ratio: f32,
     pub code_size: f32,
     pub column: f32,
+    pub(super) viewport: WriterViewport,
     pub table_auto_width: bool,
     pub read_only: bool,
     pub serif: bool,
@@ -293,13 +359,11 @@ pub struct Writer {
     slash_scroll: ScrollHandle,
     slash_resume: bool,
     pub(in crate::desktop) blink_on: bool,
-    last_focused: bool,
     pub(in crate::desktop) caret_placed: bool,
     pub(in crate::desktop) caret_downstream: bool,
     last_typing: Option<(std::time::Instant, u64, usize)>,
     pub(in crate::desktop) copied_code: Option<(usize, std::time::Instant)>,
     pub(in crate::desktop) highlights: crate::desktop::highlight::Highlights,
-    _blink: Task<()>,
 }
 
 #[derive(Clone)]
@@ -480,33 +544,38 @@ fn transfer_view_selection(editor: &mut Editor, prose: &mut crate::prose_engine:
 }
 
 impl Writer {
+    pub(super) fn prose_column_width(&self) -> f32 {
+        effective_prose_column(self.column, self.viewport.width)
+    }
+
     pub fn new(source: impl Into<String>, palette: Palette, cx: &mut Context<Self>) -> Self {
-        let initial = source.into();
-        let start_empty = initial.is_empty();
-        let prose = crate::prose_engine::ProseEngine::from_markdown(&initial);
+        Self::from_document(PreparedDocument::new(source.into()), palette, cx)
+    }
+
+    pub(super) fn from_document(
+        document: PreparedDocument,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let PreparedDocument {
+            source,
+            prose,
+            summary,
+        } = document;
+        let start_empty = source.is_empty();
+        let editor = Editor::new(source);
         let synced_prose_revision = prose.revision();
-        let blink = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(530))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        if !this.read_only && this.caret_placed && this.last_focused {
-                            this.blink_on = !this.blink_on;
-                            // Refresh paint directly without notifying `Writer`, so caret blink
-                            // never rebuilds the ProseMirror element tree.
-                            cx.refresh_windows();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+        let cached_stats = summary.as_ref().map(|s| {
+            (
+                editor.document.revision(),
+                s.stats,
+                s.has_crlf,
+                std::time::Instant::now(),
+            )
         });
+        let cached_headings = summary.map(|s| (synced_prose_revision, true, s.headings.into()));
         let mut writer = Self {
-            editor: Editor::new(initial),
+            editor,
             prose,
             synced_prose_revision,
             synced_doc_revision: 0,
@@ -515,6 +584,7 @@ impl Writer {
             line_height_ratio: 1.68,
             code_size: 14.,
             column: 720.,
+            viewport: WriterViewport::default(),
             table_auto_width: true,
             read_only: false,
             serif: false,
@@ -544,8 +614,8 @@ impl Writer {
             hovered_block: None,
             selected_card: None,
             block_select_all_armed: false,
-            cached_stats: RefCell::new(None),
-            cached_headings: RefCell::new(None),
+            cached_stats: RefCell::new(cached_stats),
+            cached_headings: RefCell::new(cached_headings),
             block_drag: None,
             text_color_picker: None,
             bg_color_picker: None,
@@ -571,13 +641,11 @@ impl Writer {
             slash_scroll: ScrollHandle::new(),
             slash_resume: false,
             blink_on: true,
-            last_focused: false,
             caret_placed: start_empty,
             caret_downstream: true,
             last_typing: None,
             copied_code: None,
             highlights: Default::default(),
-            _blink: blink,
         };
         if writer.prose.load_error().is_some() {
             writer.editor.set_source_mode(true);
@@ -657,6 +725,19 @@ impl Writer {
     pub(in crate::desktop) fn focus_handle_clone(&self) -> FocusHandle {
         self.focus.clone()
     }
+
+    pub(in crate::desktop) fn blink_caret(&mut self, window: &mut Window) {
+        if !self.read_only
+            && !self.input_blocked
+            && self.caret_placed
+            && self.focus.is_focused(window)
+            && !self.has_selection()
+        {
+            self.blink_on = !self.blink_on;
+            window.refresh();
+        }
+    }
+
     pub fn sync_from_source(&mut self) {
         self.selected_card = None;
         self.prose.set_markdown(self.editor.document.source());

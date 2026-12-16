@@ -5,7 +5,7 @@ use crate::desktop::controls::IconButton;
 use crate::desktop::theme::{Palette, mix_rgb};
 use crate::desktop::ui::{PathCb, UiCb, UiTextField, UsizeCb, ui_icon};
 use crate::i18n::{UiLanguage, tr};
-use crate::preferences::same_workspace_path;
+use crate::preferences::workspace_path_key;
 use crate::storage::{FolderEntry, display_path};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
@@ -14,8 +14,9 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle,
-    StatefulInteractiveElement, Styled, WindowControlArea, div, px, rgb,
+    App, AvailableSpace, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window,
+    WindowControlArea, canvas, div, px, rgb,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,185 @@ pub(crate) struct SidebarCallbacks {
     pub on_new_file: UiCb,
     pub on_open_entry: PathCb,
     pub on_toggle_subdir: PathCb,
+}
+
+struct FolderItem {
+    index: usize,
+    collapsed: bool,
+    active: bool,
+}
+
+fn folder_items(
+    root: &Path,
+    entries: &[FolderEntry],
+    collapsed_folders: &HashSet<PathBuf>,
+    active_file: Option<&Path>,
+    query: &str,
+    limit: usize,
+) -> Vec<FolderItem> {
+    let active = active_file.map(workspace_path_key);
+    let collapsed: HashSet<_> = if query.is_empty() {
+        collapsed_folders
+            .iter()
+            .map(|p| workspace_path_key(p))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut hidden_below = None;
+    let mut items = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if hidden_below.is_some_and(|depth| entry.depth > depth) {
+            continue;
+        }
+        if !query.is_empty()
+            && (entry.is_dir
+                || (!entry.name.to_lowercase().contains(query)
+                    && !entry.path.strip_prefix(root).is_ok_and(|rel| {
+                        rel.to_string_lossy()
+                            .replace('\\', "/")
+                            .to_lowercase()
+                            .contains(query)
+                    })))
+        {
+            continue;
+        }
+        let folded = entry.is_dir
+            && !collapsed.is_empty()
+            && collapsed.contains(&workspace_path_key(&entry.path));
+        hidden_below = folded.then_some(entry.depth);
+        items.push(FolderItem {
+            index,
+            collapsed: folded,
+            active: !entry.is_dir
+                && active
+                    .as_ref()
+                    .is_some_and(|p| *p == workspace_path_key(&entry.path)),
+        });
+        // Keep one extra match to decide whether to show the pagination button.
+        if items.len() > limit {
+            break;
+        }
+    }
+    items
+}
+
+#[derive(IntoElement)]
+struct FolderRow {
+    item: FolderItem,
+    entry: FolderEntry,
+    indent: f32,
+    palette: Palette,
+    font_size: f32,
+    action: PathCb,
+}
+
+const FILE_ICON_SIZE: f32 = 14.0;
+const FILE_ROW_PADDING: f32 = 5.5;
+
+impl FolderRow {
+    fn element(self) -> impl IntoElement + Styled {
+        let Self {
+            item,
+            entry,
+            indent,
+            palette,
+            font_size,
+            action,
+        } = self;
+        let icon_name = if !entry.is_dir {
+            IconName::FileText
+        } else if item.collapsed {
+            IconName::Folder
+        } else {
+            IconName::FolderOpen
+        };
+        div()
+            .id(("file-entry", item.index))
+            .pl(px(10.0 + indent))
+            .pr(px(8.0))
+            .py(px(FILE_ROW_PADDING))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(Palette::hsla(palette.hover)))
+            .when(item.active, |d| d.bg(rgb(palette.nav_selected_bg(true))))
+            .on_click(move |_, w, cx| action(entry.path.clone(), w, cx))
+            .when(entry.is_dir, |row| {
+                row.child(
+                    div().flex_shrink_0().text_color(rgb(palette.muted)).child(
+                        icon(if item.collapsed {
+                            "chevron-right"
+                        } else {
+                            "chevron"
+                        })
+                        .with_size(px(11.0)),
+                    ),
+                )
+            })
+            .child(ui_icon(
+                icon_name,
+                FILE_ICON_SIZE,
+                if item.active {
+                    palette.accent
+                } else {
+                    palette.muted
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(font_size))
+                    .text_color(Palette::hsla(if entry.is_dir {
+                        palette.muted
+                    } else {
+                        palette.ink
+                    }))
+                    .truncate()
+                    .child(entry.name),
+            )
+    }
+}
+
+impl RenderOnce for FolderRow {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        // Match GPUI's single-line text measurement, including fractional DPI.
+        // The parent still owns all scrolling and the gaps between rows.
+        let line = window
+            .text_style()
+            .line_height
+            .to_pixels(px(self.font_size).into(), window.rem_size());
+        let height = window.pixel_snap(line).max(px(FILE_ICON_SIZE)) + px(2.0 * FILE_ROW_PADDING);
+        canvas(
+            move |bounds, window, cx| {
+                // Use this frame's clip (including GPUI's overscan), even on a scrollbar jump.
+                if !bounds.intersects(&window.content_mask().bounds) {
+                    return None;
+                }
+                let mut row = self
+                    .element()
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .into_any_element();
+                row.prepaint_as_root(
+                    bounds.origin,
+                    bounds.size.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                Some(row)
+            },
+            |_, row, window, cx| {
+                if let Some(mut row) = row {
+                    row.paint(window, cx);
+                }
+            },
+        )
+        .h(height)
+        .w_full()
+        .flex_shrink_0()
+    }
 }
 
 pub(crate) fn render_sidebar(
@@ -553,121 +733,51 @@ pub(crate) fn render_sidebar(
                     },
                 ));
             }
-            let mut visible = 0;
-            let mut collapsed_at_depth: Option<usize> = None;
-            for (idx, entry) in entries.iter().enumerate() {
-                if !q.is_empty() {
-                    if entry.is_dir {
-                        continue;
-                    }
-                    let rel_match = entry.path.strip_prefix(root).ok().is_some_and(|rel| {
-                        rel.to_string_lossy()
-                            .replace('\\', "/")
-                            .to_lowercase()
-                            .contains(&q)
-                    });
-                    if !entry.name.to_lowercase().contains(&q) && !rel_match {
-                        continue;
-                    }
-                } else {
-                    if let Some(cd) = collapsed_at_depth {
-                        if entry.depth > cd {
-                            continue;
-                        }
-                        collapsed_at_depth = None;
-                    }
-                }
-                if visible >= visible_limit {
-                    body = body.child(
-                        Button::new("sb-more-files")
-                            .ghost()
-                            .w_full()
-                            .child(if lang.is_english() {
-                                "Show more files"
-                            } else {
-                                "显示更多文件"
-                            })
-                            .on_click(move |_, w, cx| on_more_files(w, cx)),
-                    );
-                    break;
-                }
-                visible += 1;
-                let is_dir_collapsed = entry.is_dir
-                    && q.is_empty()
-                    && collapsed_folders
-                        .iter()
-                        .any(|p| same_workspace_path(p, &entry.path));
-                if is_dir_collapsed {
-                    collapsed_at_depth = Some(entry.depth);
-                }
-
-                let is_active = !entry.is_dir
-                    && active_file.is_some_and(|p| same_workspace_path(p, &entry.path));
-                let indent = if q.is_empty() {
-                    (entry.depth.min(10) as f32) * 12.0
-                } else {
-                    0.0
-                };
-                let open_cb = on_open_entry.clone();
-                let toggle_cb = on_toggle_subdir.clone();
-                let p_clone = entry.path.clone();
-                let ic = if entry.is_dir {
-                    if is_dir_collapsed {
-                        IconName::Folder
+            let items = folder_items(
+                root,
+                entries,
+                collapsed_folders,
+                active_file,
+                &q,
+                visible_limit,
+            );
+            let more = items.len() > visible_limit;
+            let clip_rows = items.len() > 64;
+            for item in items.into_iter().take(visible_limit) {
+                let entry = &entries[item.index];
+                let row = FolderRow {
+                    item,
+                    entry: entry.clone(),
+                    indent: if q.is_empty() {
+                        (entry.depth.min(10) as f32) * 12.0
                     } else {
-                        IconName::FolderOpen
-                    }
-                } else {
-                    IconName::FileText
+                        0.0
+                    },
+                    palette,
+                    font_size: ui_font_size,
+                    action: if entry.is_dir {
+                        on_toggle_subdir.clone()
+                    } else {
+                        on_open_entry.clone()
+                    },
                 };
-                let mut row = div()
-                    .id(("file-entry", idx))
-                    .pl(px(10.0 + indent))
-                    .pr(px(8.0))
-                    .py(px(5.5))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(Palette::hsla(palette.hover)))
-                    .when(is_active, |d| d.bg(rgb(palette.nav_selected_bg(true))));
-                row = if entry.is_dir {
-                    row.on_click(move |_, w, cx| toggle_cb(p_clone.clone(), w, cx))
-                        .child(
-                            div().flex_shrink_0().text_color(rgb(palette.muted)).child(
-                                icon(if is_dir_collapsed {
-                                    "chevron-right"
-                                } else {
-                                    "chevron"
-                                })
-                                .with_size(px(11.0)),
-                            ),
-                        )
+                body = if clip_rows {
+                    body.child(row)
                 } else {
-                    row.on_click(move |_, w, cx| open_cb(p_clone.clone(), w, cx))
+                    body.child(row.element())
                 };
+            }
+            if more {
                 body = body.child(
-                    row.child(ui_icon(
-                        ic,
-                        14.0,
-                        if is_active {
-                            palette.accent
+                    Button::new("sb-more-files")
+                        .ghost()
+                        .w_full()
+                        .child(if lang.is_english() {
+                            "Show more files"
                         } else {
-                            palette.muted
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(ui_font_size))
-                            .text_color(Palette::hsla(if entry.is_dir {
-                                palette.muted
-                            } else {
-                                palette.ink
-                            }))
-                            .truncate()
-                            .child(entry.name.clone()),
-                    ),
+                            "显示更多文件"
+                        })
+                        .on_click(move |_, w, cx| on_more_files(w, cx)),
                 );
             }
         } else {
@@ -881,4 +991,68 @@ pub(crate) fn render_sidebar(
                 .child(body)
                 .vertical_scrollbar(scroll_handle),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, depth: usize, is_dir: bool) -> FolderEntry {
+        let path = PathBuf::from(path);
+        FolderEntry {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path,
+            depth,
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn folded_and_filtered_pages_keep_original_file_indices() {
+        let root = Path::new("docs");
+        let entries = [
+            entry("docs/A", 0, true),
+            entry("docs/A/sub", 1, true),
+            entry("docs/A/sub/Hidden.md", 2, false),
+            entry("docs/B", 0, true),
+            entry("docs/B/Visible.md", 1, false),
+            entry("docs/B/Other.md", 1, false),
+        ];
+        let collapsed = HashSet::from([entries[0].path.clone(), entries[1].path.clone()]);
+        let active = Some(entries[4].path.as_path());
+        let page = folder_items(root, &entries, &collapsed, active, "", 3);
+        assert_eq!(
+            page.iter().map(|i| i.index).collect::<Vec<_>>(),
+            [0, 3, 4, 5]
+        );
+        assert!(page[0].collapsed);
+        assert!(!page[1].collapsed);
+        assert!(page[2].active);
+        assert!(!page[3].active);
+        let results = folder_items(root, &entries, &collapsed, active, "sub/hid", 3);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].index, 2);
+    }
+
+    #[test]
+    fn switching_the_active_file_does_not_shift_long_sidebar_pages() {
+        let entries: Vec<_> = (0..300)
+            .map(|i| entry(&format!("docs/{i}.md"), 0, false))
+            .collect();
+        for active in [0, 203, 249, 299] {
+            let page = folder_items(
+                Path::new("docs"),
+                &entries,
+                &HashSet::new(),
+                Some(&entries[active].path),
+                "",
+                250,
+            );
+            assert_eq!(page.len(), 251);
+            for (i, item) in page.iter().enumerate() {
+                assert_eq!(item.index, i);
+                assert_eq!(item.active, i == active);
+            }
+        }
+    }
 }

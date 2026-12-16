@@ -48,6 +48,7 @@ impl Workbench {
             .as_deref()
             .is_none_or(|cur| !same_workspace_path(cur, &dir));
         if changed {
+            self.pending_open = None;
             self.collapsed_folders.clear();
             self.folder_entries.clear();
             self.folder_visible = FOLDER_PAGE;
@@ -128,6 +129,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_open = None;
         let target = normalize_workspace_path(&dir);
         if !target.is_dir() {
             let msg = tr_name(
@@ -313,6 +315,7 @@ impl Workbench {
     }
 
     pub(super) fn close_current_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_open = None;
         if self.snapshot_current_workspace_tabs() && !self.preview {
             self.persist_prefs();
         }

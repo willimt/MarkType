@@ -2,9 +2,9 @@
 
 use super::blocks::{BlockCtx, render_block_node};
 use super::hooks::{BlockBoundsProbe, ProseRootHook, ProseTailHook};
-use super::layout::{BlockDrag, VIRTUALIZE_THRESHOLD};
+use super::layout::{BlockDrag, VIRTUALIZE_THRESHOLD, virtual_block_window, virtual_viewport};
 use crate::desktop::assets::icon;
-use crate::desktop::writer::Writer;
+use crate::desktop::writer::{Writer, reflow_window_top};
 use crate::rich_editor::model::Node;
 use gpui_kit::{
     component::{
@@ -15,10 +15,24 @@ use gpui_kit::{
     *,
 };
 use serde_json::Value;
+use std::borrow::Cow;
+
+/// Most headings and paragraphs have a single text child. Avoid flattening
+/// their content into a new String just to estimate the initial height.
+pub(super) fn estimate_text(node: &Node) -> Cow<'_, str> {
+    if node.child_count() == 1
+        && let Some(text) = node.child(0).text()
+    {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(node.text_content())
+    }
+}
 
 /// Render the entire ProseMirror document tree into native GPUI elements.
 pub(in crate::desktop) fn render_prose_canvas(
     writer: &Writer,
+    window_height: Pixels,
     cx: &mut Context<Writer>,
 ) -> AnyElement {
     let p = writer.palette;
@@ -32,7 +46,15 @@ pub(in crate::desktop) fn render_prose_canvas(
     let sel_empty = sel.empty();
     let sel_head = sel.head();
     let total_blocks = doc.child_count();
-    let total_units = writer.prose.drag_unit_count();
+    let total_units = if block_drag.as_ref().is_some_and(|drag| drag.dragging) {
+        writer
+            .prose_layout
+            .borrow_mut()
+            .block_start(&writer.prose, total_blocks)
+            .1
+    } else {
+        0
+    };
     let prose_size = writer.prose_size;
     let lh_ratio = writer.line_height_ratio;
     let first_line_h = px(prose_size * lh_ratio);
@@ -310,10 +332,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             .into_any_element()
     };
 
-    let effective_col = crate::desktop::writer::effective_prose_column(
-        writer.column,
-        f32::from(writer.scroll.bounds().size.width),
-    );
+    let effective_col = writer.prose_column_width();
     let estimate_block_h = |node: &Node| -> f32 {
         let name = node.ty().name();
         let col_px = effective_col.max(360.0);
@@ -352,14 +371,14 @@ pub(in crate::desktop) fn render_prose_canvas(
                     3 => 1.22,
                     _ => 1.08,
                 };
-                mt + text_lines(&node.text_content()) * prose_size * scale * 1.32 + 6.0
+                mt + text_lines(&estimate_text(node)) * prose_size * scale * 1.32 + 6.0
             }
             "codeBlock" => {
                 let raw = node.attrs().get("raw").and_then(Value::as_str);
                 if raw == Some("html") {
                     84.0
                 } else {
-                    let lines = node.text_content().lines().count().max(1) as f32;
+                    let lines = estimate_text(node).lines().count().max(1) as f32;
                     lines * (prose_size * 0.88 * 1.55) + 46.0
                 }
             }
@@ -374,14 +393,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             "table" => (node.child_count().max(1) as f32) * 36.0 + 24.0,
             "horizontalRule" => 29.0,
             "blockquote" => text_lines(&node.text_content()) * prose_size * lh_ratio + 20.0,
-            _ => text_lines(&node.text_content()) * prose_size * lh_ratio + 13.0,
-        }
-    };
-
-    let drag_units_for_block = |node: &Node| -> usize {
-        match node.ty().name() {
-            "bulletList" | "orderedList" | "taskList" => node.child_count(),
-            _ => 1,
+            _ => text_lines(&estimate_text(node)) * prose_size * lh_ratio + 13.0,
         }
     };
 
@@ -396,20 +408,22 @@ pub(in crate::desktop) fn render_prose_canvas(
             (0, total_blocks, 0.0_f32, 0.0_f32)
         } else {
             let metrics = (prose_size, effective_col.round());
-            layout.reconcile_measured_heights(metrics, total_blocks, active_top);
-            for (i, h) in layout
-                .measured_heights
-                .iter_mut()
-                .enumerate()
-                .take(total_blocks)
-            {
-                if *h <= 0.0 {
-                    *h = estimate_block_h(doc.child(i));
+            let width_changed = layout.cached_metrics.1 != metrics.1;
+            if layout.cached_metrics != metrics || layout.measured_heights.len() != total_blocks {
+                layout.reconcile_measured_heights(metrics, total_blocks, active_top);
+                for (i, h) in layout.measured_heights.iter_mut().enumerate() {
+                    if *h <= 0.0 {
+                        *h = estimate_block_h(doc.child(i));
+                    }
                 }
             }
-            let view_h = f32::from(writer.scroll.bounds().size.height).max(900.0);
+            let (view_h, overscan) =
+                virtual_viewport(writer.scroll.bounds().size.height, window_height);
             let mut scroll_y = f32::from(-writer.scroll.offset().y).max(0.0);
-            let overscan = (view_h * 1.25).max(1200.0);
+            if width_changed && scroll_y > 0.0 {
+                scroll_y =
+                    reflow_window_top(scroll_y, layout.measured_heights.iter().sum(), view_h);
+            }
             // If caret/search reveal targets a block outside the current virtualized window,
             // shift the scroll offset immediately on this frame so it renders with zero lag.
             if writer.reveal && active_top < total_blocks {
@@ -422,33 +436,7 @@ pub(in crate::desktop) fn render_prose_canvas(
                 }
             }
             layout.last_virtual_scroll_y = scroll_y;
-            let win_top = (scroll_y - overscan).max(0.0);
-            let win_bot = scroll_y + view_h + overscan;
-
-            let mut acc = 0.0_f32;
-            let mut start = total_blocks;
-            let mut end = 0usize;
-            let mut top_h = 0.0_f32;
-            let mut bot_h = 0.0_f32;
-            for (i, &h) in layout.measured_heights.iter().enumerate() {
-                let next_acc = acc + h;
-                if next_acc < win_top {
-                    top_h += h;
-                } else if acc <= win_bot {
-                    if start == total_blocks {
-                        start = i;
-                    }
-                    end = i + 1;
-                } else {
-                    bot_h += h;
-                }
-                acc = next_acc;
-            }
-            if start >= end {
-                start = total_blocks.saturating_sub(1);
-                end = total_blocks;
-            }
-            (start, end, top_h, bot_h)
+            virtual_block_window(&layout.measured_heights, scroll_y, view_h, overscan)
         }
     };
 
@@ -456,20 +444,17 @@ pub(in crate::desktop) fn render_prose_canvas(
         column = column.child(div().w_full().h(px(top_spacer_h)).flex_shrink_0());
     }
 
-    let mut pos = 0usize;
-    let mut unit_idx = 0usize;
+    let (mut pos, mut unit_idx) = writer
+        .prose_layout
+        .borrow_mut()
+        .block_start(&writer.prose, vis_start);
     let mut code_idx = 0usize;
     let mut task_idx = 0usize;
     let mut table_idx = 0usize;
-    for child_index in 0..total_blocks {
+    for child_index in vis_start..vis_end {
         let child = doc.child(child_index).clone();
         let node_pos = pos;
         let node_size = child.node_size();
-        if child_index < vis_start || child_index >= vis_end {
-            unit_idx += drag_units_for_block(&child);
-            pos += node_size;
-            continue;
-        }
         let dimmed =
             writer.paragraph_focus && writer.caret_placed && !is_empty && child_index != active_top;
         let name = child.ty().name();

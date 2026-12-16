@@ -34,7 +34,7 @@ use crate::desktop::updater::{
     DownloadProgress, UpdateError, UpdateState, check_latest_release, cleanup_old_updates,
     default_updates_dir, download_and_stage_update, format_bytes, launch_staged_update,
 };
-use crate::desktop::writer::{Changed, LightboxContent, Writer};
+use crate::desktop::writer::{Changed, LightboxContent, PreparedDocument, Writer, WriterViewport};
 use crate::export::html::{HtmlExportOptions, export_to_html_with_report};
 use crate::export::typst::{
     TypstExportRequest, default_metadata_for_doc, export_targets_template_dir,
@@ -85,6 +85,8 @@ const WELCOME_SAMPLE_EN: &str = include_str!("../../assets/welcome/en.md");
 
 const MAX_OPEN_TABS: usize = crate::session::MAX_RECOVERY_DOCS;
 const FOLDER_PAGE: usize = 250;
+const PANEL_DIVIDER_WIDTH: f32 = 6.0;
+const DOCKED_TOC_MIN_WIDTH: f32 = 1040.0;
 
 fn menu_origin(anchor: f32, viewport: f32, size: f32) -> f32 {
     let limit = (viewport - size - 8.0).max(8.0);
@@ -230,6 +232,7 @@ pub(crate) struct NewTabArgs {
 }
 
 mod find;
+mod open;
 mod palette;
 mod pdf_preview;
 mod save;
@@ -237,6 +240,7 @@ mod template_gallery;
 mod toc;
 mod workspace;
 
+use open::PreparedTab;
 use save::{AfterSave, SaveQueue};
 pub(crate) use toc::{clamp_toc_width, resolve_active_toc_heading};
 
@@ -428,6 +432,7 @@ pub struct Workbench {
     folder_root: Option<PathBuf>,
     folder_entries: Vec<FolderEntry>,
     folder_scan: Option<std::sync::Arc<()>>,
+    pending_open: Option<std::sync::Arc<Instant>>,
     folder_visible: usize,
     collapsed_folders: HashSet<PathBuf>,
     recent_paths: Vec<PathBuf>,
@@ -651,6 +656,7 @@ impl Workbench {
             folder_root: None,
             folder_entries: Vec::new(),
             folder_scan: None,
+            pending_open: None,
             folder_visible: FOLDER_PAGE,
             collapsed_folders: HashSet::new(),
             recent_paths: Vec::new(),
@@ -828,6 +834,31 @@ impl Workbench {
 
         wb.apply_prefs_to_tabs(cx);
         wb.focus_tab(wb.active_tab, window, cx);
+
+        // Hidden tabs stop rendering, so check the active writer's live focus on each tick.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let Ok(true) = cx.update(|window, cx| {
+                    let Some(workbench) = this.upgrade() else {
+                        return false;
+                    };
+                    if window.is_window_active() {
+                        let wb = workbench.read(cx);
+                        if let Some(tab) = wb.tabs.get(wb.active_tab) {
+                            let writer = tab.writer.clone();
+                            writer.update(cx, |writer, _| writer.blink_caret(window));
+                        }
+                    }
+                    true
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
 
         // Background recovery checkpoint timer (750ms idle / 5s continuous edit)
         cx.spawn(async move |this, cx| {
@@ -1039,7 +1070,14 @@ impl Workbench {
     }
 
     fn on_active_tab_changed(&mut self, cx: &mut Context<Self>) {
+        self.pending_open = None;
         self.toc_collapsed.clear();
+        // Only the writer that owned the previous results can have highlights.
+        if let Some((id, _, _)) = self.find.match_version
+            && let Some(tab) = self.tabs.iter().find(|tab| tab.id == id)
+        {
+            tab.writer.update(cx, |v, cx| v.clear_search_highlights(cx));
+        }
         if self.find.scope.take().is_some() {
             self.find.open = false;
         }
@@ -1047,11 +1085,6 @@ impl Workbench {
             self.refresh_find_matches(cx);
         } else {
             self.find.clear_results();
-            for (i, t) in self.tabs.iter().enumerate() {
-                if i != self.active_tab {
-                    t.writer.update(cx, |v, cx| v.clear_search_highlights(cx));
-                }
-            }
         }
     }
 
@@ -1059,6 +1092,8 @@ impl Workbench {
         if idx >= self.tabs.len() {
             return;
         }
+        // Re-selecting the current tab also supersedes a pending file click.
+        self.pending_open = None;
         if self.active_tab != idx {
             self.active_tab = idx;
             self.on_active_tab_changed(cx);
@@ -1215,16 +1250,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let NewTabArgs {
+        self.push_prepared_tab(PreparedTab::new(args), window, cx);
+    }
+
+    fn push_prepared_tab(&mut self, tab: PreparedTab, window: &mut Window, cx: &mut Context<Self>) {
+        let PreparedTab {
             title,
             path,
             file,
-            saved_sha256,
-            force_crlf,
-            content,
+            saved,
+            document,
             mode,
             recovered,
-        } = args;
+        } = tab;
         let title = if path.is_none()
             && (title == tr(self.prefs.language, "app.untitled")
                 || self.tabs.iter().any(|tab| tab.title == title))
@@ -1236,30 +1274,10 @@ impl Workbench {
         } else {
             title
         };
-        let file = file.or_else(|| {
-            let p = path.as_ref()?;
-            let sha = saved_sha256?;
-            Some(FileSnapshot {
-                path: p.clone(),
-                sha256_hex: sha,
-                byte_len: 0,
-                modified_nanos: 0,
-            })
-        });
         let pal = self.current_palette(window);
         let id = self.next_tab_id;
         self.next_tab_id += 1;
 
-        let initial_content = if force_crlf && !content.contains("\r\n") {
-            crate::document::apply_line_ending(&content, crate::document::LineEnding::Crlf)
-        } else {
-            content
-        };
-        let saved = SavedText::new(if recovered {
-            String::new()
-        } else {
-            initial_content.clone()
-        });
         let input_blocked = Self::is_blocking_overlay(&self.overlay);
         let prose_font = resolve_prose_font(&self.prefs.prose_font, cx);
         let code_font = resolve_code_font(&self.prefs.code_font, cx);
@@ -1274,10 +1292,7 @@ impl Workbench {
             .or_else(|| Some(draft_images_dir.clone()));
         let img_cache = self.image_cache.clone();
         let writer = cx.new(|cx| {
-            let mut v = Writer::new(initial_content, pal, cx);
-            if force_crlf {
-                v.prose.set_crlf(true);
-            }
+            let mut v = Writer::from_document(document, pal, cx);
             v.base_dir = base_dir;
             v.draft_images_dir = Some(draft_images_dir);
             v.image_cache = img_cache;
@@ -1619,29 +1634,13 @@ impl Workbench {
         }
     }
 
-    fn same_file_path(a: &Path, b: &Path) -> bool {
-        if a == b {
-            return true;
-        }
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(ca), Ok(cb)) => same_workspace_path(&ca, &cb),
-            _ => {
-                #[cfg(windows)]
-                {
-                    let na = a.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-                    let nb = b.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-                    na == nb
-                }
-                #[cfg(not(windows))]
-                {
-                    false
-                }
-            }
-        }
-    }
-
     fn record_recent(&mut self, path: &Path, cx: &App) {
         self.recent_paths.retain(|p| !Self::same_file_path(p, path));
+        self.insert_recent(path, cx);
+    }
+
+    fn insert_recent(&mut self, path: &Path, cx: &App) {
+        self.pending_open = None;
         self.recent_paths.insert(0, path.to_path_buf());
         if self.recent_paths.len() > 20 {
             self.recent_paths.truncate(20);
@@ -1713,86 +1712,6 @@ impl Workbench {
         self.open_file_in_batch(path, external_readonly, false, window, cx)
     }
 
-    fn open_file_in_batch(
-        &mut self,
-        path: &Path,
-        external_readonly: bool,
-        batch: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        if let Some(existing) = self.tabs.iter().position(|t| {
-            t.path
-                .as_deref()
-                .is_some_and(|p| Self::same_file_path(p, path))
-        }) {
-            self.switch_to_tab(existing, window, cx);
-            return Ok(());
-        }
-
-        let replace_blank = self.tabs.len() == 1
-            && self.tabs[0].path.is_none()
-            && !self.tabs[0].is_dirty(cx)
-            && (self.tabs[0].is_initial_welcome
-                || self.tabs[0].writer.read(cx).markdown_source().is_empty());
-        let replace_single = !batch
-            && !self.prefs.multi_tab
-            && !self.tabs.is_empty()
-            && self
-                .tabs
-                .get(self.active_tab)
-                .is_some_and(|t| !t.is_dirty(cx));
-
-        if !replace_blank && !replace_single && self.tabs.len() >= MAX_OPEN_TABS {
-            return Err(if self.prefs.language.is_english() {
-                format!("Maximum {MAX_OPEN_TABS} open tabs reached")
-            } else {
-                format!("最多支持同时打开 {MAX_OPEN_TABS} 个标签页")
-            });
-        }
-
-        let loaded = read_markdown_file(path).map_err(|e| e.to_string())?;
-        let title = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Document")
-            .to_owned();
-        let mode = if external_readonly {
-            ViewMode::Reading
-        } else {
-            ViewMode::LivePreview
-        };
-
-        if replace_blank {
-            self.tabs.clear();
-            self.active_tab = 0;
-        } else if replace_single {
-            self.tabs.remove(self.active_tab);
-            self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
-        }
-
-        self.push_tab_with_content(
-            NewTabArgs {
-                title,
-                path: Some(path.to_path_buf()),
-                file: Some(loaded.snapshot),
-                saved_sha256: None,
-                force_crlf: false,
-                content: loaded.text,
-                mode,
-                recovered: false,
-            },
-            window,
-            cx,
-        );
-        self.record_recent(path, cx);
-        self.dirty_since = Some(Instant::now());
-        if !Self::is_blocking_overlay(&self.overlay) {
-            self.focus_tab(self.active_tab, window, cx);
-        }
-        Ok(())
-    }
-
     fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.prefs.multi_tab
             && self
@@ -1830,6 +1749,7 @@ impl Workbench {
     }
 
     fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_open = None;
         let prompt = if self.prefs.language.is_english() {
             "Open Markdown Files"
         } else {
@@ -1843,9 +1763,13 @@ impl Workbench {
         });
         let ent = cx.entity();
         cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
                 let _ = cx.update(|window, cx| {
                     ent.update(cx, |wb, cx| {
+                        if paths.len() == 1 {
+                            wb.open_selected_file(paths.remove(0), window, cx);
+                            return;
+                        }
                         let mut opened = 0usize;
                         let mut first_err: Option<String> = None;
                         for p in paths {
@@ -1975,6 +1899,7 @@ impl Workbench {
         if idx >= self.tabs.len() {
             return;
         }
+        self.pending_open = None;
         let was_active = idx == self.active_tab;
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -2013,6 +1938,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_open = None;
         let prev_active_id = self.tabs.get(self.active_tab).map(|t| t.id);
         let mut skipped_dirty = 0usize;
         for i in (0..self.tabs.len()).rev() {
@@ -3830,12 +3756,12 @@ impl Render for Workbench {
         let vp_h = f32::from(vp_size.height);
         let ui_sz = f32::from(self.prefs.ui_scale) + 0.5;
         let sidebar_w = clamp_sidebar_width(self.prefs.sidebar_width, vp_w);
-        let right_w = vp_w
-            - if self.sidebar_open {
-                sidebar_w + 6.0
-            } else {
-                0.0
-            };
+        let sidebar_inset = if self.sidebar_open {
+            sidebar_w + PANEL_DIVIDER_WIDTH
+        } else {
+            0.0
+        };
+        let right_w = vp_w - sidebar_inset;
         let bar_w = if cfg!(target_os = "macos") {
             right_w.max(240.0)
         } else {
@@ -3848,7 +3774,7 @@ impl Render for Workbench {
         }
         self.last_tab_bar_width = bar_w;
         let canvas_w = right_w;
-        let wide_canvas = canvas_w >= 1040.0;
+        let wide_canvas = canvas_w >= DOCKED_TOC_MIN_WIDTH;
         let has_headings = !toc_headings.is_empty();
         let wide_toc_open = has_headings && wide_canvas && self.toc_pinned;
         let toc_open = wide_toc_open || (has_headings && !wide_canvas && self.toc_narrow_open);
@@ -4447,10 +4373,7 @@ impl Render for Workbench {
                     }),
                     on_open_entry: Rc::new(move |p, w, cx| {
                         ent_entry.update(cx, |wb, cx| {
-                            if let Err(err) = wb.open_file_sync(&p, false, w, cx) {
-                                wb.show_toast(FeedbackTone::Error, err, cx);
-                            }
-                            cx.notify();
+                            wb.open_selected_file(p, w, cx);
                         });
                     }),
                     on_toggle_subdir: Rc::new(move |dir, _, cx| {
@@ -4558,7 +4481,7 @@ impl Render for Workbench {
             Some(
                 div()
                     .id("toc-resize-handle")
-                    .w(px(6.0))
+                    .w(px(PANEL_DIVIDER_WIDTH))
                     .flex_shrink_0()
                     .h_full()
                     .cursor_col_resize()
@@ -4605,6 +4528,21 @@ impl Render for Workbench {
 
         let mut editor_pane = div().relative().flex_1().min_w_0().h_full();
         if let Some(writer) = active_writer {
+            // Supply the new dock geometry before the child renders, including on the
+            // very first frame after a toggle. A floating outline takes no space.
+            let dock = if wide_toc_open {
+                toc_w + PANEL_DIVIDER_WIDTH
+            } else {
+                0.0
+            };
+            let viewport = if toc_on_right {
+                WriterViewport::new(vp_w, sidebar_inset, dock)
+            } else {
+                WriterViewport::new(vp_w, sidebar_inset + dock, 0.0)
+            };
+            if writer.read(cx).viewport != viewport {
+                writer.update(cx, |view, _| view.viewport = viewport);
+            }
             editor_pane = editor_pane.child(writer);
         }
         if has_headings && !wide_toc_open {
@@ -4857,12 +4795,25 @@ impl Render for Workbench {
         let reading_active = active_mode == ViewMode::Reading;
         let ft_sz = ui_sz - 0.5;
         let neutral_active_bg = Palette::hsla_alpha(pal.ink, if pal.dark { 0.11 } else { 0.065 });
-        let word_label = format!(
-            "{} {}  ·  {}",
-            doc_stats.words,
-            tr(lang, "chrome.words_unit"),
-            tr_count(lang, "chrome.read_time_min", doc_stats.read_minutes)
-        );
+        let word_label = if self
+            .pending_open
+            .as_ref()
+            .is_some_and(|start| start.elapsed() >= open::LOADING_NOTICE_DELAY)
+        {
+            if english {
+                "Opening document…"
+            } else {
+                "正在打开文稿…"
+            }
+            .to_owned()
+        } else {
+            format!(
+                "{} {}  ·  {}",
+                doc_stats.words,
+                tr(lang, "chrome.words_unit"),
+                tr_count(lang, "chrome.read_time_min", doc_stats.read_minutes)
+            )
+        };
         let word_tooltip = if english {
             format!(
                 "{} words ({} CJK, {} Latin)\n{} chars (no spaces)\n~{} min read",
@@ -5267,7 +5218,7 @@ impl Render for Workbench {
             Some(
                 div()
                     .id("sidebar-resize-handle")
-                    .w(px(6.0))
+                    .w(px(PANEL_DIVIDER_WIDTH))
                     .flex_shrink_0()
                     .h_full()
                     .cursor_col_resize()

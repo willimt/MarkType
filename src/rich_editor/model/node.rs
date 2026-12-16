@@ -1,7 +1,13 @@
 //! Nodes: immutable, shared document trees (`prosemirror-model`'s `node.ts`)
 //! and the replace algorithm (`replace.ts`).
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use serde_json::{Map, Value};
 
@@ -46,6 +52,8 @@ struct NodeInner {
     marks: Vec<Mark>,
     /// For text nodes: the text and its UTF-16 length.
     text: Option<(Arc<str>, usize)>,
+    /// Shared by all revisions that reuse this immutable subtree.
+    checked: AtomicBool,
 }
 
 /// A document node. Immutable and cheap to clone (shared); every change
@@ -107,6 +115,7 @@ impl Node {
             content,
             marks,
             text: None,
+            checked: AtomicBool::new(false),
         }))
     }
 
@@ -118,6 +127,7 @@ impl Node {
             content: Fragment::empty(),
             marks,
             text: Some((text, len)),
+            checked: AtomicBool::new(false),
         }))
     }
 
@@ -307,6 +317,7 @@ impl Node {
             content: self.0.content.clone(),
             marks,
             text: self.0.text.clone(),
+            checked: AtomicBool::new(false),
         }))
     }
 
@@ -523,6 +534,11 @@ impl Node {
     /// Checks the node and its descendants against the schema: content,
     /// attributes, marks; and no empty texts.
     pub fn check(&self) -> Result<(), SchemaError> {
+        // The node and its schema are immutable. Racing checks may repeat the
+        // work but publish no other data, so relaxed ordering is sufficient.
+        if self.0.checked.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Some((_, 0)) = &self.0.text {
             return Err(SchemaError::InvalidContent(
                 "Empty text nodes are not allowed".into(),
@@ -548,6 +564,7 @@ impl Node {
         for child in self.0.content.iter() {
             child.check()?;
         }
+        self.0.checked.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1011,6 +1028,27 @@ mod tests {
         );
         assert!(s.text("", vec![]).check().is_err());
         assert!(!d.range_has_mark(0, 3, &s.mark_type("em").unwrap()));
+    }
+
+    #[test]
+    fn checked_subtrees_do_not_exempt_new_marks_text_or_parents() {
+        let s = schema();
+        let text = tm(&s, "a", &["em"]);
+        let paragraph = p(&s, vec![text.clone()]);
+        paragraph.check().unwrap();
+        assert!(text.0.checked.load(Ordering::Relaxed));
+
+        let em = s.mark("em", None).unwrap();
+        let invalid = paragraph.copy(Fragment::from(text.mark(vec![em.clone(), em])));
+        assert!(invalid.check().is_err());
+        assert!(invalid.check().is_err(), "a failed check must stay invalid");
+        assert!(text.with_text("").check().is_err());
+
+        // A valid, previously checked text node can still violate a new parent's rules.
+        let code = n(&s, "code_block", vec![]);
+        code.check().unwrap();
+        assert!(code.copy(Fragment::from(text)).check().is_err());
+        paragraph.check().unwrap();
     }
 
     #[test]

@@ -15,6 +15,8 @@ use std::{cell::Cell, collections::BTreeSet};
 use markdown::mdast;
 use serde_json::Value;
 
+mod article;
+
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions};
 use crate::{
     mdast_tree::{Mdast, plain_text},
@@ -247,11 +249,7 @@ impl MarkdownFormat {
         if blocks.is_empty() {
             blocks.push(reader.node(&self.names.paragraph, Attrs::new(), Vec::new())?);
         }
-        let top = schema.top_node_type();
-        let doc = reader.node(top.name(), Attrs::new(), blocks)?;
-        doc.check()
-            .map_err(|e| FormatError::Schema(e.to_string()))?;
-        Ok((doc, spans))
+        Ok((reader.document(blocks)?, spans))
     }
 
     /// Reads Markdown into the blocks of a document of `schema`.
@@ -375,6 +373,23 @@ impl<'a> Reader<'a> {
         self.node(&self.names.paragraph, Attrs::new(), inline)
     }
 
+    fn document(&self, blocks: Vec<Node>) -> Result<Node, FormatError> {
+        let top = self.schema.top_node_type();
+        let doc = self.node(top.name(), Attrs::new(), blocks)?;
+        doc.check()
+            .map_err(|e| FormatError::Schema(e.to_string()))?;
+        Ok(doc)
+    }
+
+    fn heading(&self, depth: u8, inline: Vec<Node>) -> Result<Node, FormatError> {
+        if !self.has_node(&self.names.heading) {
+            return self.paragraph(inline);
+        }
+        let mut attrs = Attrs::new();
+        attrs.insert(self.names.heading_level.clone(), Value::from(depth));
+        self.node(&self.names.heading, attrs, inline)
+    }
+
     /// The source a node was read from.
     fn slice(&self, node: &mdast::Node) -> Option<&'a str> {
         let position = node.position()?;
@@ -452,13 +467,7 @@ impl<'a> Reader<'a> {
             }
             mdast::Node::Heading(h) => {
                 let inline = self.inlines(&h.children, &[]);
-                if self.has_node(&n.heading) {
-                    let mut attrs = Attrs::new();
-                    attrs.insert(n.heading_level.clone(), Value::from(h.depth));
-                    out.push(self.node(&n.heading, attrs, inline)?);
-                } else {
-                    out.push(self.paragraph(inline)?);
-                }
+                out.push(self.heading(h.depth, inline)?);
             }
             mdast::Node::Blockquote(q) => {
                 let inner = self.blocks(&q.children)?;
@@ -1637,7 +1646,25 @@ fn destination(url: &str, title: &str) -> String {
 /// underscore inside a word, `a < b`, `~/path`, a lone `[x]` stay bare).
 /// That reading depends on the rest of the document (a definition makes
 /// `[x]` a link), so minimal output must be checked by reading it back.
-fn escape(text: &str, mut line_start: bool, minimal: bool) -> String {
+fn escape(text: &str, line_start: bool, minimal: bool) -> String {
+    // Both modes only escape ASCII syntax. Skip collecting Unicode scalars
+    // for ordinary prose. A newline can introduce another block prefix.
+    let block_prefix = line_start
+        && matches!(
+            text.bytes().next(),
+            Some(b'>' | b'#' | b'-' | b'+' | b'0'..=b'9')
+        );
+    let special = |b| {
+        matches!(b, b'\n' | b'\\' | b'*' | b'_' | b'`' | b'[' | b']')
+            || matches!(b, b'<' | b'~' | b'|' | b'$' | b'&' | b'=')
+    };
+    if !block_prefix && !text.bytes().any(special) {
+        return text.to_owned();
+    }
+    escape_syntax(text, line_start, minimal)
+}
+
+fn escape_syntax(text: &str, mut line_start: bool, minimal: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let at = |i: usize| chars.get(i).copied();
@@ -2014,5 +2041,37 @@ mod tests {
         // Directly verify helper edge cases where byte index 5 falls mid-character.
         assert!(parse_open_span_style("<!--注-->").is_none());
         assert!(parse_open_span_style("<中文标签>").is_none());
+    }
+
+    #[test]
+    fn plain_text_escape_matches_the_full_scanner() {
+        let check = |text: &str| {
+            for line_start in [false, true] {
+                for minimal in [false, true] {
+                    assert_eq!(
+                        escape(text, line_start, minimal),
+                        escape_syntax(text, line_start, minimal),
+                        "{text:?}, line_start={line_start}, minimal={minimal}"
+                    );
+                }
+            }
+        };
+        for text in [
+            "",
+            "清晨，沿河走了 3 公里。A quiet morning! 🌿",
+            "123) item",
+            "a\n# heading",
+            "a\n99. item",
+            "a\n---",
+            "图![x](url)",
+            "==高亮==",
+            "A &amp; B",
+        ] {
+            check(text);
+        }
+        for c in '\0'..='\x7f' {
+            check(&format!("{c} 正文"));
+            check(&format!("中文{c}abc"));
+        }
     }
 }

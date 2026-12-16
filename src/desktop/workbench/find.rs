@@ -41,11 +41,6 @@ impl Workbench {
 
     pub(super) fn refresh_find_matches(&mut self, cx: &mut Context<Self>) {
         self.find.clear_results();
-        for (i, t) in self.tabs.iter().enumerate() {
-            if i != self.active_tab {
-                t.writer.update(cx, |v, cx| v.clear_search_highlights(cx));
-            }
-        }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };

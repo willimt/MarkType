@@ -1,5 +1,6 @@
 //! Unified layout geometry, hit-testing, caret bounds, selection rects, and vertical navigation.
 
+use crate::prose_engine::ProseEngine;
 use crate::rich_editor::model::utf16_len;
 use gpui_kit::*;
 use std::{ops::Range, rc::Rc};
@@ -53,9 +54,58 @@ pub(in crate::desktop) struct BlockDrag {
     pub drop_before: usize,
 }
 
-/// Above this top-level block count, `render_prose_canvas` activates viewport virtualization
-/// (rendering only the visible window + generous overscan with measured/estimated spacers).
-pub(in crate::desktop) const VIRTUALIZE_THRESHOLD: usize = 140;
+/// Short documents can render directly without estimating block heights.
+pub(in crate::desktop) const VIRTUALIZE_THRESHOLD: usize = 64;
+
+pub(super) fn virtual_viewport(scroll_height: Pixels, window_height: Pixels) -> (f32, f32) {
+    let height = if scroll_height > px(0.) {
+        f32::from(scroll_height)
+    } else {
+        // Before the scroll container is laid out the window bounds are an upper bound.
+        f32::from(window_height).max(1.0)
+    };
+    // Cover two 240px scroll updates and a window enlarged while this tab was hidden.
+    let overscan = (height * 0.6)
+        .max(600.0)
+        .max(f32::from(window_height) - height);
+    (height, overscan)
+}
+
+/// Return the rendered half-open block range and the two spacer heights.
+pub(super) fn virtual_block_window(
+    heights: &[f32],
+    scroll_y: f32,
+    view_h: f32,
+    overscan: f32,
+) -> (usize, usize, f32, f32) {
+    let top = (scroll_y - overscan).max(0.0);
+    let bottom = scroll_y + view_h + overscan;
+    let mut start = 0;
+    let mut end = heights.len();
+    let mut top_h = 0.0;
+    let mut y = 0.0;
+    for (i, &height) in heights.iter().enumerate() {
+        if y > bottom {
+            end = i;
+            break;
+        }
+        y += height;
+        if y < top {
+            start = i + 1;
+            top_h = y;
+        }
+    }
+    // A jump to the last heading can precede GPUI clamping the scroll offset.
+    // Include the whole last screen even when the requested offset is below it.
+    if y < scroll_y + view_h {
+        let last_top = (y - view_h - overscan).max(0.0);
+        while start > 0 && top_h > last_top {
+            start -= 1;
+            top_h -= heights[start];
+        }
+    }
+    (start, end, top_h.max(0.0), heights[end..].iter().sum())
+}
 
 /// Shared layout geometry collected during `prepaint` across all rendered
 /// `TextBlockElement`s in the current frame.
@@ -67,6 +117,9 @@ pub(in crate::desktop) struct ProseLayout {
     pub table_bounds: Vec<(usize, Bounds<Pixels>)>,
     /// Persistent per-top-level-block height cache (in px) for large-document virtualization.
     pub measured_heights: Vec<f32>,
+    /// End position and cumulative drag units for the prefix already scrolled past.
+    block_ends: Vec<(usize, usize)>,
+    indexed_revision: u64,
     /// Frame-local `(block_index, min_top, max_bottom)` spans so multi-unit lists accumulate cleanly.
     frame_block_spans: Vec<(usize, f32, f32)>,
     pub cached_metrics: (f32, f32),
@@ -84,6 +137,24 @@ impl ProseLayout {
 
     pub fn is_virtualized(&self) -> bool {
         self.total_blocks > VIRTUALIZE_THRESHOLD
+    }
+
+    pub(super) fn block_start(&mut self, prose: &ProseEngine, index: usize) -> (usize, usize) {
+        if self.indexed_revision != prose.revision() {
+            self.block_ends.clear();
+            self.indexed_revision = prose.revision();
+        }
+        if index == 0 {
+            return (0, 0);
+        }
+        let (mut pos, mut units) = self.block_ends.last().copied().unwrap_or_default();
+        for i in self.block_ends.len()..index {
+            let node = prose.doc().child(i);
+            pos += node.node_size();
+            units += ProseEngine::drag_units_for_block(node);
+            self.block_ends.push((pos, units));
+        }
+        self.block_ends[index - 1]
     }
 
     /// Incrementally reconcile `measured_heights` when top-level blocks are

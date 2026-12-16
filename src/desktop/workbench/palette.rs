@@ -139,12 +139,12 @@ impl Workbench {
                         wb.overlay = OverlayKind::None;
                         let vp_w = f32::from(window.viewport_size().width);
                         let sb_w = if wb.sidebar_open {
-                            clamp_sidebar_width(wb.prefs.sidebar_width, vp_w) + 6.0
+                            clamp_sidebar_width(wb.prefs.sidebar_width, vp_w) + PANEL_DIVIDER_WIDTH
                         } else {
                             0.0
                         };
                         let canvas_w = vp_w - sb_w;
-                        wb.toggle_toc(canvas_w >= 1040.0, cx);
+                        wb.toggle_toc(canvas_w >= DOCKED_TOC_MIN_WIDTH, cx);
                     });
                 }),
             ));
@@ -234,9 +234,7 @@ impl Workbench {
                         let path = file_path.clone();
                         ent_f.update(cx, |wb, cx| {
                             wb.overlay = OverlayKind::None;
-                            if let Err(err) = wb.open_file_sync(&path, false, w, cx) {
-                                wb.show_toast(FeedbackTone::Error, err, cx);
-                            }
+                            wb.open_selected_file(path, w, cx);
                             cx.notify();
                         });
                     }),

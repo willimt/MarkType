@@ -85,7 +85,7 @@ impl ProseEngine {
             Ok(None)
         } else {
             markdown
-                .parse_blocks(&config.schema, &normalized)
+                .parse_for_open(&config.schema, &normalized)
                 .map(Some)
                 .map_err(|e| e.to_string())
         };
@@ -216,6 +216,8 @@ impl ProseEngine {
             let candidate = self.splice(doc, minimal);
             if let Some(cache) = &self.cached_markdown
                 && let Some(previous) = &cache.verified
+                && let Some(previous) =
+                    previous.for_block(self.selection().resolved_head().index(0), &cache.text)
                 && let Some(verified) =
                     previous.validate_edit(&self.markdown, doc, &cache.text, &candidate)
             {

@@ -1696,10 +1696,7 @@ pub(super) fn render_mermaid_preview(
     let group_id = SharedString::from(format!("mermaid-preview-{node_pos}"));
     let card_bg = card_surface_rgb(p);
 
-    let avail_col = super::writer::effective_prose_column(
-        writer.column,
-        f32::from(writer.scroll.bounds().size.width),
-    );
+    let avail_col = writer.prose_column_width();
     let inner_max_w = (avail_col - 36.0).max(200.0);
     let (disp_w, disp_h, needs_h_scroll) =
         fit_mermaid_display_size(rendered.width, rendered.height, inner_max_w);

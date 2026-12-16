@@ -1,6 +1,6 @@
 //! Virtualized GPUI `Element` (`Surface`) and Markdown syntax highlighter for Source Mode.
 
-use super::{Row, SOURCE_HEIGHT_GROUP, SOURCE_VIRTUALIZE_THRESHOLD, Writer};
+use super::{Row, SOURCE_HEIGHT_GROUP, SOURCE_VIRTUALIZE_THRESHOLD, Writer, reflow_window_top};
 use crate::desktop::theme::Palette;
 use crate::mv_core::markdown::Block;
 use gpui_kit::{component::ActiveTheme, prelude::*, *};
@@ -95,6 +95,7 @@ impl Element for Surface {
                 let chars_per_line = (line_w_px / (font_px * 0.58)).max(12.0);
                 let metrics = (font_px, f32::from(width).round());
                 let mut sv = view.source_virtual.borrow_mut();
+                let width_changed = sv.cached_metrics.1 != metrics.1;
                 sv.reconcile(metrics, total_source_lines, |i| {
                     let wraps = (line_at(i).chars().count() as f32 / chars_per_line)
                         .ceil()
@@ -103,6 +104,9 @@ impl Element for Surface {
                 });
                 let view_h = f32::from(view.scroll.bounds().size.height).max(900.0);
                 let mut scroll_y = f32::from(-view.scroll.offset().y).max(0.0);
+                if width_changed && scroll_y > 0.0 {
+                    scroll_y = reflow_window_top(scroll_y, sv.line_y(total_source_lines), view_h);
+                }
                 let overscan = (view_h * 1.25).max(1000.0);
                 // If caret reveal targets a line outside the current virtualized window
                 // (e.g. Ctrl+Home / Ctrl+End / PageUp / PageDown), jump scroll immediately
