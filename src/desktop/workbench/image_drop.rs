@@ -1,6 +1,7 @@
 //! Only explicit image drops and bitmap pastes can initiate an upload.
 //! Opening a document, restoring a session or pasting text never starts one.
 
+use super::image_tools::{MAX_SOURCE_BYTES, UploadOptions};
 use super::s3_config::SessionKeys;
 use super::*;
 use crate::desktop::{media::MAX_IMAGE_BYTES, s3};
@@ -145,13 +146,13 @@ impl FileVersion {
 }
 
 #[derive(Clone, PartialEq)]
-struct ImageFile {
+pub(super) struct ImageFile {
     path: PathBuf,
     version: Option<FileVersion>,
 }
 
 impl ImageFile {
-    fn capture(path: &Path) -> Self {
+    pub(super) fn capture(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
             version: path.metadata().ok().and_then(|m| FileVersion::read(&m)),
@@ -190,10 +191,16 @@ impl ImageItem {
     fn upload(
         &self,
         english: bool,
+        options: UploadOptions,
         send: impl FnOnce(&ImagePayload) -> Result<String, String>,
     ) -> Result<Self, String> {
-        self.resolve_link(true, english, send)
-            .map(|(alt, url)| Self::Uploaded(alt, url))
+        // With optimization enabled, bound the input as for local editing and
+        // enforce the upload limit on the actual outgoing bytes.
+        self.resolve_link(!options.enabled(), english, |payload| {
+            let prepared = options.prepare(payload, english)?;
+            send(&prepared)
+        })
+        .map(|(alt, url)| Self::Uploaded(alt, url))
     }
 }
 
@@ -203,6 +210,7 @@ pub(crate) struct DroppedImages {
     items: Vec<ImageItem>,
     pasted: bool,
     error: Option<String>,
+    upload_options: UploadOptions,
 }
 
 impl DroppedImages {
@@ -215,6 +223,7 @@ impl DroppedImages {
                 .collect(),
             pasted: false,
             error: None,
+            upload_options: UploadOptions::default(),
         }
     }
 
@@ -224,11 +233,17 @@ impl DroppedImages {
             items: vec![ImageItem::Clipboard(payload)],
             pasted: true,
             error: None,
+            upload_options: UploadOptions::default(),
         }
     }
 
-    fn too_large(&self) -> bool {
-        matches!(self.items.as_slice(), [ImageItem::Clipboard(image)] if image.bytes.len() > MAX_IMAGE_BYTES)
+    fn too_large(&self, options: UploadOptions) -> bool {
+        let limit = if options.enabled() {
+            MAX_SOURCE_BYTES
+        } else {
+            MAX_IMAGE_BYTES
+        };
+        matches!(self.items.as_slice(), [ImageItem::Clipboard(image)] if image.bytes.len() > limit)
     }
 
     fn failed(&self) -> usize {
@@ -280,6 +295,7 @@ impl DroppedImages {
             items: Vec::new(),
             pasted: self.pasted,
             error: None,
+            upload_options: self.upload_options,
         };
         for item in &self.items {
             match item.resolve_link(false, english, &mut save) {
@@ -329,7 +345,11 @@ fn storage_changed_message(english: bool) -> &'static str {
     )
 }
 
-fn load_image(source: &ImageFile, remote: bool, english: bool) -> Result<ImagePayload, String> {
+pub(super) fn load_image(
+    source: &ImageFile,
+    remote: bool,
+    english: bool,
+) -> Result<ImagePayload, String> {
     let path = &source.path;
     let invalid = label(
         english,
@@ -354,7 +374,7 @@ fn load_image(source: &ImageFile, remote: bool, english: bool) -> Result<ImagePa
     let limit = if remote {
         MAX_IMAGE_BYTES
     } else {
-        128 * 1024 * 1024
+        MAX_SOURCE_BYTES
     };
     let too_large = if remote {
         label(
@@ -622,7 +642,10 @@ impl Workbench {
             return;
         }
         // Do not turn a blocked upload into a silent local copy.
-        if request.too_large() || (request.pasted && self.image_drops.screenshot_slots_full()) {
+        request.upload_options = UploadOptions::saved(&self.prefs);
+        if request.too_large(request.upload_options)
+            || (request.pasted && self.image_drops.screenshot_slots_full())
+        {
             self.overlay = OverlayKind::ImageDrop(Rc::new(request));
             cx.notify();
             return;
@@ -673,6 +696,7 @@ impl Workbench {
             let cache = self.image_cache.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let storage = Arc::new((settings, access, secret));
+                let options = request.upload_options;
                 for index in 0..request.items.len() {
                     if stopped.load(Ordering::Acquire) {
                         break;
@@ -687,7 +711,7 @@ impl Workbench {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            item.upload(en, |image| {
+                            item.upload(en, options, |image| {
                                 // Credentials may have changed during the file read.
                                 if cancel.load(Ordering::Acquire) {
                                     return Err(storage_changed_message(en).into());
@@ -835,7 +859,16 @@ impl Workbench {
         };
         let bucket = &self.prefs.s3.bucket;
         let needs_config = s3::validate(&self.prefs.s3, en).is_err();
-        let hint = if request.too_large() {
+        let options = UploadOptions::saved(&self.prefs);
+        let too_large = request.too_large(options);
+        let hint = if too_large && options.enabled() {
+            label(
+                en,
+                "原图超过 128 MiB，请先缩小图片。",
+                "Source exceeds 128 MiB. Resize it first.",
+            )
+            .into()
+        } else if too_large {
             label(
                 en,
                 "截图超过 20 MiB。请保存到本地，或压缩后再上传。",
@@ -909,7 +942,7 @@ impl Workbench {
                     },
                     pal,
                 )
-                .disabled(full || request.too_large())
+                .disabled(full || too_large)
                 .tone(ButtonTone::Secondary)
                 .on_click(cx.listener(move |wb, _, w, c| {
                     if needs_config {
@@ -1383,7 +1416,7 @@ mod tests {
         assert_eq!(request.failed(), 1);
         assert!(request.links().is_empty());
         assert_eq!(request.error.as_deref(), Some("timeout"));
-        let uploaded = request.items[0].upload(true, |image| {
+        let uploaded = request.items[0].upload(true, UploadOptions::default(), |image| {
             assert_eq!(image.bytes, b"\x89PNG\r\n\x1a\n");
             Ok("https://img.example/image.png".to_owned())
         });
@@ -1403,6 +1436,70 @@ mod tests {
             drops.ready.push_back(screenshot());
         }
         assert!(drops.screenshot_slots_full());
+    }
+
+    #[::core::prelude::v1::test]
+    fn file_and_clipboard_optimization_leave_originals_available_for_local_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("图 [2].png");
+        image::RgbaImage::new(12, 8).save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let options = UploadOptions {
+            webp: true,
+            compress: true,
+            max_width: 6,
+        };
+        let image = ImagePayload {
+            alt: "图 [2]".to_owned(),
+            bytes: original.clone(),
+            format: MediaFormat::Png,
+            original_name: None,
+        };
+        for item in [
+            ImageItem::Clipboard(Arc::new(image)),
+            ImageItem::File(ImageFile::capture(&path)),
+        ] {
+            let failed = item.upload(true, options, |prepared| {
+                assert_eq!(prepared.format, MediaFormat::Webp);
+                let decoded = image::load_from_memory(&prepared.bytes).unwrap();
+                assert_eq!((decoded.width(), decoded.height()), (6, 4));
+                Err("offline".into())
+            });
+            assert!(matches!(failed, Err(err) if err == "offline"));
+            let link = item
+                .resolve_link(false, true, |local| {
+                    assert_eq!(local.bytes, original);
+                    assert_eq!(local.format, MediaFormat::Png);
+                    Ok("assets/test.png".to_owned())
+                })
+                .unwrap();
+            assert_eq!(link.0, "图 [2]");
+            let uploaded = item
+                .upload(true, options, |_| {
+                    Ok("https://test.example/name.webp".into())
+                })
+                .unwrap();
+            assert!(matches!(&uploaded, ImageItem::Uploaded(alt, _) if alt == "图 [2]"));
+            assert!(
+                uploaded
+                    .upload(true, options, |_| panic!("unexpected second upload"))
+                    .is_ok()
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[::core::prelude::v1::test]
+    fn invalid_raster_never_reaches_the_sender_and_preserves_the_screenshot() {
+        let mut request = screenshot();
+        request.upload_options.webp = true;
+        let result = request.items[0].upload(true, request.upload_options, |_| {
+            panic!("unexpected upload")
+        });
+        request.record(0, result);
+        assert!(request.error.is_some());
+        assert_eq!(request.failed(), 1);
+        assert!(matches!(&request.items[0], ImageItem::Clipboard(_)));
     }
 
     #[::core::prelude::v1::test]
@@ -1530,7 +1627,7 @@ mod tests {
         let mut sent = Vec::new();
         for attempt in 0..2 {
             for i in 0..report.items.len() {
-                let response = report.items[i].upload(true, |payload| {
+                let response = report.items[i].upload(true, UploadOptions::default(), |payload| {
                     sent.push(payload.alt.clone());
                     if payload.alt == "err" && attempt == 0 {
                         return Err("upload failed".into());

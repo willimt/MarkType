@@ -633,6 +633,23 @@ fn input_rules_convert_heading_and_bold_and_undo() {
 }
 
 #[test]
+fn visual_sort_stable_and_undoable() {
+    let md = "| A | B |\n| --- | --- |\n| **x** | 10 |\n| y | 2 |\n| z | 2 |\n";
+    let mut e = ProseEngine::from_markdown(md);
+    assert!(e.select_text_match("10", 0));
+    assert!(e.sort_table_column(false));
+    let sorted = e.to_markdown();
+    assert!(
+        sorted.find("y").unwrap() < sorted.find("z").unwrap()
+            && sorted.find("z").unwrap() < sorted.find("**x**").unwrap(),
+        "{sorted}"
+    );
+    assert!(e.in_table());
+    assert!(e.undo());
+    assert_eq!(e.to_markdown(), md);
+}
+
+#[test]
 fn table_cell_tab_and_row_commands_work_in_prosemirror() {
     let mut engine = ProseEngine::from_markdown("| H1 | H2 |\n| --- | --- |\n| C1 | C2 |\n");
     let first_cell_pos = 4;

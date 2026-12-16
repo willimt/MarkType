@@ -184,7 +184,8 @@ impl Workbench {
         // Keep any unsaved drafts intact so switching workspaces never loses edits.
         let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         for i in (0..self.tabs.len()).rev() {
-            if !self.tabs[i].is_dirty(cx) {
+            if !self.is_pinned(i) && !self.tabs[i].is_dirty(cx) {
+                self.remember_closed_tab(i, cx);
                 self.tabs.remove(i);
             }
         }

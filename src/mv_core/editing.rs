@@ -7,6 +7,9 @@ use crate::mv_core::{
 use std::{borrow::Cow, ops::Range, sync::OnceLock};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
+mod table_sort;
+pub(crate) use table_sort::table_order;
+
 pub struct Editor {
     pub document: Document,
     projection: OnceLock<Projection>,
@@ -869,7 +872,8 @@ impl Editor {
         if table.delimiter.start <= at && at < table.delimiter.end {
             return Some((None, column(&table.delimiter)));
         }
-        for (row, range) in table.rows.iter().enumerate() {
+        // At a shared row boundary, column zero belongs to the following row.
+        for (row, range) in table.rows.iter().enumerate().rev() {
             if range.start <= at && at <= range.end {
                 return Some((Some(row), column(range)));
             }
@@ -972,6 +976,51 @@ impl Editor {
         self.reproject();
         result
     }
+    /// Reorder the raw body rows, keeping line endings at their original positions.
+    pub fn table_sort(
+        &mut self,
+        index: usize,
+        column: usize,
+        descending: bool,
+    ) -> Result<bool, EditError> {
+        self.cancel_composition();
+        let Some(table) = self.projection().syntax.tables.get(index) else {
+            return Ok(false);
+        };
+        if table.rows.len() < 2 || column >= table.alignments.len() {
+            return Ok(false);
+        }
+        let source = self.document.source();
+        let Some(keys) = table_sort::column_text(source, table, column) else {
+            return Ok(false);
+        };
+        let order = table_order(keys.into_iter(), descending);
+        if order.iter().copied().eq(0..order.len()) {
+            return Ok(false);
+        }
+        let range = table.rows[0].start..table.rows[order.len() - 1].end;
+        let mut text = String::with_capacity(range.len());
+        for (target, &original) in order.iter().enumerate() {
+            if target > 0 {
+                // Block quotes and lists can leave prefixes outside both
+                // neighboring row ranges. Keep them in the target position.
+                let gap = table.rows[target - 1].end..table.rows[target].start;
+                text.push_str(source.get(gap).ok_or(EditError::InvalidRange)?);
+            }
+            text.push_str(split_ending(&source[table.rows[original].clone()]).0);
+            text.push_str(split_ending(&source[table.rows[target].clone()]).1);
+        }
+        let row = self
+            .table_cell_at(index, self.document.selection().head)
+            .and_then(|(r, _)| r);
+        let result = self.replace_table(&range, &text);
+        self.reproject();
+        if let Some(row) = row {
+            self.table_select_cell(index, order.iter().position(|&r| r == row), column);
+        }
+        result
+    }
+
     pub fn table_align(
         &mut self,
         index: usize,
@@ -1370,7 +1419,24 @@ pub fn word_edge(text: &str, at: usize, forward: bool) -> usize {
     end
 }
 
-/// Split off a line's ending; a table at end of file may have none.
+#[test]
+fn sort_preserves_raw_source_header_and_final_newline() {
+    let s = "| a | b |\r\n| :--- | ---: |\r\n| p\\|q | 12 |\r\n| *x* | 2 |\r\n| y | 2 |";
+    let mut editor = Editor::new(s);
+    assert!(editor.table_sort(0, 1, false).unwrap());
+    assert_eq!(
+        editor.document.source(),
+        "| a | b |\r\n| :--- | ---: |\r\n| *x* | 2 |\r\n| y | 2 |\r\n| p\\|q | 12 |"
+    );
+    editor.undo();
+    assert_eq!(editor.document.source(), s);
+    assert_eq!(
+        table_order(["Z", "", "a", "A"].into_iter().map(str::to_owned), true),
+        [0, 2, 3, 1]
+    );
+}
+
+/// A table at the end of a file may have no trailing line ending.
 fn split_ending(raw: &str) -> (&str, &str) {
     if let Some(body) = raw.strip_suffix("\r\n") {
         (body, "\r\n")

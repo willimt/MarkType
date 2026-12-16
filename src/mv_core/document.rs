@@ -124,6 +124,8 @@ pub struct Composition {
 pub struct Document {
     source: String,
     line_starts: OnceLock<Vec<usize>>,
+    metrics: OnceLock<DocumentMetrics>,
+    net_words: i64,
     selection: Selection,
     revision: u64,
     undo: Vec<Change>,
@@ -136,6 +138,8 @@ impl Document {
         Self {
             source: source.into(),
             line_starts: OnceLock::new(),
+            metrics: OnceLock::new(),
+            net_words: 0,
             selection: Selection::default(),
             revision: 0,
             undo: Vec::new(),
@@ -261,7 +265,37 @@ impl Document {
         })
     }
 
+    pub(crate) fn seed_metrics(&self, metrics: DocumentMetrics) {
+        let _ = self.metrics.set(metrics);
+    }
+
+    pub(crate) fn stats_and_crlf(&self) -> (DocumentStats, bool) {
+        let m = self
+            .metrics
+            .get_or_init(|| DocumentMetrics::measure(&self.source));
+        (m.stats, m.crlf > 0)
+    }
+
+    pub(crate) fn net_words(&self) -> i64 {
+        self.net_words
+    }
+
     fn apply_change(&mut self, range: Range<usize>, text: &str) {
+        // Word boundaries can change on either side of an edit. Going one
+        // character beyond any run of apostrophes/dashes captures both the
+        // previous word state and the next word start, including CRLF splits.
+        let joiner = |ch: char| matches!(ch, '\'' | '-' | '’');
+        let left = self.source[..range.start]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| !joiner(*ch))
+            .map_or(0, |(i, _)| i);
+        let right = self.source[range.end..]
+            .char_indices()
+            .find(|(_, ch)| !joiner(*ch))
+            .map_or(self.source.len(), |(i, ch)| range.end + i + ch.len_utf8());
+        let before = DocumentMetrics::measure(&self.source[left..right]);
+        let new_right = right - range.len() + text.len();
         if let Some(starts) = self.line_starts.get_mut() {
             // Each nonzero offset belongs to the newline immediately before
             // it, so the affected starts are in (range.start, range.end].
@@ -278,6 +312,18 @@ impl Document {
             }
         }
         self.source.replace_range(range, text);
+        let after = DocumentMetrics::measure(&self.source[left..new_right]);
+        self.net_words += after.stats.words as i64 - before.stats.words as i64;
+        if let Some(metrics) = self.metrics.get_mut() {
+            let s = &mut metrics.stats;
+            s.cjk_chars = s.cjk_chars - before.stats.cjk_chars + after.stats.cjk_chars;
+            s.latin_words = s.latin_words - before.stats.latin_words + after.stats.latin_words;
+            s.chars_no_space =
+                s.chars_no_space - before.stats.chars_no_space + after.stats.chars_no_space;
+            s.words = s.cjk_chars + s.latin_words;
+            s.read_minutes = read_minutes(s.cjk_chars, s.latin_words);
+            metrics.crlf = metrics.crlf - before.crlf + after.crlf;
+        }
     }
 
     fn trim_history(&mut self) {
@@ -441,6 +487,24 @@ pub struct DocumentStats {
     pub read_minutes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DocumentMetrics {
+    stats: DocumentStats,
+    crlf: usize,
+}
+impl DocumentMetrics {
+    pub(crate) fn measure(text: &str) -> Self {
+        Self {
+            stats: count_document_stats(text),
+            crlf: text.matches("\r\n").count(),
+        }
+    }
+}
+
+fn read_minutes(cjk: usize, words: usize) -> usize {
+    ((cjk as f32 / 300.0) + (words as f32 / 220.0)).ceil() as usize
+}
+
 #[inline]
 fn is_cjk_word_char(c: char) -> bool {
     matches!(
@@ -481,13 +545,7 @@ pub fn count_document_stats(text: &str) -> DocumentStats {
     }
 
     let words = cjk_chars + latin_words;
-    let read_minutes = if words == 0 {
-        0
-    } else {
-        ((cjk_chars as f32 / 300.0) + (latin_words as f32 / 220.0))
-            .ceil()
-            .max(1.0) as usize
-    };
+    let read_minutes = read_minutes(cjk_chars, latin_words);
     DocumentStats {
         words,
         cjk_chars,
@@ -520,6 +578,57 @@ pub fn format_cjk_latin_display_spacing(text: &str) -> String {
 #[cfg(test)]
 mod stats_tests {
     use super::*;
+
+    #[test]
+    fn incremental_counts_match_full_scan_on_insert_delete_undo_and_redo() {
+        for initial in [
+            "",
+            "it's a--b 'hello-’world'\r\n中1句",
+            "汉字—A🌱\n\r\nabc",
+            "--’x---y\r\n\r",
+            "中文’---W",
+        ] {
+            let offsets: Vec<_> = initial
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([initial.len()])
+                .collect();
+            for &a in &offsets {
+                for &b in offsets.iter().filter(|&&i| i >= a) {
+                    for insert in [
+                        "",
+                        "\r",
+                        "\n",
+                        "one",
+                        "’",
+                        "1-’2",
+                        "中文\n",
+                        "\r\n’--",
+                        "🌱🍃",
+                    ] {
+                        let mut doc = Document::new(initial);
+                        let initial_words = doc.stats_and_crlf().0.words as i64;
+                        let check = |d: &Document| {
+                            let m = DocumentMetrics::measure(d.source());
+                            assert_eq!(
+                                d.stats_and_crlf(),
+                                (m.stats, m.crlf > 0),
+                                "{initial:?} {a}..{b} -> {insert:?}"
+                            );
+                            assert_eq!(d.net_words(), m.stats.words as i64 - initial_words);
+                        };
+                        if doc.replace(a..b, insert).unwrap() {
+                            check(&doc);
+                            assert!(doc.undo());
+                            check(&doc);
+                            assert!(doc.redo());
+                            check(&doc);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn indexed_lines_follow_newline_edits_and_history() {

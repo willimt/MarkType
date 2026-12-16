@@ -22,6 +22,71 @@ impl ProseEngine {
     /// Smart paste: URL over selection becomes a link; Markdown (from another tab or
     /// external `.md` file, including Windows `\r\n`) parses into full ProseMirror blocks/marks.
     pub fn paste_text(&mut self, text: &str) -> bool {
+        self.paste_markdown(text, true)
+    }
+
+    /// Only trust URLs whose meaning is independent of the active local file.
+    /// Browser CSS, scripts and UI attributes never enter the Markdown source.
+    pub fn clipboard_markdown(&self, plain: &str, html: Option<&str>) -> Option<String> {
+        if plain.contains('\t') {
+            return tsv_to_markdown_table(plain);
+        }
+        let text = plain.trim();
+        if text.is_empty()
+            || ((text.starts_with("https://") || text.starts_with("http://"))
+                && !text.contains(char::is_whitespace))
+        {
+            return None;
+        }
+        let html = html?;
+        // Bound work and recursive traversal on the UI thread for untrusted input.
+        if html.len() > 256 * 1024 || html.matches('<').take(1025).count() > 1024 {
+            return None;
+        }
+        let mut depth = 0usize;
+        for tag in html.split('<').skip(1) {
+            if tag.starts_with('/') {
+                depth = depth.saturating_sub(1);
+            } else if !matches!(
+                tag.split([' ', '>', '/']).next().unwrap_or_default(),
+                "br" | "img" | "meta" | "hr"
+            ) {
+                depth += 1;
+                if depth > 64 {
+                    return None;
+                }
+            }
+        }
+        let doc = DomParser::from_schema(self.state.schema()).parse(html, &ParseOptions::default());
+        fn safe(node: &Node) -> bool {
+            let safe_url = |s: &str| {
+                (s.starts_with("https://") || s.starts_with("http://"))
+                    && !s.contains(['<', '>', '"', '\\', '\r', '\n', '\t'])
+            };
+            node.attrs()
+                .get("src")
+                .and_then(Value::as_str)
+                .is_none_or(safe_url)
+                && node.marks().iter().all(|mark| {
+                    mark.attrs()
+                        .get("href")
+                        .and_then(Value::as_str)
+                        .is_none_or(safe_url)
+                })
+                && (0..node.child_count()).all(|i| safe(node.child(i)))
+        }
+        if !safe(&doc) || doc.text_content().trim().is_empty() {
+            return None;
+        }
+        let md = self.markdown.serialize(&doc).ok()?;
+        let md = md.trim_end_matches('\n');
+        if md.is_empty() || md.trim() == text {
+            return None;
+        }
+        Some(md.to_owned())
+    }
+
+    pub fn paste_markdown(&mut self, text: &str, smart: bool) -> bool {
         if text.is_empty() {
             return false;
         }
@@ -55,14 +120,14 @@ impl ProseEngine {
             return self.apply(tr);
         }
 
-        let looks_html = looks_like_html_fragment(trimmed);
+        let looks_html = smart && looks_like_html_fragment(trimmed);
         let md_candidate = if !looks_html {
             normalize_latex_math_delimiters(&normalized)
         } else {
             normalized.clone()
         };
         let md_trimmed = md_candidate.trim();
-        let tsv_table_md = if !looks_html {
+        let tsv_table_md = if smart && !looks_html && !self.in_table() {
             tsv_to_markdown_table(&normalized)
         } else {
             None
@@ -662,12 +727,58 @@ fn looks_like_html_fragment(trimmed: &str) -> bool {
 /// Detect spreadsheet / TSV clipboard data (Excel, Numbers, Google Sheets) and
 /// convert it to a clean GFM Markdown table.
 fn tsv_to_markdown_table(text: &str) -> Option<String> {
-    let rows: Vec<Vec<&str>> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.split('\t').collect())
-        .collect();
-    if rows.len() < 2 || rows.len() > 200 {
+    if text.len() > 2 * 1024 * 1024 || !text.contains('\t') {
+        return None;
+    }
+    // Spreadsheet apps quote fields containing tabs, quotes or hard line breaks.
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut closed = false;
+    let mut chars = text
+        .trim_end_matches(['\r', '\n'])
+        .chars()
+        .chain(['\n'])
+        .peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => {
+                    quoted = false;
+                    closed = true;
+                }
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\r' | '\n' | '\t' => field.push(' '),
+                _ => field.push(ch),
+            }
+        } else if ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        } else if matches!(ch, '\t' | '\r' | '\n') {
+            row.push(std::mem::take(&mut field));
+            closed = false;
+            if row.len() > 20 {
+                return None;
+            }
+            if ch != '\t' {
+                rows.push(std::mem::take(&mut row));
+                if rows.len() > 200 {
+                    return None;
+                }
+            }
+        } else if closed {
+            return None;
+        } else if ch == '"' && field.is_empty() {
+            quoted = true;
+        } else {
+            field.push(ch);
+        }
+    }
+    if quoted || rows.len() < 2 {
         return None;
     }
     let cols = rows[0].len();
@@ -681,7 +792,7 @@ fn tsv_to_markdown_table(text: &str) -> Option<String> {
     for (r_idx, row) in rows.iter().enumerate() {
         out.push('|');
         for cell in row {
-            let clean = cell.trim().replace('|', "\\|");
+            let clean = cell.trim().replace('\\', "\\\\").replace('|', "\\|");
             out.push(' ');
             out.push_str(&clean);
             out.push_str(" |");
@@ -696,4 +807,50 @@ fn tsv_to_markdown_table(text: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn spreadsheet_quotes_and_incomplete_cells() {
+        let engine = ProseEngine::from_markdown("");
+        let source = "name\tnote\r\n例\t\"a|b\r\nc\"\"d\"\r\n二\t\r\n";
+        let md = engine
+            .clipboard_markdown(source, Some("<b>bitmap</b>"))
+            .unwrap();
+        assert!(md.contains("| 例 | a\\|b c\"d |"));
+        assert!(md.contains("| 二 |  |"));
+        for invalid in ["one\ttwo", "a\tb\nx", "a\tb\n\"x\ty", "a\tb\n\"x\"x\ty"] {
+            assert_eq!(tsv_to_markdown_table(invalid), None);
+        }
+    }
+
+    #[test]
+    fn browser_paste_keeps_structure_and_discards_active_content() {
+        let engine = ProseEngine::from_markdown("");
+        let md = engine.clipboard_markdown("Title\nlink",Some("<h2>Title</h2><p><a href=\"https://example.org\">link</a></p><script>bad()</script>")).unwrap();
+        assert!(
+            md.contains("## Title")
+                && md.contains("[link](https://example.org)")
+                && !md.contains("bad"),
+            "{md}"
+        );
+        for unsafe_html in [
+            "<a href='file:///a'>link</a>",
+            "<a href='javascript:alert(1)'>link</a>",
+            "<img src='c:/foo.png'>link",
+        ] {
+            assert!(
+                engine
+                    .clipboard_markdown("link", Some(unsafe_html))
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            engine.clipboard_markdown("abc", Some(&"<div>".repeat(200))),
+            None
+        );
+    }
 }

@@ -4,6 +4,7 @@ mod actions;
 mod blocks_catalog;
 mod commands;
 mod dropped_images;
+mod folding;
 mod image_resize;
 mod ime;
 mod navigation;
@@ -228,8 +229,7 @@ pub(super) struct PreparedDocument {
 }
 
 struct DocumentSummary {
-    stats: crate::mv_core::document::DocumentStats,
-    has_crlf: bool,
+    metrics: crate::mv_core::document::DocumentMetrics,
     headings: Vec<(usize, u8, String)>,
 }
 
@@ -246,8 +246,7 @@ impl PreparedDocument {
     /// can still defer this work until a tab first becomes visible.
     pub(super) fn prepare_summary(&mut self) {
         self.summary = Some(DocumentSummary {
-            stats: crate::mv_core::document::count_document_stats(&self.source),
-            has_crlf: self.source.contains("\r\n"),
+            metrics: crate::mv_core::document::DocumentMetrics::measure(&self.source),
             headings: self.prose.headings(),
         });
     }
@@ -305,6 +304,7 @@ pub struct Writer {
     pub prose_font_family: String,
     pub code_font_family: String,
     pub auto_pairs: bool,
+    pub smart_paste: bool,
     pub tab_size: u8,
     pub paragraph_focus: bool,
     pub typewriter: bool,
@@ -328,14 +328,7 @@ pub struct Writer {
     pub(in crate::desktop) selected_card: Option<CardTarget>,
     pub(in crate::desktop) image_resize: Option<ImageResize>,
     pub(in crate::desktop) block_select_all_armed: bool,
-    cached_stats: RefCell<
-        Option<(
-            u64,
-            crate::mv_core::document::DocumentStats,
-            bool,
-            std::time::Instant,
-        )>,
-    >,
+
     cached_headings: RefCell<Option<CachedHeadings>>,
     pub(in crate::desktop) block_drag: Option<crate::desktop::prose_view::BlockDrag>,
     pub(in crate::desktop) text_color_picker:
@@ -357,6 +350,7 @@ pub struct Writer {
     pub(in crate::desktop) jump_to_top: bool,
     pub(in crate::desktop) scroll_anim: Option<ScrollAnim>,
     pub(in crate::desktop) heading_flash: Option<(usize, std::time::Instant)>,
+    pub(in crate::desktop) folds: folding::SectionFolds,
     preferred_x: Option<Pixels>,
     pub(in crate::desktop) slash: Option<usize>,
     pub(in crate::desktop) table_picker: bool,
@@ -570,14 +564,9 @@ impl Writer {
         let start_empty = source.is_empty();
         let editor = Editor::new(source);
         let synced_prose_revision = prose.revision();
-        let cached_stats = summary.as_ref().map(|s| {
-            (
-                editor.document.revision(),
-                s.stats,
-                s.has_crlf,
-                std::time::Instant::now(),
-            )
-        });
+        if let Some(summary) = summary.as_ref() {
+            editor.document.seed_metrics(summary.metrics);
+        }
         let cached_headings = summary.map(|s| (synced_prose_revision, true, s.headings.into()));
         let mut writer = Self {
             editor,
@@ -597,6 +586,7 @@ impl Writer {
             prose_font_family: String::new(),
             code_font_family: String::new(),
             auto_pairs: true,
+            smart_paste: true,
             tab_size: 2,
             paragraph_focus: false,
             typewriter: false,
@@ -620,7 +610,7 @@ impl Writer {
             selected_card: None,
             image_resize: None,
             block_select_all_armed: false,
-            cached_stats: RefCell::new(cached_stats),
+
             cached_headings: RefCell::new(cached_headings),
             block_drag: None,
             text_color_picker: None,
@@ -640,6 +630,7 @@ impl Writer {
             jump_to_top: false,
             scroll_anim: None,
             heading_flash: None,
+            folds: Default::default(),
             preferred_x: None,
             slash: None,
             table_picker: false,
@@ -679,29 +670,11 @@ impl Writer {
         !self.editor.source_mode()
     }
 
-    /// Cached document word/char stats and CRLF flag keyed by document revision.
-    /// For large documents (>= 32 KiB), continuous typing is debounced (250ms) so
-    /// status-bar statistics never stall the UI thread on every keystroke.
+    /// Updated by the document in the same transaction as the text change.
     pub(in crate::desktop) fn document_stats_and_crlf(
         &self,
     ) -> (crate::mv_core::document::DocumentStats, bool) {
-        const LARGE_DOC_BYTES: usize = 32 * 1024;
-        const LARGE_DOC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
-
-        let rev = self.editor.document.revision();
-        let source = self.editor.document.source();
-        if let Some((cached_rev, stats, has_crlf, computed_at)) = *self.cached_stats.borrow() {
-            if cached_rev == rev {
-                return (stats, has_crlf);
-            }
-            if source.len() >= LARGE_DOC_BYTES && computed_at.elapsed() < LARGE_DOC_DEBOUNCE {
-                return (stats, has_crlf);
-            }
-        }
-        let stats = crate::mv_core::document::count_document_stats(source);
-        let has_crlf = source.contains("\r\n");
-        *self.cached_stats.borrow_mut() = Some((rev, stats, has_crlf, std::time::Instant::now()));
-        (stats, has_crlf)
+        self.editor.document.stats_and_crlf()
     }
 
     /// The two editors have independent revisions, notably during IME composition.
@@ -1023,6 +996,15 @@ impl Writer {
             if !cx.reduce_motion() {
                 self.heading_flash = Some((pos, cx.background_executor().now()));
             }
+            if self.folds.reveal(caret_pos, caret_pos) {
+                // Geometry for a hidden block is stale until the next layout.
+                self.scroll_anim = None;
+                self.jump_to_top = true;
+                self.reveal = true;
+                cx.emit(Changed::Selection);
+                cx.notify();
+                return;
+            }
             let caret = self
                 .prose_layout
                 .borrow()
@@ -1039,7 +1021,8 @@ impl Writer {
             } else {
                 // On virtualized large documents, immediately jump to the target block's
                 // estimated offset so it enters the rendered viewport on the next frame.
-                if let Some(target_block) = self.prose.top_block_index_at(pos)
+                if self.folds.is_empty()
+                    && let Some(target_block) = self.prose.top_block_index_at(pos)
                     && let Some(est_y) = self
                         .prose_layout
                         .borrow()
@@ -1250,13 +1233,24 @@ impl Writer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.replace_buffer(new_source);
+        self.changed(window, cx);
+    }
+
+    fn replace_buffer(&mut self, new_source: &str) {
         self.prose.cancel_preedit();
         self.editor.cancel_composition();
+        // A source edit may have happened since the last visual transaction.
+        // Snapshot it before the full-document edit creates its undo boundary.
+        if self.editor.source_mode() && self.editor.document.revision() != self.synced_doc_revision
+        {
+            self.sync_from_source();
+        }
         let len = self.editor.document.source().len();
-        let _ = self.editor.document.replace(0..len, new_source);
-        self.editor.reproject();
-        self.replace_prose_from_source();
-        self.changed(window, cx);
+        if let Ok(true) = self.editor.document.replace(0..len, new_source) {
+            self.editor.reproject();
+            self.replace_prose_from_source();
+        }
     }
 
     pub fn outline_headings(&self) -> Vec<(usize, u8, String)> {
@@ -1478,12 +1472,7 @@ impl Writer {
     }
 
     pub fn replace_document_markdown_cx(&mut self, new_source: &str, cx: &mut Context<Self>) {
-        self.prose.cancel_preedit();
-        self.editor.cancel_composition();
-        let len = self.editor.document.source().len();
-        let _ = self.editor.document.replace(0..len, new_source);
-        self.editor.reproject();
-        self.replace_prose_from_source();
+        self.replace_buffer(new_source);
         self.changed_cx(cx);
     }
 
@@ -1657,10 +1646,7 @@ impl Writer {
         if self.read_only || self.markdown_source() != baseline {
             return;
         }
-        let len = self.editor.document.source().len();
-        let _ = self.editor.document.replace(0..len, new_source);
-        self.editor.reproject();
-        self.replace_prose_from_source();
+        self.replace_buffer(new_source);
         self.changed_cx(cx);
     }
 }

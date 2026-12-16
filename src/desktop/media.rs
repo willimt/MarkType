@@ -202,32 +202,27 @@ impl RemoteImageCache {
     }
 
     fn download_to_disk(&self, url: &str) -> Result<PathBuf, String> {
-        if !is_allowed_remote_url(url) {
-            return Err("Only HTTPS remote images are supported".into());
-        }
+        let parsed = remote_image_address(url)?;
         if let Some(existing) = self.find_on_disk(url) {
             return Ok(existing);
         }
-
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(std::time::Duration::from_secs(20)))
+            .timeout_connect(Some(std::time::Duration::from_secs(8)))
             .https_only(true)
             .http_status_as_error(false)
+            .max_redirects(5)
             .build()
             .into();
 
-        let encoded_url = url::Url::parse(url)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|_| url.to_owned());
-
         let mut resp = agent
-            .get(&encoded_url)
+            .get(parsed.as_str())
             .call()
-            .map_err(|e| format!("Failed to download remote image: {e}"))?;
+            .map_err(|_| "Could not reach image server.")?;
 
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(format!("Remote image server returned HTTP {status}"));
+            return Err(format!("HTTP {status}"));
         }
 
         let bytes = resp
@@ -235,12 +230,9 @@ impl RemoteImageCache {
             .with_config()
             .limit(MAX_IMAGE_BYTES as u64)
             .read_to_vec()
-            .map_err(|e| format!("Failed to read remote image body: {e}"))?;
-
-        let url_path = url.split('?').next().unwrap_or(url);
-        let format = MediaFormat::sniff(&bytes, Some(url_path))
-            .ok_or_else(|| "Remote response is not a supported image format".to_owned())?;
-
+            .map_err(|_| "Download failed or exceeds 20 MiB.")?;
+        let format =
+            MediaFormat::sniff(&bytes, None).ok_or("Server did not return a supported image.")?;
         self.store(url, format, &bytes)
     }
 
@@ -275,6 +267,20 @@ impl RemoteImageCache {
 
 pub fn is_allowed_remote_url(url: &str) -> bool {
     url.starts_with("https://")
+}
+
+// Do not echo a private query or password in an image-load diagnostic.
+fn remote_image_address(url: &str) -> Result<url::Url, &'static str> {
+    url::Url::parse(url)
+        .ok()
+        .filter(|address| {
+            is_allowed_remote_url(url)
+                && address.scheme() == "https"
+                && address.has_host()
+                && address.username().is_empty()
+                && address.password().is_none()
+        })
+        .ok_or("Use an HTTPS image URL without credentials.")
 }
 
 fn url_hash(url: &str) -> String {
@@ -345,6 +351,21 @@ fn prune_cache_dir(dir: &PathBuf, max_bytes: u64) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_preview_rejects_unsafe_addresses_before_connecting_and_redacts_secrets() {
+        for address in [
+            "http://img.example/picture.png?token=sample",
+            "file:///tmp/picture.png",
+            "https://test:sample@host.example/a",
+            "https://sample@host.example/a",
+            "https://",
+        ] {
+            let msg = remote_image_address(address).unwrap_err();
+            assert_eq!(msg, "Use an HTTPS image URL without credentials.");
+            assert!(!msg.contains("sample"));
+        }
+    }
 
     #[test]
     fn upload_preview_reuses_the_local_payload_without_fetching_other_links() {

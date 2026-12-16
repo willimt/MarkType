@@ -385,7 +385,7 @@ fn compute_table_columns(cols: usize, col_widths: &[usize]) -> Vec<String> {
     }
 }
 
-pub(super) fn markdown_options() -> Options {
+pub(in crate::export) fn markdown_options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -396,7 +396,7 @@ pub(super) fn markdown_options() -> Options {
 
 /// Share plain text between title inference, duplicate detection and link slugs.
 /// Return whether the event introduced an image that a plain title would lose.
-pub(super) fn append_heading_text(
+pub(in crate::export) fn append_heading_text(
     plain: &mut String,
     image_start: &mut Option<usize>,
     event: &Event<'_>,
@@ -427,6 +427,27 @@ pub(super) fn append_heading_text(
         _ => {}
     }
     false
+}
+
+/// The preflight and merge tools must use precisely the labels emitted by Typst.
+pub(in crate::export) fn heading_slug(
+    plain: &str,
+    index: usize,
+    counts: &mut HashMap<String, usize>,
+) -> String {
+    let mut base = crate::mv_core::markdown::github_heading_slug(plain);
+    if base.is_empty() {
+        base = format!("sec-{index}");
+    }
+    let mut slug = base.clone();
+    let mut suffix = counts.get(&base).copied().unwrap_or(0);
+    while counts.contains_key(&slug) {
+        suffix += 1;
+        slug = format!("{base}-{suffix}");
+    }
+    counts.insert(base, suffix);
+    counts.entry(slug.clone()).or_default();
+    slug
 }
 
 #[derive(Clone, Copy)]
@@ -517,18 +538,7 @@ fn scan_headings_and_anchors(
                         min_heading = min_heading.min(level as u8);
                     }
                 }
-                let mut base = crate::mv_core::markdown::github_heading_slug(&heading_plain);
-                if base.is_empty() {
-                    base = format!("sec-{heading_idx}");
-                }
-                let mut slug = base.clone();
-                let mut suffix = slug_counts.get(&base).copied().unwrap_or(0);
-                while slug_counts.contains_key(&slug) {
-                    suffix += 1;
-                    slug = format!("{base}-{suffix}");
-                }
-                slug_counts.insert(base, suffix);
-                slug_counts.entry(slug.clone()).or_default();
+                let slug = heading_slug(&heading_plain, heading_idx, &mut slug_counts);
                 slug_to_idx.insert(slug, heading_idx);
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
@@ -1175,12 +1185,13 @@ fn render_image(
     }
 }
 
+pub(in crate::export) const MAX_TYPST_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
 fn copy_image_for_typst(
     raw_url: &str,
     source_dir: Option<&Path>,
     assets_out_dir: &Path,
 ) -> Option<String> {
-    const MAX_TYPST_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
     let candidate = crate::export::resolve_confined_local_image(raw_url, source_dir)?;
     let meta = fs::metadata(&candidate).ok()?;
     if !meta.is_file() || meta.len() > MAX_TYPST_IMAGE_BYTES {

@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "marktype"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -25,6 +25,8 @@ desktop = [
     "dep:image",
     "dep:ureq",
     "dep:ring",
+    "dep:tempfile",
+    "dep:zip",
 ]
 
 [[bin]]
@@ -33,6 +35,8 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [dependencies]
+zip = { version = "=2.6.1", default-features = false, optional = true }
+tempfile = { version = "3.19.1", optional = true }
 ring = { version = "0.17.14", optional = true }
 pulldown-cmark = { version = "0.13.0", default-features = false }
 markdown = "=1.0.0"

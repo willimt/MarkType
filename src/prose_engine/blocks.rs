@@ -279,6 +279,72 @@ impl ProseEngine {
         false
     }
 
+    /// Sort complete row nodes so inline marks and alignment travel with the row.
+    pub fn sort_table_column(&mut self, descending: bool) -> bool {
+        let Some(rect) = selected_rect(&self.state) else {
+            return false;
+        };
+        let t = &rect.table;
+        let col = rect.rect.left;
+        if t.child_count() < 3
+            || col >= rect.map.width
+            || (0..t.child_count()).any(|i| {
+                let row = t.child(i);
+                row.child_count() != rect.map.width
+                    || (0..row.child_count()).any(|j| {
+                        let attrs = row.child(j).attrs();
+                        ["rowspan", "colspan"].iter().any(|attr| {
+                            attrs
+                                .get(*attr)
+                                .and_then(Value::as_u64)
+                                .is_some_and(|n| n != 1)
+                        })
+                    })
+            })
+        {
+            return false;
+        }
+        let order = crate::mv_core::editing::table_order(
+            (1..t.child_count()).map(|i| t.child(i).child(col).text_content()),
+            descending,
+        );
+        if order.iter().copied().eq(0..order.len()) {
+            return false;
+        }
+        let start = rect.table_start + t.child(0).node_size();
+        let end = rect.table_start + t.content().size();
+        let nodes: Vec<_> = order.iter().map(|&i| t.child(i + 1).clone()).collect();
+        let mut caret = self.state.selection().head();
+        if rect.rect.top > 0 && rect.rect.top < t.child_count() {
+            let offset = rect.table_start
+                + (0..rect.rect.top)
+                    .map(|i| t.child(i).node_size())
+                    .sum::<usize>();
+            let delta = caret
+                .saturating_sub(offset)
+                .min(t.child(rect.rect.top).node_size() - 1);
+            caret = start
+                + delta
+                + order
+                    .iter()
+                    .take_while(|&&i| i + 1 != rect.rect.top)
+                    .map(|&i| t.child(i + 1).node_size())
+                    .sum::<usize>();
+        }
+        self.close_history();
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::User);
+        if tr.replace_with(start, end, Fragment::from(nodes)).is_err() {
+            return false;
+        }
+        if let Ok(pos) = tr.doc().resolve(caret) {
+            tr.set_selection(Selection::near(&pos, 1));
+        }
+        let changed = self.apply(tr);
+        self.close_history();
+        changed
+    }
+
     /// Align the current table column(s) (`"left"`, `"center"`, `"right"`) in
     /// one undoable transaction by updating `textAlign` on each cell's paragraph.
     pub fn set_table_column_align(&mut self, align: &str) -> bool {

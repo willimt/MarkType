@@ -172,6 +172,7 @@ impl Workbench {
                 && tab.path.is_none()
                 && (tab.is_initial_welcome || writer.markdown_source().is_empty());
             (blank || (!batch && !self.prefs.multi_tab))
+                && !self.tools.pinned.contains(&tab.id)
                 && !tab.is_dirty(cx)
                 && writer.prose.preedit().is_none()
                 && writer.editor.marked_range().is_none()
@@ -215,7 +216,12 @@ impl Workbench {
             }
             OpenTarget::New(tab, recent) => {
                 // The user may have edited the active tab while the worker was parsing.
-                if self.replace_for_open(batch, cx)? {
+                let replace = self.replace_for_open(batch, cx)?;
+                if !batch {
+                    self.remember_location(cx);
+                }
+                if replace {
+                    self.remember_closed_tab(self.active_tab, cx);
                     self.tabs.remove(self.active_tab);
                 }
                 let path = tab.path.clone().expect("file-backed tab");
@@ -239,8 +245,20 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_selected_at(path, knowledge::Landing::Normal, window, cx);
+    }
+
+    /// Keep the requested destination on the same cancellation ticket as the
+    /// file read. A superseded result must never scroll a different document.
+    pub(super) fn open_selected_at(
+        &mut self,
+        path: PathBuf,
+        landing: knowledge::Landing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(index) = self.exact_tab(&path) {
-            self.switch_to_tab(index, window, cx);
+            self.land_in_tab(index, landing, window, cx);
             return;
         }
         let request = self.open_request(path, ViewMode::LivePreview, false, cx);
@@ -275,10 +293,21 @@ impl Workbench {
                     if !wb.can_open_external_paths() {
                         return;
                     }
-                    if let Err(err) =
-                        result.and_then(|target| wb.finish_open(target, false, window, cx))
-                    {
-                        wb.show_toast(FeedbackTone::Error, err, cx);
+                    match result {
+                        Ok(OpenTarget::Existing(id)) => {
+                            if let Some(index) = wb.tab_index(id) {
+                                wb.land_in_tab(index, landing, window, cx);
+                            }
+                        }
+                        Ok(new @ OpenTarget::New(..)) => {
+                            wb.navigate_to(landing, window, cx, |wb, w, cx| {
+                                wb.finish_open(new, false, w, cx)
+                            });
+                        }
+                        Err(err) => {
+                            wb.reject_landing(&landing);
+                            wb.show_toast(FeedbackTone::Error, err, cx);
+                        }
                     }
                 });
             });

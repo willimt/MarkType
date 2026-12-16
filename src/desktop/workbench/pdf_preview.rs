@@ -67,18 +67,12 @@ impl Workbench {
                 if !self.read_export_inputs(cx) {
                     return;
                 }
-                let Some(tab) = self
-                    .tabs
-                    .iter()
-                    .find(|t| Some(t.id) == self.export.source_id)
-                else {
+                let Some(source) = self.export_document(cx) else {
                     self.export
                         .set_form_error(tr(self.prefs.language, "export.source_closed"));
                     cx.notify();
                     return;
                 };
-                let markdown = tab.writer.update(cx, |v, _| v.snapshot_markdown());
-                let doc_dir = tab.writer.read(cx).base_dir.clone();
                 let mut metadata = self.export.metadata.clone();
                 metadata.print_friendly = Some(self.export.light_print);
                 let template_id = self.export.template_id.clone();
@@ -91,8 +85,8 @@ impl Workbench {
                     false,
                     move || {
                         PreviewDocument::prepare(
-                            &markdown,
-                            doc_dir.as_deref(),
+                            source.markdown(),
+                            source.base_dir(),
                             (&template_id, template_path.as_deref()),
                             custom_dir.as_deref(),
                             metadata,

@@ -114,7 +114,11 @@ fn resolve_link_path(candidate: PathBuf) -> Option<PathBuf> {
     if candidate.is_dir() || candidate.is_file() {
         return Some(candidate);
     }
-    if candidate.extension().is_none() {
+    if candidate.extension().is_none()
+        && !candidate.as_os_str().as_encoded_bytes().ends_with(b"/")
+        && !candidate.as_os_str().as_encoded_bytes().ends_with(b"\\")
+        && matches!(std::fs::symlink_metadata(&candidate),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    {
         let markdown = candidate.with_extension("md");
         return markdown.is_file().then_some(markdown);
     }
@@ -243,6 +247,14 @@ pub(crate) struct NewTabArgs {
 mod find;
 mod image_drop;
 mod image_properties;
+mod image_tools;
+mod knowledge;
+mod publish;
+mod revisions;
+mod tabs;
+mod toolbox;
+mod writing;
+use toolbox::Tool;
 mod open;
 mod palette;
 mod pdf_preview;
@@ -393,6 +405,13 @@ pub(crate) enum OverlayKind {
     EditorContextMenu(Point<Pixels>),
     CommandPalette,
     WorkspaceSwitcher,
+    Toolbox,
+    ChooseReference,
+    Knowledge,
+    Publish,
+    ImageTools,
+    Writing,
+    Revisions,
     ShortcutsHelp,
     Settings(SettingsTab),
     Export,
@@ -431,6 +450,12 @@ struct SidebarResizeDrag {
 }
 
 pub struct Workbench {
+    tools: toolbox::ToolState,
+    knowledge: knowledge::Knowledge,
+    publish: publish::PublishTools,
+    image_tools: image_tools::ImageTools,
+    writing: writing::Writing,
+    revisions: revisions::Revisions,
     preview: bool,
     app_data_dir: PathBuf,
     prefs: Preferences,
@@ -656,6 +681,12 @@ impl Workbench {
             prefs.code_font.clone(),
         );
         let mut wb = Self {
+            tools: Default::default(),
+            knowledge: Default::default(),
+            publish: Default::default(),
+            image_tools: Default::default(),
+            writing: Default::default(),
+            revisions: Default::default(),
             preview,
             app_data_dir: app_data_dir.clone(),
             prefs_at_last_save,
@@ -896,6 +927,7 @@ impl Workbench {
                         return false;
                     };
                     entity.update(cx, |wb, cx| {
+                        wb.observe_counts(false, cx);
                         wb.maybe_flush_checkpoint(cx);
                     });
                     true
@@ -1120,6 +1152,7 @@ impl Workbench {
         // Re-selecting the current tab also supersedes a pending file click.
         self.pending_open = None;
         if self.active_tab != idx {
+            self.remember_location(cx);
             self.active_tab = idx;
             self.on_active_tab_changed(cx);
         }
@@ -1258,6 +1291,7 @@ impl Workbench {
                 v.code_size = f32::from(self.prefs.code_size);
                 v.table_auto_width = self.prefs.table_auto_width;
                 v.auto_pairs = self.prefs.auto_pairs;
+                v.smart_paste = self.prefs.smart_paste;
                 v.tab_size = self.prefs.tab_size;
                 v.paragraph_focus = self.prefs.paragraph_focus;
                 v.typewriter = self.prefs.typewriter;
@@ -1332,6 +1366,7 @@ impl Workbench {
             v.code_size = f32::from(self.prefs.code_size);
             v.table_auto_width = self.prefs.table_auto_width;
             v.auto_pairs = self.prefs.auto_pairs;
+            v.smart_paste = self.prefs.smart_paste;
             v.tab_size = self.prefs.tab_size;
             v.paragraph_focus = self.prefs.paragraph_focus;
             v.typewriter = self.prefs.typewriter;
@@ -1347,6 +1382,7 @@ impl Workbench {
             window,
             move |this, _, ev: &Changed, window, cx| match ev {
                 Changed::Text => {
+                    this.writing.counts.changed(id);
                     this.dirty_since.get_or_insert_with(Instant::now);
                     // Navigation also emits Text. Reuse the existing search
                     // results unless the document, tab or canvas changed.
@@ -1387,6 +1423,7 @@ impl Workbench {
                     this.open_image_properties(tab_writer_id, *pos, window, cx);
                 }
                 Changed::Lightbox(content) => {
+                    this.image_tools.reset_lightbox();
                     this.overlay = OverlayKind::Lightbox(content.clone());
                     cx.notify();
                 }
@@ -1417,6 +1454,7 @@ impl Workbench {
             },
         );
 
+        self.writing.counts.start(id, writer.read(cx));
         self.tabs.push(TabState {
             id,
             title,
@@ -1558,6 +1596,9 @@ impl Workbench {
             || compact_lower.starts_with("vbscript:")
             || compact_lower.starts_with("data:")
         {
+            return;
+        }
+        if self.follow_workspace_link(trimmed, writer_id, window, cx) {
             return;
         }
         if let Some(frag) = trimmed.strip_prefix('#') {
@@ -1718,11 +1759,13 @@ impl Workbench {
 
     fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.prefs.multi_tab
+            && !self.is_pinned(self.active_tab)
             && self
                 .tabs
                 .get(self.active_tab)
                 .is_some_and(|t| !t.is_dirty(cx))
         {
+            self.remember_closed_tab(self.active_tab, cx);
             self.tabs.remove(self.active_tab);
         }
         if self.tabs.len() >= MAX_OPEN_TABS {
@@ -1862,6 +1905,7 @@ impl Workbench {
                         v.replace_document_markdown_cx(&loaded.text, cx);
                     });
                     t.file = Some(loaded.snapshot);
+                    self.writing.counts.start(t.id, t.writer.read(cx));
                     t.saved = SavedText::new(loaded.text);
                     t.conflict = false;
                     t.recovered = false;
@@ -1888,6 +1932,15 @@ impl Workbench {
     }
 
     fn close_tab_request(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_pinned(idx) {
+            self.overlay = OverlayKind::None;
+            self.show_toast(
+                FeedbackTone::Info,
+                self.tool_text("请先取消固定此标签", "Unpin this tab before closing it"),
+                cx,
+            );
+            return;
+        }
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
@@ -1905,6 +1958,7 @@ impl Workbench {
         }
         self.pending_open = None;
         let was_active = idx == self.active_tab;
+        self.remember_closed_tab(idx, cx);
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.push_tab_with_content(
@@ -1946,13 +2000,14 @@ impl Workbench {
         let prev_active_id = self.tabs.get(self.active_tab).map(|t| t.id);
         let mut skipped_dirty = 0usize;
         for i in (0..self.tabs.len()).rev() {
-            if !predicate(i, &self.tabs[i], cx) {
+            if self.is_pinned(i) || !predicate(i, &self.tabs[i], cx) {
                 continue;
             }
             if self.tabs[i].is_dirty(cx) {
                 skipped_dirty += 1;
                 continue;
             }
+            self.remember_closed_tab(i, cx);
             self.tabs.remove(i);
         }
         if matches!(
@@ -2137,6 +2192,7 @@ impl Workbench {
     }
 
     fn checkpoint_before_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.observe_counts(true, cx);
         if !self.preview && self.snapshot_current_workspace_tabs() {
             self.persist_prefs();
         }
@@ -2159,6 +2215,7 @@ impl Workbench {
     }
 
     fn discard_and_quit(&mut self, cx: &mut Context<Self>) {
+        self.observe_counts(true, cx);
         if !self.preview && self.snapshot_current_workspace_tabs() {
             self.persist_prefs();
         }
@@ -2188,6 +2245,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.knowledge.is_committing() {
+            return false;
+        }
         let b = window.bounds();
         self.prefs.window_width = f32::from(b.size.width).clamp(800.0, 2400.0);
         self.prefs.window_height = f32::from(b.size.height).clamp(560.0, 1600.0);
@@ -2215,6 +2275,9 @@ impl Workbench {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.knowledge.is_committing() {
+            return;
+        }
         if self.save_prompt_open || self.guard_pending_images(PendingImageAction::Quit, cx) {
             return;
         }
@@ -2412,6 +2475,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.knowledge.is_committing() {
+            return;
+        }
         let UpdateState::ReadyToInstall(staged) = self.update_state.clone() else {
             return;
         };
@@ -3028,34 +3094,7 @@ impl Workbench {
     // ---- Export ----
 
     fn open_export_dialog(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
-        self.close_pdf_preview(cx);
-        self.close_gallery(cx);
-        if self.export.running {
-            self.overlay = OverlayKind::Export;
-            cx.notify();
-            return;
-        }
-        self.sync_export_templates();
-        self.export.format = fmt;
-        self.export.source_id = None;
-        self.export.prepare_form();
-        self.export.typst_status = crate::export::typst::runner::detect_typst();
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            self.export.source_id = Some(tab.id);
-            self.export.source_label = tab.document_identity(cx);
-            let md = tab.writer.update(cx, |v, _| v.snapshot_markdown());
-            let fm = parse_frontmatter(&md);
-            self.export.metadata = default_metadata_for_doc(&md, &tab.title);
-            self.export.choices = TemplateChoices::for_doc(
-                &fm,
-                self.prefs.default_show_cover,
-                self.prefs.default_show_toc,
-            );
-            self.export.apply_template_defaults();
-        }
-        self.export_inputs_dirty = true;
-        self.overlay = OverlayKind::Export;
-        cx.notify();
+        self.prepare_export(fmt, None, cx);
     }
 
     fn sync_export_inputs(&self, window: &mut Window, cx: &mut App) {
@@ -3115,40 +3154,40 @@ impl Workbench {
         if !self.read_export_inputs(cx) {
             return;
         }
-        let Some(tab) = self
-            .tabs
-            .iter()
-            .find(|tab| Some(tab.id) == self.export.source_id)
-        else {
+        let Some(source) = self.export_document(cx) else {
             self.export
                 .set_form_error(tr(self.prefs.language, "export.source_closed"));
             cx.notify();
             return;
         };
+        if source.is_merged()
+            && self.export.format == ExportFormat::Html
+            && !self.export.inline_html_images
+        {
+            self.export
+                .set_form_error(if self.prefs.language.is_english() {
+                    "Enable embedded images to export merged HTML.".into()
+                } else {
+                    "导出合并 HTML 请开启内嵌图片，以免丢失暂存资源。".into()
+                });
+            cx.notify();
+            return;
+        }
 
         let ext = match (self.export.format, typ_only) {
             (ExportFormat::Html, _) => "html",
             (ExportFormat::TypstPdf, true) => "typ",
             (ExportFormat::TypstPdf, false) => "pdf",
         };
-        let stem = tab
-            .path
-            .as_deref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or("marktype-export");
+        let stem = source.stem();
         let suggested = format!("{stem}.{ext}");
-        let start_dir = tab
-            .path
-            .as_deref()
+        let start_dir = source
+            .path()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
             .unwrap_or_else(default_user_dir);
 
         let rx = cx.prompt_for_new_path(&start_dir, Some(&suggested));
-        let source_path = tab.path.clone();
-        let md_source = tab.writer.update(cx, |v, _| v.snapshot_markdown());
-        let doc_dir = tab.writer.read(cx).base_dir.clone();
         let fmt = self.export.format;
         let mut meta = self.export.metadata.clone();
         meta.print_friendly = Some(self.export.light_print);
@@ -3171,7 +3210,7 @@ impl Workbench {
                         return false;
                     }
                     if export_overwrites_document(
-                        &dest, source_path.as_deref(), wb.tabs.iter().filter_map(|t| t.path.as_deref()),
+                        &dest, source.path(), wb.tabs.iter().filter_map(|t| t.path.as_deref()).chain(source.inputs()),
                     ) {
                         wb.export.set_form_error(tr(wb.prefs.language, "export.destination_open"));
                         cx.notify();
@@ -3222,13 +3261,13 @@ impl Workbench {
                                 )
                             };
                             let report = export_to_html_with_report(
-                                &md_source,
+                                source.markdown(),
                                 HtmlExportOptions {
                                     title: &meta.title,
                                     palette: palette.to_export(),
                                     light_print,
                                     english: english_export,
-                                    base_dir: doc_dir.as_deref(),
+                                    base_dir: source.base_dir(),
                                     inline_local_images: inline_imgs,
                                     highlight_code: Some(&hl_cb),
                                     render_mermaid: Some(&mermaid_cb),
@@ -3242,8 +3281,8 @@ impl Workbench {
                             Ok((logs, count))
                         }
                         ExportFormat::TypstPdf => run_selected_export(TypstExportRequest {
-                            markdown: &md_source,
-                            source_dir: doc_dir.as_deref(),
+                            markdown: source.markdown(),
+                            source_dir: source.base_dir(),
                             output_pdf_path: &dest_bg,
                             output_typ_only: typ_only,
                             template_id: &template_id,
@@ -3334,12 +3373,43 @@ impl Workbench {
         }
     }
 
+    fn tool_is_composing(&self, cx: &App) -> bool {
+        match self.overlay {
+            OverlayKind::ImageTools => self.image_tools.composing(cx),
+            OverlayKind::Writing => self.writing.composing(cx),
+            OverlayKind::CommandPalette => self.cmd_palette_input.read(cx).is_composing(),
+            OverlayKind::WorkspaceSwitcher => self.ws_switcher_input.read(cx).is_composing(),
+            OverlayKind::Knowledge => self.knowledge.composing(cx),
+            _ => false,
+        }
+    }
+
     fn capture_modal_key_down(
         &mut self,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tool_is_composing(cx) {
+            return;
+        }
+        if self.overlay == OverlayKind::Knowledge {
+            self.knowledge_key(ev, window, cx);
+            return;
+        }
+        if matches!(
+            self.overlay,
+            OverlayKind::Lightbox(LightboxContent::Image { .. })
+        ) && self.image_lightbox_key(&ev.keystroke.key, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if self.overlay == OverlayKind::ImageTools && ev.keystroke.key == "escape" {
+            self.dismiss_image_tools(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if let OverlayKind::Settings(SettingsTab::Shortcuts) = &self.overlay
             && let Some(target_id) = self.recording_shortcut_id.clone()
         {
@@ -3483,7 +3553,9 @@ impl Workbench {
                     let idx = self.cmd_palette_selected.min(count.saturating_sub(1));
                     if let Some((_, _, cb)) = rows.into_iter().nth(idx) {
                         cx.stop_propagation();
-                        cb(window, cx);
+                        // Palette callbacks update the same Workbench entity. Dispatch
+                        // after the key listener releases its exclusive entity borrow.
+                        window.defer(cx, move |w, c| cb(w, c));
                     }
                 }
                 _ => {}
@@ -3637,6 +3709,13 @@ impl Workbench {
             overlay,
             OverlayKind::CommandPalette
                 | OverlayKind::WorkspaceSwitcher
+                | OverlayKind::Knowledge
+                | OverlayKind::ImageTools
+                | OverlayKind::Toolbox
+                | OverlayKind::ChooseReference
+                | OverlayKind::Writing
+                | OverlayKind::Publish
+                | OverlayKind::Revisions
                 | OverlayKind::ShortcutsHelp
                 | OverlayKind::Settings(_)
                 | OverlayKind::Export
@@ -3655,6 +3734,13 @@ impl Workbench {
     }
 
     fn any_modal_input_focused(&self, window: &Window, cx: &App) -> bool {
+        match self.overlay {
+            OverlayKind::Knowledge => return self.knowledge.input_focused(window, cx),
+            OverlayKind::ImageTools => return self.image_tools.input_focused(window, cx),
+            OverlayKind::Publish => return self.publish.input_focused(window, cx),
+            OverlayKind::Writing => return self.writing.input_focused(window, cx),
+            _ => {}
+        }
         if matches!(self.overlay, OverlayKind::PendingImages { .. }) {
             return false;
         }
@@ -3717,6 +3803,14 @@ fn default_user_dir() -> PathBuf {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_overlay = self.overlay.underlying();
+        self.publish.release_if_closed(active_overlay, cx);
+        if *active_overlay != OverlayKind::Writing {
+            self.writing.reset();
+        }
+        if *active_overlay != OverlayKind::Revisions {
+            self.revisions = Default::default();
+        }
         self.sync_theme(window, cx);
         if self.export_inputs_dirty {
             self.export_inputs_dirty = false;
@@ -3794,7 +3888,8 @@ impl Render for Workbench {
             self.tab_scroll.scroll_to_item(self.active_tab);
         }
         self.last_tab_bar_width = bar_w;
-        let canvas_w = right_w;
+        let reference_w = self.reference_width(right_w);
+        let canvas_w = right_w - reference_w;
         let wide_canvas = canvas_w >= DOCKED_TOC_MIN_WIDTH;
         let has_headings = !toc_headings.is_empty();
         let wide_toc_open = has_headings && wide_canvas && self.toc_pinned;
@@ -3830,6 +3925,7 @@ impl Render for Workbench {
                     .is_some_and(|nt| nt.active || self.hovered_tab == Some(nt.id));
                 let tab_id = tab.id;
                 let title = tab.label.clone();
+                let pinned = self.tools.pinned.contains(&tab.id);
                 let tooltip = tab.tooltip.clone();
 
                 let mut tab_pill = div()
@@ -3935,6 +4031,9 @@ impl Render for Workbench {
                             .tooltip(move |w, c| {
                                 gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
                                     .build(w, c)
+                            })
+                            .when(pinned, |d| {
+                                d.child(div().text_color(rgb(pal.accent)).child("◆"))
                             })
                             .when(tab_ro, |d| {
                                 d.child(
@@ -4556,7 +4655,9 @@ impl Render for Workbench {
             } else {
                 0.0
             };
-            let viewport = if toc_on_right {
+            let viewport = if reference_w > 0. {
+                WriterViewport::new(canvas_w - dock, 0., 0.)
+            } else if toc_on_right {
                 WriterViewport::new(vp_w, sidebar_inset, dock)
             } else {
                 WriterViewport::new(vp_w, sidebar_inset + dock, 0.0)
@@ -4820,6 +4921,11 @@ impl Render for Workbench {
             center_row = center_row.child(toc_panel);
         }
 
+        if reference_w > 0.
+            && let Some(reference) = self.render_reference(reference_w, pal, cx)
+        {
+            center_row = center_row.child(reference);
+        }
         // Right-pane 34px bottom bar
         let source_active = active_mode == ViewMode::Source;
         let reading_active = active_mode == ViewMode::Reading;
@@ -5176,6 +5282,7 @@ impl Render for Workbench {
                     .rounded(px(6.0))
                     .text_color(Palette::hsla(pal.muted))
                     .tooltip(word_tooltip)
+                    .on_click(cx.listener(|wb, _, w, c| wb.run_tool(Tool::Stats, w, c)))
                     .child(div().text_size(px(ft_sz)).child(word_label)),
             );
         if let Some((line, col)) = line_col {
@@ -5231,7 +5338,13 @@ impl Render for Workbench {
         if matches!(self.overlay, OverlayKind::PendingImages { .. }) {
             // Esc must reach the confirmation even when a hidden form had focus.
             window.focus(&self.wb_focus, cx);
-        } else if entered_non_palette_modal && self.overlay != OverlayKind::LinkDialog {
+        } else if entered_non_palette_modal
+            && !matches!(
+                self.overlay,
+                OverlayKind::LinkDialog | OverlayKind::Knowledge
+            )
+            && !self.any_modal_input_focused(window, cx)
+        {
             if let OverlayKind::ImageProperties(form) = &self.overlay {
                 Self::focus_input(&form.src, window, cx);
             } else {
@@ -5310,11 +5423,43 @@ impl Render for Workbench {
                 "MarkType"
             })
             .capture_key_down(cx.listener(Self::capture_modal_key_down))
+            .capture_action(cx.listener(|wb, _: &crate::desktop::writer::Tab, w, c| {
+                if wb.overlay == OverlayKind::None && wb.expand_snippet(w, c) {
+                    c.stop_propagation();
+                }
+            }))
             .on_drop(cx.listener(|wb, paths: &ExternalPaths, window, cx| {
                 if !Self::is_blocking_overlay(&wb.overlay) {
                     wb.open_external_paths(paths.paths().to_vec(), window, cx);
                 }
             }))
+            .on_action(cx.listener(|wb, _: &super::Toolbox, w, cx| wb.run_tool(Tool::Hub, w, cx)))
+            .on_action(
+                cx.listener(|wb, _: &super::WorkspaceSearch, w, cx| {
+                    wb.run_tool(Tool::Search, w, cx)
+                }),
+            )
+            .on_action(cx.listener(|wb, _: &super::NavBack, w, cx| wb.run_tool(Tool::Back, w, cx)))
+            .on_action(
+                cx.listener(|wb, _: &super::NavForward, w, cx| wb.run_tool(Tool::Forward, w, cx)),
+            )
+            .on_action(
+                cx.listener(|wb, _: &super::ReopenTab, w, cx| wb.run_tool(Tool::Reopen, w, cx)),
+            )
+            .on_action(cx.listener(|wb, _: &super::NewFromTemplate, w, cx| {
+                wb.run_tool(Tool::Template, w, cx)
+            }))
+            .on_action(
+                cx.listener(|wb, _: &super::ShowHistory, w, cx| wb.run_tool(Tool::History, w, cx)),
+            )
+            .on_action(
+                cx.listener(|wb, _: &super::ShowImages, w, cx| wb.run_tool(Tool::Images, w, cx)),
+            )
+            .on_action(
+                cx.listener(|wb, _: &super::InsertSnippet, w, cx| {
+                    wb.run_tool(Tool::Snippet, w, cx)
+                }),
+            )
             .on_action(cx.listener(|wb, _: &super::NewDocument, window, cx| {
                 wb.new_document(window, cx);
             }))
@@ -5450,6 +5595,19 @@ impl Render for Workbench {
                 window.focus(&wb.wb_focus, cx);
             }))
             .on_action(cx.listener(|wb, _: &super::Dismiss, window, cx| {
+                if wb.knowledge.is_committing() || wb.tool_is_composing(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if wb.overlay == OverlayKind::ImageTools {
+                    wb.dismiss_image_tools(window, cx);
+                    return;
+                }
+                if wb.overlay == OverlayKind::Knowledge {
+                    wb.close_knowledge(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if wb.overlay == OverlayKind::Export && wb.export.preview.is_some() {
                     wb.close_pdf_preview(cx);
                     cx.stop_propagation();
@@ -5765,6 +5923,19 @@ impl Render for Workbench {
                                 }),
                         )
                         .item(
+                            UiMenuRow::new(
+                                "fm-tools",
+                                self.tool_text("写作工具", "Writing tools"),
+                                pal,
+                            )
+                            .icon_spacer()
+                            .shortcut(format_shortcut_display("ctrl-alt-t"))
+                            .on_click({
+                                let ent = cx.entity();
+                                move |w, cx| ent.update(cx, |wb, cx| wb.run_tool(Tool::Hub, w, cx))
+                            }),
+                        )
+                        .item(
                             UiMenuRow::new("fm-open", tr(lang, "menu.open_doc"), pal)
                                 .shortcut(self.format_shortcut_hint("open_doc"))
                                 .icon(IconName::FileText)
@@ -6025,7 +6196,7 @@ impl Render for Workbench {
             OverlayKind::TabContextMenu { tab_idx, anchor } => {
                 let vp = window.viewport_size();
                 let left = f32::from(anchor.x).clamp(12.0, (f32::from(vp.width) - 236.0).max(12.0));
-                let top = f32::from(anchor.y).clamp(38.0, (f32::from(vp.height) - 280.0).max(38.0));
+                let top = f32::from(anchor.y).clamp(38.0, (f32::from(vp.height) - 395.0).max(38.0));
                 let has_path = self
                     .tabs
                     .get(tab_idx)
@@ -6034,7 +6205,7 @@ impl Render for Workbench {
                 let has_others = self.tabs.len() > 1;
                 let has_right = tab_idx + 1 < self.tabs.len();
 
-                let mut menu = UiMenu::new("tab-ctx-menu", pal).item(
+                let mut menu = self.tab_tools_menu(tab_idx, pal, cx).item(
                     UiMenuRow::new("tc-save", tr(lang, "menu.save_doc"), pal).on_click({
                         let ent = cx.entity();
                         move |w, cx| {
@@ -6169,6 +6340,13 @@ impl Render for Workbench {
                     ),
                 )
             }
+            OverlayKind::Knowledge => root.child(self.render_knowledge(pal, window, cx)),
+            OverlayKind::ImageTools => root.child(self.render_image_tools(pal, window, cx)),
+            OverlayKind::Publish => root.child(self.render_publish(pal, window, cx)),
+            OverlayKind::Toolbox => root.child(self.render_toolbox(pal, cx)),
+            OverlayKind::ChooseReference => root.child(self.render_reference_picker(pal, cx)),
+            OverlayKind::Writing => root.child(self.render_writing(pal, window, cx)),
+            OverlayKind::Revisions => root.child(self.render_revisions(pal, window, cx)),
             OverlayKind::CommandPalette => {
                 root.child(self.render_command_palette_overlay(lang, pal, cx))
             }
@@ -6647,46 +6825,16 @@ impl Render for Workbench {
                 root.child(self.render_drop_choice(request, pal, cx))
             }
             OverlayKind::ImageUploadResult => root.child(self.render_upload_result(pal, cx)),
+            OverlayKind::Lightbox(LightboxContent::Image {
+                ref path,
+                ref caption,
+                ref url,
+            }) => root.child(self.render_image_lightbox(path, caption, url, pal, window, cx)),
             OverlayKind::Lightbox(ref content) => {
                 let ent_d = cx.entity();
                 let close_lbl = if english { "Close" } else { "关闭" };
                 let (title, body_el): (&'static str, AnyElement) = match content {
-                    LightboxContent::Image { path, caption, url } => {
-                        let cap = if caption.is_empty() {
-                            url.clone()
-                        } else {
-                            caption.clone()
-                        };
-                        let el = div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                gpui_kit::img(path.clone())
-                                    .max_w(px(760.0))
-                                    .max_h(px(520.0))
-                                    .object_fit(gpui_kit::ObjectFit::Contain)
-                                    .rounded(px(8.0)),
-                            )
-                            .when(!cap.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(Palette::hsla(pal.muted))
-                                        .child(cap),
-                                )
-                            })
-                            .into_any_element();
-                        (
-                            if english {
-                                "Image Preview"
-                            } else {
-                                "图片预览"
-                            },
-                            el,
-                        )
-                    }
+                    LightboxContent::Image { .. } => unreachable!("dedicated image viewer"),
                     LightboxContent::Mermaid { source, .. } => {
                         let rendered = render_mermaid_lightbox(source, 760.0, pal);
                         let el = match rendered {
@@ -7086,6 +7234,7 @@ mod tests {
         let file = assets.with_extension("md");
         std::fs::write(&file, "file").unwrap();
         assert_eq!(super::resolve_link_path(assets.clone()), Some(file));
+        assert!(super::resolve_link_path(dir.path().join("my assets/")).is_none());
         std::fs::create_dir(&assets).unwrap();
         let (rel, _) = super::local_link_target("./my%20assets/");
         assert_eq!(super::resolve_link_path(dir.path().join(rel)), Some(assets));

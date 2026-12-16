@@ -26,7 +26,7 @@ use baseline::{
 
 use crate::rich_editor::{
     commands::BoxCommand,
-    extensions::{ExtensionManager, kit, redo, undo},
+    extensions::{ExtensionManager, is_history_transaction, kit, redo, undo, undo_depth},
     formats::{DocFormat, MarkdownFormat, MarkdownNames},
     model::{Fragment, Node, Schema},
     state::{EditorState, EditorStateConfig, Selection, Transaction, TransactionOrigin},
@@ -58,6 +58,36 @@ struct MarkdownCache {
     verified: Option<VerifiedBlock>,
 }
 
+// ProseMirror's history restores nodes, not the Markdown spelling used to
+// create them. A whole-document replacement (for example relinking images)
+// also changes the source baseline. Exchange it at that exact undo boundary,
+// including when two spellings have identical nodes. Ordinary typing does
+// not allocate a checkpoint or retain another copy of the Markdown.
+struct ReplacementSource {
+    depth: usize,
+    before: Node,
+    after: Node,
+    baseline: Baseline,
+    crlf: bool,
+    bytes: usize,
+}
+
+const MAX_REPLACEMENTS: usize = 16;
+const MAX_REPLACEMENT_BYTES: usize = 8 * 1024 * 1024;
+
+fn baseline_bytes(baseline: &Baseline) -> usize {
+    // The nodes share their storage with the undo history. Charge the source
+    // and the owned strings, ranges and index vectors of the block lookup.
+    baseline.source.capacity()
+        + std::mem::size_of_val(baseline.entries.as_slice())
+        + baseline.by_key.capacity() * size_of::<(String, Vec<usize>)>()
+        + baseline
+            .by_key
+            .iter()
+            .map(|(key, indices)| key.capacity() + indices.capacity() * size_of::<usize>())
+            .sum::<usize>()
+}
+
 /// Live ProseMirror document session shared between a tab and its GPUI canvas.
 pub struct ProseEngine {
     markdown: MarkdownFormat,
@@ -69,6 +99,7 @@ pub struct ProseEngine {
     last_op_was_delete: bool,
     /// The source the document was last read from, by top-level block.
     baseline: Baseline,
+    replacements: Vec<ReplacementSource>,
     /// The source used CRLF line endings; written back with them.
     crlf: bool,
     /// The last source could not be read: the document is not its content.
@@ -121,6 +152,7 @@ impl ProseEngine {
             preedit_saved: None,
             last_op_was_delete: false,
             baseline,
+            replacements: Vec::new(),
             crlf,
             load_error,
         }
@@ -361,6 +393,12 @@ impl ProseEngine {
 
     pub fn replace_markdown(&mut self, source: &str) -> bool {
         self.cancel_preedit();
+        if self.load_error.is_some() {
+            // The old editor state is an empty placeholder, not the old text.
+            // It cannot be used as the previous side of an undo transaction.
+            self.load(source);
+            return false;
+        }
         let (normalized, norm_to_orig, crlf) = normalize_line_endings_with_map(source);
         let schema = self.state.schema().clone();
         let (new_doc, spans) = if normalized.trim().is_empty() {
@@ -387,7 +425,8 @@ impl ProseEngine {
                 }
             }
         };
-        let doc_size = self.state.doc().content().size();
+        let before = self.state.doc().clone();
+        let doc_size = before.content().size();
         self.close_history();
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::User);
@@ -401,7 +440,7 @@ impl ProseEngine {
         let applied = self.apply(tr);
         if applied {
             self.close_history();
-            self.baseline = Baseline::new(
+            let baseline = Baseline::new(
                 &self.markdown,
                 self.state.doc(),
                 &spans,
@@ -409,18 +448,96 @@ impl ProseEngine {
                 source.to_owned(),
                 &norm_to_orig,
             );
-            self.crlf = crlf;
+            let depth = undo_depth(&self.state);
+            let old = std::mem::replace(&mut self.baseline, baseline);
+            let old_crlf = std::mem::replace(&mut self.crlf, crlf);
+            if depth > 0 {
+                self.replacements.push(ReplacementSource {
+                    depth,
+                    before,
+                    after: self.state.doc().clone(),
+                    bytes: baseline_bytes(&old),
+                    baseline: old,
+                    crlf: old_crlf,
+                });
+                self.limit_replacements(depth);
+            }
             self.load_error = None;
             self.cached_markdown = None;
         }
         applied
     }
 
+    fn limit_replacements(&mut self, active: usize) {
+        // Keep one large-document boundary even when its baseline alone is
+        // larger than the small-document budget.
+        let mut bytes: usize = self.replacements.iter().map(|r| r.bytes).sum();
+        while self.replacements.len() > 1
+            && (self.replacements.len() > MAX_REPLACEMENTS || bytes > MAX_REPLACEMENT_BYTES)
+        {
+            let last = self.replacements.len() - 1;
+            let far = if self.replacements[0].depth.abs_diff(active)
+                >= self.replacements[last].depth.abs_diff(active)
+            {
+                0
+            } else {
+                last
+            };
+            bytes -= self.replacements.remove(far).bytes;
+        }
+    }
+
+    fn sync_replacements(&mut self, next: &EditorState, history: bool) {
+        let old = undo_depth(&self.state);
+        let new = undo_depth(next);
+        if !history {
+            // A new edit after undo abandons the redo branch. When the
+            // history plugin trims a batch of its oldest events, adjust the
+            // retained depths by the same amount.
+            let dropped = if new < old { old + 1 - new } else { 0 };
+            self.replacements.retain_mut(|item| {
+                if item.depth > old || item.depth <= dropped {
+                    return false;
+                }
+                item.depth -= dropped;
+                true
+            });
+            return;
+        }
+        let depth = old.max(new);
+        let Some(item) = self
+            .replacements
+            .iter_mut()
+            .find(|item| item.depth == depth)
+        else {
+            return;
+        };
+        let (from, to) = if new < old {
+            (&item.after, &item.before)
+        } else {
+            (&item.before, &item.after)
+        };
+        if old.abs_diff(new) != 1 || self.state.doc() != from || next.doc() != to {
+            return;
+        }
+        std::mem::swap(&mut self.baseline, &mut item.baseline);
+        std::mem::swap(&mut self.crlf, &mut item.crlf);
+        self.cached_markdown = None;
+        item.bytes = baseline_bytes(&item.baseline);
+        self.limit_replacements(depth);
+    }
+
     /// Apply a ProseMirror transaction through all active plugins (history, table fix, etc.).
     pub fn apply(&mut self, tr: Transaction) -> bool {
         let doc_changed = tr.doc_changed();
+        let track = doc_changed && !self.replacements.is_empty();
+        let history = track && is_history_transaction(&tr);
+        let recording = track && tr.add_to_history();
         match self.state.apply(tr) {
             Ok(next) => {
+                if history || recording {
+                    self.sync_replacements(&next, history);
+                }
                 self.state = next;
                 if doc_changed {
                     // The old version cannot be returned, but can still verify
@@ -491,5 +608,92 @@ impl ProseEngine {
     /// Whether the document is visually empty (single empty paragraph).
     pub fn is_empty(&self) -> bool {
         Self::is_doc_empty(self.state.doc())
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    #[test]
+    fn whole_document_replacements_restore_original_spelling_and_line_endings() {
+        let versions = [
+            "原稿\r\n\r\n![图|320x240](a.png \"标题\")\r\n",
+            "原稿\n\n![图|320x240](b.png \"标题\")\n",
+            "原稿\r\n\r\n![图|320](b.png \"标题\")\r\n",
+            "更新\n\n![图|420](c.png \"标题\")\n",
+        ];
+        let mut engine = ProseEngine::from_markdown(versions[0]);
+        for source in &versions[1..] {
+            assert!(engine.replace_markdown(source));
+            assert_eq!(engine.to_markdown(), *source);
+        }
+        for _ in 0..2 {
+            for source in versions[..3].iter().rev() {
+                assert!(engine.undo());
+                assert_eq!(engine.to_markdown(), *source);
+                assert_eq!(engine.crlf, source.contains("\r\n"));
+            }
+            assert!(!engine.undo());
+            for source in &versions[1..] {
+                assert!(engine.redo());
+                assert_eq!(engine.to_markdown(), *source);
+                assert_eq!(engine.crlf, source.contains("\r\n"));
+            }
+            assert!(!engine.redo());
+        }
+    }
+
+    #[test]
+    fn cancelled_preedit_keeps_replacement_redo_but_typing_starts_a_fresh_branch() {
+        let first = "Original\n\n![photo|360](a.png)\n";
+        let second = "Updated\n\n![photo|360](b.png)\n";
+        let mut engine = ProseEngine::from_markdown(first);
+        assert!(engine.replace_markdown(second));
+        assert!(engine.undo());
+        engine.set_preedit("你");
+        engine.cancel_preedit();
+        assert!(engine.redo());
+        assert_eq!(engine.to_markdown(), second);
+        assert!(engine.undo());
+        assert!(engine.insert_text("fresh "));
+        let typed = engine.to_markdown();
+        assert!(typed.contains("fresh "));
+        assert!(typed.contains("![photo|360](a.png)"));
+        assert!(engine.replacements.is_empty());
+        assert!(!engine.redo());
+        assert!(engine.replace_markdown("Third\n"));
+        assert!(engine.undo());
+        assert_eq!(engine.to_markdown(), typed);
+        assert!(engine.undo());
+        assert_eq!(engine.to_markdown(), first);
+    }
+
+    #[test]
+    fn checkpoints_are_bounded_and_never_reused_after_load_errors_or_reopening() {
+        let mut engine = ProseEngine::from_markdown("start");
+        for version in 0..MAX_REPLACEMENTS + 2 {
+            assert!(engine.replace_markdown(&format!("Version {version}\n")));
+        }
+        assert_eq!(engine.replacements.len(), MAX_REPLACEMENTS);
+        // Simulate an over-budget last document without allocating a huge
+        // string on every test run. Its immediate undo is still retained.
+        let entry = engine.replacements.last_mut().unwrap();
+        entry.bytes = MAX_REPLACEMENT_BYTES + 1;
+        let active = entry.depth;
+        engine.limit_replacements(active);
+        assert_eq!(engine.replacements.len(), 1);
+        assert!(engine.undo());
+        assert_eq!(
+            engine.to_markdown(),
+            format!("Version {MAX_REPLACEMENTS}\n")
+        );
+        engine.set_markdown("New file");
+        assert!(engine.replacements.is_empty());
+        assert!(!engine.redo());
+        engine.load_error = Some("unavailable visual state".into());
+        assert!(!engine.replace_markdown("Now supported"));
+        assert_eq!(engine.to_markdown(), "Now supported");
+        assert!(!engine.undo());
     }
 }

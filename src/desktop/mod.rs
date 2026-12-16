@@ -4,6 +4,7 @@ pub mod assets;
 pub mod controls;
 pub mod editor_i18n;
 pub mod export_dialog;
+pub(crate) mod files;
 pub mod find_bar;
 pub mod highlight;
 pub mod html_preview;
@@ -37,6 +38,15 @@ actions!(
     marktype,
     [
         NewDocument,
+        Toolbox,
+        WorkspaceSearch,
+        NavBack,
+        NavForward,
+        ReopenTab,
+        NewFromTemplate,
+        ShowHistory,
+        ShowImages,
+        InsertSnippet,
         OpenDocument,
         OpenFolder,
         SwitchWorkspace,
@@ -246,6 +256,15 @@ fn bind_default_app_keys(cx: &mut App) {
 fn default_app_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-n", NewDocument, Some("MarkType")),
+        KeyBinding::new("ctrl-alt-t", Toolbox, Some("MarkType")),
+        KeyBinding::new("ctrl-shift-f", WorkspaceSearch, Some("MarkType")),
+        KeyBinding::new("ctrl-alt-left", NavBack, Some("MarkType")),
+        KeyBinding::new("ctrl-alt-right", NavForward, Some("MarkType")),
+        KeyBinding::new("ctrl-shift-t", ReopenTab, Some("MarkType")),
+        KeyBinding::new("ctrl-shift-n", NewFromTemplate, Some("MarkType")),
+        KeyBinding::new("ctrl-alt-h", ShowHistory, Some("MarkType")),
+        KeyBinding::new("ctrl-alt-i", ShowImages, Some("MarkType")),
+        KeyBinding::new("ctrl-alt-j", InsertSnippet, Some("MarkType")),
         KeyBinding::new("ctrl-o", OpenDocument, Some("MarkType")),
         KeyBinding::new("ctrl-shift-o", OpenFolder, Some("MarkType")),
         KeyBinding::new("ctrl-alt-o", SwitchWorkspace, Some("MarkType")),
@@ -366,7 +385,7 @@ pub(crate) fn apply_custom_shortcuts(overrides: &BTreeMap<String, String>, cx: &
     for spec in crate::preferences::CUSTOMIZABLE_SHORTCUTS {
         let eff = overrides
             .get(spec.id)
-            .filter(|raw| valid_gpui_shortcut(raw))
+            .filter(|raw| valid_gpui_shortcut(raw) && reserved_shortcut(raw).is_none())
             .and_then(|raw| intern_shortcut(raw.trim()))
             .unwrap_or(spec.default_win);
         if eff.is_empty() {
@@ -503,6 +522,15 @@ mod tests {
             "ctrl-tab",
             "ctrl-alt-s",
             "ctrl-shift-l",
+            "ctrl-alt-t",
+            "ctrl-shift-f",
+            "ctrl-alt-left",
+            "ctrl-alt-right",
+            "ctrl-shift-t",
+            "ctrl-shift-n",
+            "ctrl-alt-h",
+            "ctrl-alt-i",
+            "ctrl-alt-j",
             "alt-9",
             "alt-shift-up",
         ] {

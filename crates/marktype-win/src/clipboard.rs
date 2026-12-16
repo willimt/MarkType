@@ -1,4 +1,4 @@
-//! Windows clipboard image extraction (PNG & CF_DIB).
+//! Windows clipboard image extraction (PNG & CF_DIB) and UTF-8 HTML fragments.
 
 use std::io::Cursor;
 
@@ -11,6 +11,41 @@ pub fn read_clipboard_image_png() -> Result<Option<Vec<u8>>, String> {
     #[cfg(not(target_os = "windows"))]
     {
         Ok(None)
+    }
+}
+
+/// CF_HTML offsets count bytes, including the ASCII header, not characters.
+#[cfg(any(test, target_os = "windows"))]
+fn html_fragment(bytes: &[u8]) -> Option<&str> {
+    let bytes = bytes.split(|b| *b == 0).next()?;
+    let data = std::str::from_utf8(bytes).ok()?;
+    let field = |prefix: &str| -> Option<usize> {
+        data.lines()
+            .take(12)
+            .find_map(|s| s.strip_prefix(prefix))?
+            .trim()
+            .parse()
+            .ok()
+    };
+    if let (Some(start), Some(end)) = (field("StartFragment:"), field("EndFragment:"))
+        && let Some(fragment) = data.get(start..end)
+        && !fragment.trim().is_empty()
+    {
+        return Some(fragment);
+    }
+    let (_, body) = data.split_once("<!--StartFragment-->")?;
+    let (body, _) = body.split_once("<!--EndFragment-->")?;
+    (!body.trim().is_empty()).then_some(body)
+}
+
+pub fn read_clipboard_html() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::read_clipboard_html()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -237,6 +272,24 @@ mod win_impl {
         Some(slice.to_vec())
     }
 
+    pub fn read_clipboard_html() -> Option<String> {
+        // Keep ownership with the clipboard. The global lock is released
+        // before the clipboard is closed, including on early return.
+        unsafe {
+            let format = RegisterClipboardFormatW(w!("HTML Format"));
+            if format == 0 || IsClipboardFormatAvailable(format).is_err() {
+                return None;
+            }
+            OpenClipboard(None).ok()?;
+            let _guard = ClipboardGuard;
+            let handle = GetClipboardData(format).ok()?;
+            if handle.is_invalid() || GlobalSize(HGLOBAL(handle.0)) > 4 * 1024 * 1024 {
+                return None;
+            }
+            super::html_fragment(&read_hglobal_bytes(handle)?).map(str::to_owned)
+        }
+    }
+
     pub fn read_clipboard_image_png() -> Result<Option<Vec<u8>>, String> {
         unsafe {
             if OpenClipboard(None).is_err() {
@@ -267,6 +320,28 @@ mod win_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_clipboard_offsets_are_bytes_and_markers_are_optional() {
+        let header = |a, b| {
+            format!("Version:1.0\r\nStartFragment:{a:010}\r\nEndFragment:{b:010}\r\n<html>例")
+        };
+        let start = header(0, 0).len();
+        let text = "<b>标题🌱</b>";
+        let data = format!("{}{text}</html>\0\x01", header(start, start + text.len()));
+        assert_eq!(html_fragment(data.as_bytes()), Some(text));
+        assert_eq!(
+            html_fragment(format!("{}甲", header(start + 1, start + 3)).as_bytes()),
+            None
+        );
+        assert_eq!(
+            html_fragment(
+                b"StartFragment:-1\nEndFragment:-1\n<!--StartFragment-->ok<!--EndFragment-->"
+            ),
+            Some("ok")
+        );
+        assert_eq!(html_fragment(b"\xff"), None);
+    }
 
     fn make_dib_header(width: i32, height: i32, bpp: u16) -> Vec<u8> {
         let mut buf = vec![0u8; 40];

@@ -45,7 +45,7 @@ if ((Get-Item -LiteralPath $ReleaseExe).VersionInfo.ProductVersion -cne $version
 # the README and the PDF guide retain their links after extraction.
 $packageFiles = @(
     'marktype.exe', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
-    'docs/PDF_EXPORT.md', 'docs/template-gallery.png',
+    'docs/PDF_EXPORT.md', 'docs/WRITING_TOOLS.md', 'docs/template-gallery.png',
     'assets/icons/marktype.svg',
     'assets/template-samples/formal-spec/zh-body.png',
     'assets/template-samples/field-notes/en-body.png',

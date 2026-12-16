@@ -3,6 +3,9 @@
 use super::*;
 use gpui_kit::{ListSizingBehavior, UniformListScrollHandle, uniform_list};
 
+mod reorder;
+use reorder::SectionDrag;
+
 const VIRTUAL_TOC_THRESHOLD: usize = 64;
 const ROW_HEIGHT: f32 = 31.0;
 const ROW_GAP: f32 = 3.0;
@@ -124,6 +127,11 @@ impl Workbench {
         let min_level = rows.min_level;
         let ui_sz = f32::from(self.prefs.ui_scale) + 0.5;
         let subtle_ink = mix_rgb(surface.ink, surface.muted, 0.58);
+        let version = self
+            .tabs
+            .get(self.active_tab)
+            .filter(|tab| !tab.writer.read(cx).read_only)
+            .map(|tab| tab.search_version(cx));
         for row_index in range {
             let idx = rows.heading_index(row_index);
             let (pos, level, ref text) = rows.headings[idx];
@@ -180,14 +188,43 @@ impl Workbench {
                     div().w(px(18.0)).flex_shrink_0().into_any_element()
                 })
                 .child(
-                    Button::new(("toc-heading", pos))
-                        .ghost()
+                    div()
+                        .id(("toc-heading", pos))
+                        .flex()
+                        .items_center()
                         .flex_1()
                         .min_w_0()
                         .h(px(29.0))
                         .px(px(8.0))
                         .rounded(px(7.0))
                         .text_color(toc_fg)
+                        .hover(move |d| d.bg(rgb(surface.hover)))
+                        .when_some(version, |d, version| {
+                            let drag = SectionDrag::new(version, idx, &rows.headings, surface);
+                            d.on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
+                                .can_drop(move |payload, _, _| {
+                                    payload
+                                        .downcast_ref::<SectionDrag>()
+                                        .is_some_and(|item| item.accepts(version, idx))
+                                })
+                                .drag_over::<SectionDrag>(move |d, item, _, _| {
+                                    if !item.accepts(version, idx) {
+                                        return d;
+                                    }
+                                    let d = d
+                                        .bg(rgb(surface.accent_soft))
+                                        .border_color(rgb(surface.accent));
+                                    if item.index < idx {
+                                        d.border_b_2()
+                                    } else {
+                                        d.border_t_2()
+                                    }
+                                })
+                                .on_drop(cx.listener(move |wb, item: &SectionDrag, window, cx| {
+                                    cx.stop_propagation();
+                                    wb.reorder_section(item, idx, window, cx);
+                                }))
+                        })
                         .when(is_current, |b| {
                             b.bg(Palette::hsla_alpha(
                                 surface.accent,
@@ -235,6 +272,7 @@ impl Workbench {
                                 wb.toc_narrow_open = false;
                                 wb.toc_hover = false;
                             }
+                            wb.remember_location(cx);
                             if let Some(t) = wb.tabs.get(wb.active_tab) {
                                 t.writer.update(cx, |v, cx| {
                                     v.jump_to_outline_pos(pos, window, cx);

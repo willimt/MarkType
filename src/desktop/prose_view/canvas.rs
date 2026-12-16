@@ -122,7 +122,9 @@ pub(in crate::desktop) fn render_prose_canvas(
             });
         // While dragging a unit, keep its `+` and `⋮⋮` visible (just like Notion / NSH);
         // otherwise show handles on the hovered unit.
-        let show_handle = !writer.read_only
+        let fold = writer.heading_fold_state(block_index);
+        let show_handle = fold != Some(true)
+            && !writer.read_only
             && writer.slash.is_none()
             && sel_empty
             && if grab_active {
@@ -279,6 +281,43 @@ pub(in crate::desktop) fn render_prose_canvas(
                                         }),
                                     ),
                             )
+                    })
+                    .when_some(fold, |d, folded| {
+                        let label = match (writer.english, folded) {
+                            (true, true) => "Expand section",
+                            (true, false) => "Collapse section",
+                            (false, true) => "展开此节",
+                            (false, false) => "折叠此节",
+                        };
+                        d.child(
+                            div()
+                                .id(("section-fold", block_index))
+                                .role(Role::Button)
+                                .aria_label(label)
+                                .size(px(20.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(rgb(if folded { p.accent } else { p.muted }))
+                                .when(folded, |d| d.bg(rgb(p.accent_soft)))
+                                .hover(|d| d.bg(rgb(p.hover)).text_color(rgb(p.ink)))
+                                .tooltip(move |w, c| {
+                                    gpui_kit::component::tooltip::Tooltip::new(label).build(w, c)
+                                })
+                                .child(
+                                    icon(if folded { "chevron-right" } else { "chevron" })
+                                        .with_size(px(13.)),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |s, _, w, c| {
+                                        c.stop_propagation();
+                                        s.toggle_heading_fold(block_index, w, c);
+                                    }),
+                                ),
+                        )
                     }),
             )
             .child(
@@ -419,15 +458,15 @@ pub(in crate::desktop) fn render_prose_canvas(
             }
             let (view_h, overscan) =
                 virtual_viewport(writer.scroll.bounds().size.height, window_height);
+            let heights = writer.folds.heights(&layout.measured_heights);
             let mut scroll_y = f32::from(-writer.scroll.offset().y).max(0.0);
             if width_changed && scroll_y > 0.0 {
-                scroll_y =
-                    reflow_window_top(scroll_y, layout.measured_heights.iter().sum(), view_h);
+                scroll_y = reflow_window_top(scroll_y, heights.iter().sum(), view_h);
             }
             // If caret/search reveal targets a block outside the current virtualized window,
             // shift the scroll offset immediately on this frame so it renders with zero lag.
             if writer.reveal && active_top < total_blocks {
-                let target_y: f32 = layout.measured_heights[..active_top].iter().sum();
+                let target_y: f32 = heights[..active_top].iter().sum();
                 if target_y < (scroll_y - overscan * 0.5).max(0.0)
                     || target_y > scroll_y + view_h + overscan * 0.5
                 {
@@ -435,8 +474,10 @@ pub(in crate::desktop) fn render_prose_canvas(
                     writer.scroll.set_offset(point(px(0.), px(-scroll_y)));
                 }
             }
+            let range = virtual_block_window(&heights, scroll_y, view_h, overscan);
+            drop(heights);
             layout.last_virtual_scroll_y = scroll_y;
-            virtual_block_window(&layout.measured_heights, scroll_y, view_h, overscan)
+            range
         }
     };
 
@@ -452,6 +493,12 @@ pub(in crate::desktop) fn render_prose_canvas(
     let mut task_idx = 0usize;
     let mut table_idx = 0usize;
     for child_index in vis_start..vis_end {
+        if writer.folds.hidden(child_index) {
+            let child = doc.child(child_index);
+            pos += child.node_size();
+            unit_idx += crate::prose_engine::ProseEngine::drag_units_for_block(child);
+            continue;
+        }
         let child = doc.child(child_index).clone();
         let node_pos = pos;
         let node_size = child.node_size();

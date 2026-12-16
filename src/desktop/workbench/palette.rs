@@ -61,6 +61,7 @@ impl Workbench {
                 Rc::new(move |w, cx| {
                     ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
+                        wb.remember_location(cx);
                         if let Some(t) = wb.tabs.get(wb.active_tab) {
                             t.writer.update(cx, |v, cx| {
                                 v.jump_to_outline_pos(pos, w, cx);
@@ -143,7 +144,8 @@ impl Workbench {
                         } else {
                             0.0
                         };
-                        let canvas_w = vp_w - sb_w;
+                        let available = vp_w - sb_w;
+                        let canvas_w = available - wb.reference_width(available);
                         wb.toggle_toc(canvas_w >= DOCKED_TOC_MIN_WIDTH, cx);
                     });
                 }),
@@ -185,6 +187,7 @@ impl Workbench {
             ));
         }
 
+        self.append_tools(&mut rows, cx);
         let mut filtered: Vec<(String, String, UiCb)> = rows
             .into_iter()
             .filter(|(l, _, _)| query.is_empty() || l.to_lowercase().contains(&query))

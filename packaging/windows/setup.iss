@@ -1,7 +1,7 @@
 ; MarkType Windows Inno Setup Script
 
 #ifndef AppVersion
-  #define AppVersion "0.5.1"
+  #define AppVersion "0.6.0"
 #endif
 #ifndef AppNumericVersion
   #define AppNumericVersion AppVersion
@@ -41,6 +41,7 @@ Source: "..\..\dist\MarkType\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\PDF_EXPORT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\..\dist\MarkType\docs\WRITING_TOOLS.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\docs\template-gallery.png"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\assets\icons\marktype.svg"; DestDir: "{app}\assets\icons"; Flags: ignoreversion
 Source: "..\..\dist\MarkType\assets\template-samples\formal-spec\zh-body.png"; DestDir: "{app}\assets\template-samples\formal-spec"; Flags: ignoreversion

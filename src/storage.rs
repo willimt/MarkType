@@ -237,11 +237,23 @@ pub(crate) fn copy_atomic_file(
     source: impl Read,
     expected_len: u64,
 ) -> Result<(), StorageError> {
+    copy_atomic_checked(path, source, expected_len, || false)
+}
+
+pub(crate) fn copy_atomic_checked(
+    path: &Path,
+    source: impl Read,
+    expected_len: u64,
+    cancelled: impl FnOnce() -> bool,
+) -> Result<(), StorageError> {
     stage_and_commit(path, source, |tmp, written| {
         if written != expected_len {
             return Err(StorageError::Io("Export size changed during copy".into()));
         }
         let _guard = lock_destination(path)?;
+        if cancelled() {
+            return Err(StorageError::Io("Export cancelled".into()));
+        }
         Ok(fs::rename(tmp, path)?)
     })
 }
@@ -798,6 +810,7 @@ mod tests {
         let partial = b"partial".as_slice();
         assert!(copy_atomic_file(&path, partial.chain(Broken), 100).is_err());
         assert!(copy_atomic_file(&path, partial, 100).is_err());
+        assert!(copy_atomic_checked(&path, partial, partial.len() as u64, || true).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"previous");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }

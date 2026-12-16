@@ -9,6 +9,15 @@ pub(crate) enum PendingImageAction {
 }
 
 impl OverlayKind {
+    /// A temporary quit/update confirmation does not close the tool beneath it.
+    pub(super) fn underlying(&self) -> &Self {
+        if let Self::PendingImages { previous, .. } = self {
+            previous
+        } else {
+            self
+        }
+    }
+
     pub(super) fn confirm_pending_images(
         &mut self,
         queued: bool,
@@ -48,9 +57,10 @@ impl Workbench {
         action: PendingImageAction,
         cx: &mut Context<Self>,
     ) -> bool {
-        let blocked = self
-            .overlay
-            .confirm_pending_images(self.image_drops.has_pending(), action);
+        let blocked = self.overlay.confirm_pending_images(
+            self.image_drops.has_pending() || self.image_tools.has_pending(),
+            action,
+        );
         if blocked {
             cx.notify();
         }
@@ -68,6 +78,7 @@ impl Workbench {
             return;
         };
         self.image_drops.discard_pending();
+        self.image_tools.discard_pending();
         // Never return to a result dialog after clearing its backing queue.
         match action {
             PendingImageAction::Quit => {
@@ -123,6 +134,22 @@ mod tests {
         assert!(step_escape_overlay(&mut overlay, &mut None, &mut None));
         assert!(matches!(overlay, OverlayKind::None));
         assert!(!overlay.confirm_pending_images(false, PendingImageAction::Quit));
+    }
+
+    #[::core::prelude::v1::test]
+    fn exit_confirmation_retains_tool_state() {
+        for tool in [
+            OverlayKind::Writing,
+            OverlayKind::Revisions,
+            OverlayKind::Publish,
+            OverlayKind::Export,
+        ] {
+            let mut overlay = tool.clone();
+            assert!(overlay.confirm_pending_images(true, PendingImageAction::Quit));
+            assert!(overlay.underlying() == &tool);
+            assert!(step_escape_overlay(&mut overlay, &mut None, &mut None));
+            assert!(overlay == tool);
+        }
     }
 
     #[::core::prelude::v1::test]

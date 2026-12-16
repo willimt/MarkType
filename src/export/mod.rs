@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod html;
+#[cfg(feature = "desktop")]
+pub(crate) mod publish;
 pub(crate) mod raw_html;
 pub mod typst;
 

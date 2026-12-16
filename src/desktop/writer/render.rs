@@ -23,6 +23,7 @@ use std::time::Duration;
 
 impl Render for Writer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_folds();
         if let Some(anim) = self.scroll_anim {
             let now = cx.background_executor().now();
             let elapsed = now.saturating_duration_since(anim.started_at);
@@ -133,6 +134,9 @@ impl Render for Writer {
                 s.reveal = false;
             }))
             .on_action(cx.listener(|s, _: &Backspace, w, c| {
+                if s.guard_fold_deletion(Some(false), c) {
+                    return;
+                }
                 if !s.read_only {
                     if let Some(img_pos) = s.take_selected_card() {
                         if s.is_prose_mode() && s.prose.delete_block_at(img_pos) {
@@ -161,6 +165,9 @@ impl Render for Writer {
                 }
             }))
             .on_action(cx.listener(|s, _: &Delete, w, c| {
+                if s.guard_fold_deletion(Some(true), c) {
+                    return;
+                }
                 if !s.read_only {
                     if let Some(img_pos) = s.take_selected_card() {
                         if s.is_prose_mode() && s.prose.delete_block_at(img_pos) {
@@ -233,6 +240,9 @@ impl Render for Writer {
                 s.changed(w, c);
             }))
             .on_action(cx.listener(|s, _: &DeleteWordBackward, w, c| {
+                if s.guard_fold_deletion(Some(false), c) {
+                    return;
+                }
                 if !s.read_only {
                     if s.is_prose_mode() {
                         if s.prose.delete_word(false) {
@@ -246,6 +256,9 @@ impl Render for Writer {
                 }
             }))
             .on_action(cx.listener(|s, _: &DeleteWordForward, w, c| {
+                if s.guard_fold_deletion(Some(true), c) {
+                    return;
+                }
                 if !s.read_only {
                     if s.is_prose_mode() {
                         if s.prose.delete_word(true) {
@@ -258,13 +271,21 @@ impl Render for Writer {
                     s.changed(w, c);
                 }
             }))
-            .on_action(
-                cx.listener(|s, _: &DeleteToLineStart, w, c| s.delete_to_line_edge(false, w, c)),
-            )
-            .on_action(
-                cx.listener(|s, _: &DeleteToLineEnd, w, c| s.delete_to_line_edge(true, w, c)),
-            )
-            .on_action(cx.listener(|s, _: &DeleteBlock, w, c| s.delete_active_block(w, c)))
+            .on_action(cx.listener(|s, _: &DeleteToLineStart, w, c| {
+                if !s.guard_fold_deletion(Some(false), c) {
+                    s.delete_to_line_edge(false, w, c);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &DeleteToLineEnd, w, c| {
+                if !s.guard_fold_deletion(Some(true), c) {
+                    s.delete_to_line_edge(true, w, c);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &DeleteBlock, w, c| {
+                if !s.guard_fold_deletion(None, c) {
+                    s.delete_active_block(w, c);
+                }
+            }))
             .on_action(cx.listener(|s, _: &Enter, w, c| s.enter(w, c)))
             .on_action(cx.listener(|s, _: &Tab, w, c| {
                 if s.slash.is_some() {

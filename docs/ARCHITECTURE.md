@@ -14,12 +14,20 @@
 
 2. **Windows Native Crate (`crates/marktype-win`)**:
    - All `unsafe` Win32 FFI is isolated here (root crate sets `unsafe_code = "forbid"`).
-   - Provides named-pipe single-instance IPC, HKCU file associations and installation lookup, COM `ICustomDestinationList` JumpList, and PNG/CF_DIB clipboard reading.
+   - Provides named-pipe single-instance IPC, HKCU file associations and installation lookup, COM `ICustomDestinationList` JumpList, PNG/CF_DIB and CF_HTML clipboard reading, and same-volume file moves that refuse to replace an existing destination.
 
 3. **GPUI Desktop Shell (`src/desktop/`, behind `desktop` feature)**:
    - Built on `gpui-kit = 0.13.0` with a thin semantic wrapper layer in `src/desktop/ui/`.
    - `writer/` and `prose_view/` implement GPUI `EntityInputHandler` for native Windows IME composition, per-line `TextLayout` hit-testing, and interactive inline widgets (`math_preview`, `mermaid_preview`, `html_preview`, link popover, bubble menu).
    - `workbench.rs` and `workbench/{save,workspace,toc,palette,find}.rs` coordinate multi-tab state, paged folder navigation, workspace switching (`Ctrl+Alt+O`), outline, find and replace, export and settings, command palette (`Ctrl+P`), recovery and updates. Background searches share immutable match ranges with the active writer. The window checks tab, view, document revision and request identity before applying results.
+
+## Writing and publishing
+
+- `workbench/toolbox.rs` supplies commands for the tools dialog and command palette. `writing/` handles section metrics and Markdown-aware typography. The source document maintains exact word counts and CRLF counts across edits, undo and redo. Only the daily net change is written to the counter file.
+- `workbench/knowledge/` searches a snapshot of edited buffers and workspace files. Rename previews use source byte ranges, verify document revisions and disk hashes again before committing, and attempt rollback after failures. Changes spanning multiple files cannot be atomic across a process or system crash.
+- `workbench/revisions.rs` stores SHA-256 verified local text versions outside the workspace. Restoring one replaces the editor buffer. `writer/folding.rs` hides ranges in the canvas without editing the document. `workbench/toc/reorder.rs` moves complete sections using the original Markdown.
+- `workbench/image_tools/` groups references by source, processes copies, and applies changed destinations in one edit. An archive scan protects disk references and open buffers before moving managed images into the workspace archive.
+- `export/publish/` prepares temporary per-chapter resources, checks links and formula structure, and writes portable ZIP archives. `workbench/publish.rs` owns the job tokens and the merged manuscript shared by preview and export. Fetching remote assets requires an explicit choice.
 
 ## Concurrent windows and recovery
 

@@ -293,6 +293,12 @@ pub struct Preferences {
     pub external_open_readonly: bool,
     pub allow_remote_images: bool,
     pub image_destination: ImageDestination,
+    pub upload_compress: bool,
+    pub upload_webp: bool,
+    pub upload_max_width: u32,
+    pub snippets: BTreeMap<String, String>,
+    pub smart_paste: bool,
+    pub local_history: bool,
     pub s3: S3Settings,
     pub assets_subdir: String,
     pub line_ending: LineEndingPref,
@@ -336,6 +342,12 @@ impl Default for Preferences {
             external_open_readonly: true,
             allow_remote_images: false,
             image_destination: ImageDestination::Local,
+            upload_compress: false,
+            upload_webp: false,
+            upload_max_width: 0,
+            snippets: BTreeMap::new(),
+            smart_paste: true,
+            local_history: true,
             s3: S3Settings::default(),
             assets_subdir: "assets".into(),
             line_ending: LineEndingPref::Preserve,
@@ -543,6 +555,18 @@ pub fn save_preference_changes(
     }
     let _guard = lock_preferences(base_dir)?;
     let mut latest = read_preferences(base_dir)?;
+    if baseline.snippets != current.snippets {
+        for key in baseline.snippets.keys() {
+            if !current.snippets.contains_key(key) {
+                latest.snippets.remove(key);
+            }
+        }
+        for (key, value) in &current.snippets {
+            if baseline.snippets.get(key) != Some(value) {
+                latest.snippets.insert(key.clone(), value.clone());
+            }
+        }
+    }
     if baseline.shortcuts != current.shortcuts {
         for key in baseline.shortcuts.keys() {
             if !current.shortcuts.contains_key(key) {
@@ -578,7 +602,9 @@ pub fn save_preference_changes(
         .as_object()
         .expect("preferences serialize as an object")
     {
-        if !matches!(key.as_str(), "recent_workspaces" | "shortcuts") && before[key] != *value {
+        if !matches!(key.as_str(), "recent_workspaces" | "shortcuts" | "snippets")
+            && before[key] != *value
+        {
             merged[key] = value.clone();
         }
     }

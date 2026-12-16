@@ -85,6 +85,19 @@ The [benchmark](../examples/editor_perf.rs) generates a 59,780-byte Markdown doc
 
 Each operation runs once before timing. The program prints the median of 9 document opens, 25 edits per typing case, 51 searches or byte comparisons, and 15 replacement passes. The paragraph-switching case visits a different paragraph on each edit. The IME case stages `p`, updates it to `pin` and commits `拼`. Window creation, painting, OS input handling and disk access are outside these measurements.
 
+## Incremental word counts in v0.6.0
+
+After a file opens, the editor updates word, character and CRLF counts over the edited range and its immediate boundaries. The daily counter reads the signed change for each tab. Switching tabs does not require rescanning the source for daily totals.
+
+A Windows x64 microbenchmark compiled with `rustc --edition 2024 -C opt-level=s` repeated the line `MarkType 正文。a--b don't` with CRLF endings, then warmed the metrics cache. It timed 10,000 append/undo pairs, reading the metrics after each operation. The last column shows a separate full word count averaged over five scans of the same buffer.
+
+| UTF-8 buffer size | Append or undo with cached counts | Full word count |
+| --- | ---: | ---: |
+| 1,048,560 bytes | 0.162 µs | 3.577 ms |
+| 33,554,280 bytes | 0.868 µs | 133.179 ms |
+
+These timings cover in-memory document operations only. They exclude Markdown parsing, UI painting and disk I/O. The regression test `incremental_counts_match_full_scan_on_insert_delete_undo_and_redo` compares edits across Unicode character boundaries, punctuation and line endings against fresh counts.
+
 ## What the editor caches
 
 - Tabs share the immutable schema, commands and input rules. Each tab creates its own document, plugin state, selection, composition and history.

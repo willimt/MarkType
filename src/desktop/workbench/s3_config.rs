@@ -138,6 +138,7 @@ impl Workbench {
         }
         if replace || settings != self.prefs.s3 {
             self.image_drops.storage_changed(english);
+            self.image_tools.stop_uploads();
         }
         self.prefs.s3 = settings;
         Ok(())
@@ -176,6 +177,7 @@ impl Workbench {
             self.prefs.image_destination = ImageDestination::Local;
         }
         self.image_drops.storage_changed(english);
+        self.image_tools.stop_uploads();
         Ok(())
     }
 }

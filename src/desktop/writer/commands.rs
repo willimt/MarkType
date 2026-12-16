@@ -286,6 +286,7 @@ impl Writer {
                         6 => self.prose.set_table_column_align("left"),
                         7 => self.prose.set_table_column_align("center"),
                         8 => self.prose.set_table_column_align("right"),
+                        9 | 10 => self.prose.sort_table_column(op - BLOCKS.len() == 10),
                         _ => false,
                     },
                     _ => false,
@@ -376,6 +377,7 @@ impl Writer {
             6 => self.editor.table_align(table, column, Align::Left),
             7 => self.editor.table_align(table, column, Align::Center),
             8 => self.editor.table_align(table, column, Align::Right),
+            9 | 10 => self.editor.table_sort(table, column, op == 10),
             _ => Ok(false),
         };
     }
@@ -588,6 +590,46 @@ impl Writer {
         let entries = clipboard_item
             .as_ref()
             .map_or(&[][..], |item| item.entries());
+        let text = clipboard_item.as_ref().and_then(|item| item.text());
+        if let Some(plain) = preferred_clipboard_text(entries, text.as_deref()) {
+            let in_code = if self.is_prose_mode() {
+                self.prose.in_code_block()
+            } else {
+                let head = self.editor.document.selection().head;
+                self.editor
+                    .projection()
+                    .syntax
+                    .codes
+                    .iter()
+                    .any(|b| b.full.contains(&head))
+            };
+            let table = self.is_prose_mode() && self.prose.in_table();
+            let convert = self.smart_paste && !table && !in_code;
+            let html = (convert && !plain.contains('\t'))
+                .then(marktype_win::clipboard::read_clipboard_html)
+                .flatten();
+            let md = convert
+                .then(|| self.prose.clipboard_markdown(plain, html.as_deref()))
+                .flatten();
+            self.slash = None;
+            let content = md.as_deref().unwrap_or(plain);
+            if self.is_prose_mode() {
+                let changed = if table && plain.contains('\t') {
+                    self.prose.paste_plain_text(plain)
+                } else {
+                    self.prose
+                        .paste_markdown(content, self.smart_paste && md.is_none() && html.is_none())
+                };
+                if changed {
+                    self.after_prose_edit(w, c);
+                }
+            } else {
+                self.caret_placed = true;
+                let _ = self.editor.insert(content);
+                self.changed(w, c);
+            }
+            return;
+        }
         if let Some(event) = clipboard_image(entries) {
             if self.prose.preedit().is_none() && self.editor.marked_range().is_none() {
                 self.slash = None;
@@ -596,10 +638,10 @@ impl Writer {
             return;
         }
         // Standard text / rich Markdown paste
-        if let Some(text) = clipboard_item.as_ref().and_then(|item| item.text()) {
+        if let Some(text) = text {
             self.slash = None;
             if self.is_prose_mode() {
-                if self.prose.paste_text(&text) {
+                if self.prose.paste_markdown(&text, self.smart_paste) {
                     self.after_prose_edit(w, c);
                 }
                 return;
@@ -704,6 +746,21 @@ impl Writer {
         let _ = self.editor.enter();
         self.changed(window, cx);
     }
+}
+
+// A browser or spreadsheet can offer a bitmap preview alongside the text.
+// Choosing the representation must be independent of smart conversion: even
+// with conversion disabled, text must never trigger a screenshot upload.
+fn preferred_clipboard_text<'a>(
+    entries: &[ClipboardEntry],
+    text: Option<&'a str>,
+) -> Option<&'a str> {
+    text.filter(|s| {
+        !s.trim().is_empty()
+            && !entries
+                .iter()
+                .any(|e| matches!(e, ClipboardEntry::ExternalPaths(_)))
+    })
 }
 
 fn clipboard_image(entries: &[ClipboardEntry]) -> Option<Changed> {
@@ -847,6 +904,21 @@ pub(super) fn transcode_bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
 mod paste_tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[::core::prelude::v1::test]
+    fn text_with_bitmap_is_never_uploaded_even_with_conversion_disabled() {
+        let bitmap = ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, vec![1]));
+        let previews = [bitmap.clone()];
+        for text in ["a\tb\n1\t2", "正文", "https://example.org"] {
+            assert_eq!(preferred_clipboard_text(&previews, Some(text)), Some(text));
+        }
+        assert!(preferred_clipboard_text(&previews, None).is_none());
+        assert!(preferred_clipboard_text(&previews, Some("  ")).is_none());
+        let files = ClipboardEntry::ExternalPaths(ExternalPaths(
+            [PathBuf::from("a.png")].into_iter().collect(),
+        ));
+        assert!(preferred_clipboard_text(&[files, bitmap], Some("a.png")).is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn file_list_wins_over_its_bitmap_preview_in_either_order() {
