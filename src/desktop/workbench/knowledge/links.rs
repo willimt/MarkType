@@ -2,6 +2,7 @@
 //! A candidate must be indexed. For extensionless Markdown paths we also
 //! check whether the literal name is already occupied outside the index.
 
+use super::super::markdown_spans::{label_end, unescaped};
 use super::*;
 use crate::preferences::workspace_path_key;
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -196,52 +197,59 @@ pub(super) struct Link<'a> {
     pub wiki: bool,
 }
 
+fn strip_entity(raw: &str, expected: char) -> Option<&str> {
+    if expected == '&'
+        && let Some(rest) = raw.strip_prefix("&amp;")
+    {
+        return Some(rest);
+    }
+    let (digits, rest) = raw.strip_prefix("&#")?.split_once(';')?;
+    let code = if let Some(hex) = digits.strip_prefix(['x', 'X']) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        digits.parse().ok()?
+    };
+    (code == u32::from(expected)).then_some(rest)
+}
+
+/// The span begins at the actual delimiter. Never search through the label
+/// or title for another copy of the URL when its raw spelling differs.
 fn destination(source: &str, span: Range<usize>, marker: &str, url: &str) -> Option<Range<usize>> {
-    let raw = source.get(span.clone())?;
-    let mut candidates = raw.match_indices(marker).filter_map(|(i, _)| {
-        let value = raw[i + marker.len()..].trim_start();
-        let value = value.strip_prefix('<').unwrap_or(value);
-        let mut path_len = url.find(['#', '?']).unwrap_or(url.len());
-        let rest = if let Some(rest) = value.strip_prefix(url) {
-            rest
-        } else if marker != "[[" {
-            // pulldown-cmark unescapes punctuation before emitting dest_url.
-            // Walk exactly that destination to recover its raw byte boundaries.
-            let mut rest = value;
-            let mut raw_len = None;
-            for (pos, c) in url.char_indices() {
-                if pos == path_len {
-                    raw_len = Some(value.len() - rest.len());
-                }
-                if c == '&' && rest.starts_with("&amp;") {
-                    rest = &rest[5..];
-                    continue;
-                }
-                if c.is_ascii_punctuation() {
-                    rest = rest.strip_prefix('\\').unwrap_or(rest);
-                }
-                rest = rest.strip_prefix(c)?;
+    let value = source.get(span.clone())?.strip_prefix(marker)?.trim_start();
+    let value = value.strip_prefix('<').unwrap_or(value);
+    let mut path_len = url.find(['#', '?']).unwrap_or(url.len());
+    let rest = if let Some(rest) = value.strip_prefix(url) {
+        rest
+    } else if marker != "[[" {
+        // pulldown-cmark unescapes punctuation and entities in dest_url.
+        let mut rest = value;
+        let mut raw_len = None;
+        for (pos, c) in url.char_indices() {
+            if pos == path_len {
+                raw_len = Some(value.len() - rest.len());
             }
-            path_len = raw_len.unwrap_or(value.len() - rest.len());
-            rest
-        } else {
-            return None;
-        };
-        if !rest.is_empty()
-            && !rest.starts_with(['>', ')', '|', ']'])
-            && !rest.starts_with(char::is_whitespace)
-        {
-            return None;
+            if let Some(tail) = strip_entity(rest, c) {
+                rest = tail;
+                continue;
+            }
+            if c.is_ascii_punctuation() {
+                rest = rest.strip_prefix('\\').unwrap_or(rest);
+            }
+            rest = rest.strip_prefix(c)?;
         }
-        let start = span.end - value.len();
-        Some(start..start + path_len)
-    });
-    let candidate = candidates.next()?;
-    // An ambiguous destination is still a backlink, but isn't safe to replace.
-    if candidates.next().is_some() {
+        path_len = raw_len.unwrap_or(value.len() - rest.len());
+        rest
+    } else {
+        return None;
+    };
+    if !rest.is_empty()
+        && !rest.starts_with(['>', ')', '|', ']'])
+        && !rest.starts_with(char::is_whitespace)
+    {
         return None;
     }
-    Some(candidate)
+    let start = span.end - value.len();
+    Some(start..start + path_len)
 }
 
 pub(super) fn visit_links(
@@ -285,11 +293,23 @@ pub(super) fn visit_links(
         let wiki = matches!(link_type, LinkType::WikiLink { .. });
         let path = match link_type {
             LinkType::WikiLink { .. } => destination(source, usage.clone(), "[[", url),
-            LinkType::Inline => destination(source, usage.clone(), "](", url),
-            LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => events
-                .reference_definitions()
-                .get(&id)
-                .and_then(|def| destination(source, def.span.clone(), "]:", url)),
+            LinkType::Inline => {
+                let mut end = usage.start + 1;
+                for (child, span) in events.by_ref() {
+                    if span == usage && child == Event::End(TagEnd::Link) {
+                        break;
+                    }
+                    end = span.end;
+                }
+                label_end(source, end)
+                    .and_then(|end| destination(source, end..usage.end, "](", url))
+            }
+            LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
+                events.reference_definitions().get(&id).and_then(|def| {
+                    let end = def.span.start + unescaped(source.get(def.span.clone())?, ']')?;
+                    destination(source, end..def.span.end, "]:", url)
+                })
+            }
             _ => continue,
         };
         visit(Link {
@@ -375,6 +395,49 @@ mod tests {
             paths,
             ["docs/文 稿.md", "Memo", "docs/a%20b.md", "docs/a%20b.md"]
         );
+    }
+
+    #[test]
+    fn encoded_destinations_never_redirect_edits_into_labels_or_titles() {
+        let source = concat!(
+            "[\x60[x](Old.md)\x60](Old&#46;md)\n\n",
+            "[![icon](Old.md)](<Old&#x2E;md?x=1&amp;y=2#head>)\n\n",
+            "[nested [text] \\] **bold**](Old.md \"[x](Old.md)\")\n\n",
+            "[ref][a\\]:id]\n\n[a\\]:id]: Old.md \"extra ]: Old.md\"\n",
+        );
+        let mut ranges = Vec::new();
+        visit_links(source, |link| {
+            assert!(link.url.starts_with("Old.md"));
+            ranges.push(link.path.unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ranges.len(), 4);
+        let mut changed = source.to_owned();
+        for range in ranges.into_iter().rev() {
+            changed.replace_range(range, "New.md");
+        }
+        assert_eq!(
+            changed,
+            concat!(
+                "[\x60[x](Old.md)\x60](New.md)\n\n",
+                "[![icon](Old.md)](<New.md?x=1&amp;y=2#head>)\n\n",
+                "[nested [text] \\] **bold**](New.md \"[x](Old.md)\")\n\n",
+                "[ref][a\\]:id]\n\n[a\\]:id]: New.md \"extra ]: Old.md\"\n",
+            )
+        );
+    }
+
+    #[test]
+    fn collapsed_image_and_empty_labels_keep_the_outer_link_destination() {
+        let source = "[![cover][]](Old.md \"title\") [](Other.md)\n\n> [标题\r\n>   ](Wrapped.md)\n\n[cover]: icon.png";
+        let mut paths = Vec::new();
+        visit_links(source, |link| {
+            paths.push(&source[link.path.unwrap()]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(paths, ["Old.md", "Other.md", "Wrapped.md"]);
     }
 
     #[test]

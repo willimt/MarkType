@@ -1,23 +1,82 @@
 //! Workspace folder mounting, Zed-style workspace switcher, and per-workspace tab memory.
 
 use super::*;
+use crate::preferences::workspace_path_key;
+use crate::session::MAX_RECENT_PATHS;
+use std::collections::HashMap;
+
+/// Untitled editors have no path. Their IDs are valid only in this window
+/// and never go into the preferences shared by other windows.
+pub(super) struct DraftLayout {
+    root: PathBuf,
+    /// Number of named tabs to the left, followed by the editor's tab ID.
+    slots: Vec<(usize, usize)>,
+    active: Option<usize>,
+}
 
 /// Prefer the workspace's saved selection, then its first available document.
-/// A retained draft may already occupy a slot before any new tabs are opened.
+/// Use tab IDs since reapplying the workspace order changes indices.
 fn workspace_selection(
     restored: &[(PathBuf, Option<usize>)],
     saved: Option<&Path>,
     retained: Option<usize>,
-) -> usize {
+) -> Option<usize> {
     let mut first = None;
-    for (path, index) in restored {
-        let Some(index) = *index else { continue };
+    for (path, id) in restored {
+        let Some(id) = *id else { continue };
         if saved.is_some_and(|active| same_workspace_path(path, active)) {
-            return index;
+            return Some(id);
         }
-        first.get_or_insert(index);
+        first.get_or_insert(id);
     }
-    first.or(retained).unwrap_or_default()
+    first.or(retained)
+}
+
+/// Keep unrelated drafts in their original order ahead of the workspace's
+/// tabs. A retained editor that belongs to this workspace goes back in place.
+fn order_workspace_tabs<T>(
+    unpinned: &mut [T],
+    files: impl Iterator<Item = Option<usize>>,
+    drafts: &[(usize, usize)],
+    id: impl Fn(&T) -> usize,
+) {
+    let mut positions = HashMap::new();
+    for (pos, tab) in files.enumerate() {
+        if let Some(tab) = tab {
+            positions.entry(tab).or_insert((pos, usize::MAX));
+        }
+    }
+    for (i, &(before, tab)) in drafts.iter().enumerate() {
+        positions.entry(tab).or_insert((before, i));
+    }
+    unpinned.sort_by_key(|t| positions.get(&id(t)).copied());
+}
+
+fn file_key(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => workspace_path_key(&resolved),
+        Err(_) => workspace_path_key(path),
+    }
+}
+
+/// Each restored file is already unique by resolved path. Preserve the
+/// previous newest-first order, pruning aliases from the older entries.
+fn merge_recent_files(
+    opened: Vec<PathBuf>,
+    opened_keys: &HashSet<PathBuf>,
+    previous: &[PathBuf],
+) -> Vec<PathBuf> {
+    opened
+        .into_iter()
+        .rev()
+        .chain(
+            previous
+                .iter()
+                .filter(|p| !opened_keys.contains(&file_key(p)))
+                .cloned(),
+        )
+        .take(MAX_RECENT_PATHS)
+        .collect()
 }
 
 impl Workbench {
@@ -100,10 +159,32 @@ impl Workbench {
         let Some(root) = self.folder_root.clone() else {
             return false;
         };
-        let open_tabs: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
-        let active_file = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
-        self.prefs
-            .save_workspace_tabs(&root, open_tabs, active_file)
+        let mut open_tabs = Vec::with_capacity(self.tabs.len());
+        let mut slots = Vec::new();
+        for tab in &self.tabs {
+            if let Some(path) = &tab.path {
+                open_tabs.push(path.clone());
+            } else {
+                slots.push((open_tabs.len(), tab.id));
+            }
+        }
+        let active = self.tabs.get(self.active_tab);
+        let active_file = active.and_then(|t| t.path.clone());
+        let changed = self
+            .prefs
+            .save_workspace_tabs(&root, open_tabs, active_file);
+        self.workspace_drafts.retain(|layout| {
+            !same_workspace_path(&layout.root, &root)
+                && self.prefs.workspace_session(&layout.root).is_some()
+        });
+        if !slots.is_empty() {
+            self.workspace_drafts.push(DraftLayout {
+                root,
+                slots,
+                active: active.filter(|t| t.path.is_none()).map(|t| t.id),
+            });
+        }
+        changed
     }
 
     pub(super) fn workspace_display_name(path: &Path) -> String {
@@ -175,7 +256,7 @@ impl Workbench {
         }
 
         self.snapshot_current_workspace_tabs();
-        let (mut saved_tabs, saved_active) = self
+        let (saved_tabs, saved_active) = self
             .prefs
             .workspace_session(&target)
             .map(|s| (s.open_tabs.clone(), s.active_file.clone()))
@@ -189,20 +270,14 @@ impl Workbench {
                 self.tabs.remove(i);
             }
         }
-        let retained_active = active_id.and_then(|id| self.tab_index(id));
-        let kept_dirty = self.tabs.len();
-        // Reserve a slot for the saved selection if retained edits limit capacity.
-        let capacity = MAX_OPEN_TABS.saturating_sub(kept_dirty);
-        if capacity > 0
-            && saved_tabs.len() > capacity
-            && let Some(active) = saved_active.as_ref()
-            && let Some(pos) = saved_tabs
-                .iter()
-                .position(|p| same_workspace_path(p, active))
-            && pos >= capacity
+        let kept_dirty = self.tabs.iter().filter(|tab| tab.is_dirty(cx)).count();
+        // Give the saved selection priority at capacity without changing its
+        // display position. Some paths may already be open or no longer exist.
+        let mut pending: Vec<_> = saved_tabs.into_iter().enumerate().collect();
+        if pending.len() + self.tabs.len() > MAX_OPEN_TABS
+            && let Some(active) = saved_active.as_deref()
         {
-            let active = saved_tabs.remove(pos);
-            saved_tabs.insert(capacity - 1, active);
+            pending.sort_by_key(|(_, p)| !same_workspace_path(p, active));
         }
 
         self.folder_root = Some(target.clone());
@@ -215,15 +290,22 @@ impl Workbench {
         self.sidebar_filter_input
             .update(cx, |i, cx| i.set_value("", window, cx));
 
-        let mut restored = Vec::with_capacity(saved_tabs.len());
+        let mut restored = vec![None; pending.len()];
         let mut reached_limit = false;
-        for p in saved_tabs {
-            if let Some(index) = self.tabs.iter().position(|t| {
-                t.path
-                    .as_deref()
-                    .is_some_and(|tp| Self::same_file_path(tp, &p))
-            }) {
-                restored.push((p, Some(index)));
+        // Resolve each path once instead of hitting the filesystem for every
+        // pair of open and saved tabs. Two edited copies may share a path.
+        let mut by_file = HashMap::new();
+        for tab in &self.tabs {
+            if let Some(path) = &tab.path {
+                by_file.entry(file_key(path)).or_insert(tab.id);
+            }
+        }
+        let mut opened = Vec::new();
+        let mut opened_keys = HashSet::new();
+        for (rank, p) in pending {
+            let key = file_key(&p);
+            if let Some(&id) = by_file.get(&key) {
+                restored[rank] = Some((p, Some(id)));
                 continue;
             }
             if !p.is_file() {
@@ -231,11 +313,10 @@ impl Workbench {
             }
             if self.tabs.len() >= MAX_OPEN_TABS {
                 reached_limit = true;
-                restored.push((p, None));
+                restored[rank] = Some((p, None));
                 continue;
             }
             if let Ok(loaded) = read_markdown_file(&p) {
-                let index = self.tabs.len();
                 let title = Self::workspace_display_name(&p);
                 self.push_tab_with_content(
                     NewTabArgs {
@@ -251,8 +332,17 @@ impl Workbench {
                     window,
                     cx,
                 );
-                self.record_recent(&p, cx);
-                restored.push((p, Some(index)));
+                let id = self.tabs[self.active_tab].id;
+                by_file.insert(key.clone(), id);
+                opened_keys.insert(key);
+                opened.push(p.clone());
+                restored[rank] = Some((p, Some(id)));
+            }
+        }
+        if !opened.is_empty() {
+            self.recent_paths = merge_recent_files(opened, &opened_keys, &self.recent_paths);
+            if !self.preview {
+                crate::desktop::sync_windows_jumplist(&self.recent_paths, cx);
             }
         }
 
@@ -273,13 +363,34 @@ impl Workbench {
             );
         }
 
-        self.active_tab = workspace_selection(&restored, saved_active.as_deref(), retained_active);
+        let layout = self
+            .workspace_drafts
+            .iter()
+            .find(|d| same_workspace_path(&d.root, &target));
+        let active_draft = layout
+            .and_then(|d| d.active)
+            .filter(|id| self.tab_index(*id).is_some());
+        let pinned = self.tools.pinned.len();
+        order_workspace_tabs(
+            &mut self.tabs[pinned..],
+            restored
+                .iter()
+                .map(|item| item.as_ref().and_then(|(_, id)| *id)),
+            layout.map_or(&[], |d| d.slots.as_slice()),
+            |tab| tab.id,
+        );
+        let restored: Vec<_> = restored.into_iter().flatten().collect();
+        let selected = active_draft
+            .or_else(|| workspace_selection(&restored, saved_active.as_deref(), active_id));
+        self.active_tab = selected
+            .and_then(|id| self.tab_index(id))
+            .unwrap_or_default();
         self.on_active_tab_changed(cx);
         self.tab_scroll.scroll_to_item(self.active_tab);
 
-        let active_after = restored
-            .iter()
-            .find_map(|(path, index)| (*index == Some(self.active_tab)).then(|| path.clone()));
+        let active_after = restored.iter().find_map(|(path, id)| {
+            (*id == Some(self.tabs[self.active_tab].id)).then(|| path.clone())
+        });
         let restored_existing = restored.into_iter().map(|(path, _)| path).collect();
         self.prefs
             .save_workspace_tabs(&target, restored_existing, active_after);
@@ -651,21 +762,72 @@ mod tests {
             Some(Path::new("missing.md")),
             Some(Path::new("over-limit.md")),
         ] {
-            assert_eq!(workspace_selection(&tabs, selected, Some(0)), 2);
+            assert_eq!(workspace_selection(&tabs, selected, Some(0)), Some(2));
         }
         assert_eq!(
             workspace_selection(&tabs, Some(Path::new("reopened.md")), Some(0)),
-            4
+            Some(4)
         );
         assert_eq!(
             workspace_selection(&tabs, Some(Path::new("unsaved.md")), None),
-            2
+            Some(2)
         );
     }
 
     #[test]
     fn empty_workspace_keeps_the_current_draft_after_tabs_are_compacted() {
-        assert_eq!(workspace_selection(&[], None, Some(3)), 3);
-        assert_eq!(workspace_selection(&[], None, None), 0);
+        assert_eq!(workspace_selection(&[], None, Some(3)), Some(3));
+        assert_eq!(workspace_selection(&[], None, None), None);
+    }
+
+    #[test]
+    fn retained_edits_return_to_the_saved_position_without_moving_pins_or_other_drafts() {
+        let mut tabs = [9, 11, 3, 5, 1, 4];
+        let restored = [
+            ("a.md".into(), Some(1)),
+            ("b.md".into(), Some(3)),
+            ("unavailable.md".into(), None),
+            ("c.md".into(), Some(4)),
+            ("pinned.md".into(), Some(9)),
+        ];
+        order_workspace_tabs(
+            &mut tabs[1..],
+            restored.iter().map(|(_, id)| *id),
+            &[],
+            |id| *id,
+        );
+        assert_eq!(tabs, [9, 11, 5, 1, 3, 4]);
+        assert_eq!(
+            workspace_selection(&restored, Some(Path::new("b.md")), Some(11)),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn recent_files_merge_once_in_reverse_open_order_and_skip_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.md");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let alias = dir.path().join("sub").join("..").join("a.md");
+        let b = dir.path().join("b.md");
+        let keys = HashSet::from([file_key(&a), file_key(&b)]);
+        let old = vec![alias, "older.md".into()];
+        let merged = merge_recent_files(vec![a.clone(), b.clone()], &keys, &old);
+        assert_eq!(merged, [b, a, PathBuf::from("older.md")]);
+        let many = (0..50).map(|i| PathBuf::from(i.to_string())).collect();
+        assert_eq!(
+            merge_recent_files(many, &keys, &old).len(),
+            MAX_RECENT_PATHS
+        );
+    }
+
+    #[test]
+    fn unnamed_tabs_keep_their_relative_positions_when_named_files_are_missing() {
+        let mut tabs = [7, 8, 6, 5, 1, 3];
+        let files = [Some(1), None, Some(3)];
+        let slots = [(1, 6), (1, 7), (2, 8), (3, 5)];
+        order_workspace_tabs(&mut tabs, files.into_iter(), &slots, |id| *id);
+        assert_eq!(tabs, [1, 6, 7, 8, 3, 5]);
     }
 }

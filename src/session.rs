@@ -30,6 +30,10 @@ pub struct RecoveryDoc {
     pub content: String,
     pub saved_sha256: Option<String>,
     pub dirty: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initial_welcome: bool,
     #[serde(default)]
     pub line_ending_crlf: bool,
     /// Source view uses UTF-8 offsets. For legacy visual journals this held the rich position.
@@ -77,7 +81,7 @@ impl RecoveryJournal {
     fn merge_drafts(&mut self, drafts: Vec<RecoveryDoc>) -> Result<(), String> {
         let original_len = self.docs.len();
         let mut replaced = Vec::new();
-        for draft in drafts {
+        for mut draft in drafts {
             let slot = draft.path.as_deref().and_then(|path| {
                 self.docs[..original_len].iter().position(|existing| {
                     !existing.dirty
@@ -88,6 +92,7 @@ impl RecoveryJournal {
                 })
             });
             if let Some(index) = slot {
+                draft.pinned |= self.docs[index].pinned;
                 replaced.push((index, std::mem::replace(&mut self.docs[index], draft)));
             } else {
                 self.docs.push(draft);
@@ -1155,9 +1160,43 @@ mod tests {
             .docs
             .remove(0);
         assert!(doc.dirty);
+        assert!(!doc.pinned && !doc.initial_welcome);
         assert_eq!(doc.cursor_byte, 3);
         assert_eq!(doc.cursor_prose, None);
         assert!(doc.draft_assets.is_empty());
+    }
+
+    #[test]
+    fn pinned_state_and_welcome_identity_survive_session_restore_and_draft_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        let mut main = RecoveryJournal {
+            generation: 1,
+            docs: vec![
+                RecoveryDoc {
+                    path: Some(path.clone()),
+                    pinned: true,
+                    ..Default::default()
+                },
+                RecoveryDoc {
+                    initial_welcome: true,
+                    content: "Welcome".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        main.merge_drafts(vec![RecoveryDoc {
+            path: Some(path),
+            content: "draft".into(),
+            dirty: true,
+            ..Default::default()
+        }])
+        .unwrap();
+        assert!(main.docs[0].pinned && main.docs[0].dirty);
+        let writer = OrderedSessionWriter::new(dir.path().to_owned());
+        writer.write_if_newer(main.clone()).unwrap();
+        assert_eq!(load_recovery_journal(dir.path()).unwrap(), Some(main));
     }
 
     #[test]

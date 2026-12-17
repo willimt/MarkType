@@ -1,7 +1,8 @@
 //! Find editable image destinations without serializing unrelated Markdown.
 
+use super::super::markdown_spans::{label_end, unescaped};
 use crate::export::raw_html::{HtmlNode, parse_html_fragment};
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 use std::path::{Component, Path};
 
@@ -95,58 +96,41 @@ impl Picture {
     }
 }
 
-fn closing_bracket(text: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    let mut escaped = false;
-    for (i, ch) in text.char_indices().skip(2) {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '[' {
-            depth += 1;
-        } else if ch == ']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
 fn markdown_picture(
     source: &str,
     range: Range<usize>,
+    end: usize,
     kind: LinkType,
     url: &str,
     title: &str,
 ) -> Option<Picture> {
-    let text = source.get(range.clone())?;
-    if !text.starts_with("![") {
-        return None;
-    }
-    let end = closing_bracket(text)?;
-    let caption = crate::image_size::split_alt_size(&text[2..end])
-        .0
-        .to_owned();
+    let alt = source.get(range.start..end)?.strip_prefix("![")?;
+    let caption = crate::image_size::split_alt_size(alt).0.to_owned();
+    let tail = source.get(end + 1..range.end)?;
     let (span, syntax) = if kind == LinkType::Inline {
-        let inside = text[end + 1..]
+        let inside = tail
             .strip_prefix('(')?
             .strip_suffix(')')?
-            .trim_start();
+            .trim_ascii_start();
         let start = range.end - 1 - inside.len();
-        let len = if let Some(rest) = inside.strip_prefix('<') {
-            rest.find('>')? + 2
+        let len = if inside.starts_with('<') {
+            unescaped(inside, '>')? + 1
         } else {
-            inside.find(char::is_whitespace).unwrap_or(inside.len())
+            inside
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(inside.len())
         };
         (start..start + len, Syntax::Destination)
     } else {
-        (
-            range.start + end + 1..range.end,
-            Syntax::Reference(title.to_owned()),
-        )
+        // pulldown-cmark can leave the empty reference label outside the
+        // event span for ![caption][]. Consume exactly those two brackets.
+        let stop = match kind {
+            LinkType::Collapsed if source.get(end + 1..)?.starts_with("[]") => end + 3,
+            LinkType::Shortcut if tail.is_empty() => range.end,
+            LinkType::Reference if tail.starts_with('[') && tail.ends_with(']') => range.end,
+            _ => return None,
+        };
+        (end + 1..stop, Syntax::Reference(title.to_owned()))
     };
     Some(Picture {
         url: url.to_owned(),
@@ -158,7 +142,12 @@ fn markdown_picture(
 
 // Skip quoted text in other attributes, comments and raw text elements. The
 // HTML parser supplies decoded values while the scanner preserves source spans.
-fn html_pictures(html: &str, offset: usize, skip: &mut Option<String>, out: &mut Vec<Picture>) {
+fn html_pictures(
+    html: &str,
+    offset: usize,
+    skip: &mut Option<String>,
+    out: &mut Vec<Option<Picture>>,
+) {
     use std::sync::LazyLock;
     static ATTR: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?i)\s+([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#).unwrap()
@@ -231,12 +220,12 @@ fn html_pictures(html: &str, offset: usize, skip: &mut Option<String>, out: &mut
             continue;
         };
         let start = offset + at;
-        out.push(Picture {
+        out.push(Some(Picture {
             url: url.to_owned(),
             caption: image.attr("alt").unwrap_or_default().to_owned(),
             span: start + value.start()..start + value.end(),
             syntax: Syntax::Html,
-        });
+        }));
     }
 }
 
@@ -252,6 +241,8 @@ pub(super) fn collect(source: &str) -> Option<Vec<Picture>> {
     let mut events = Parser::new_ext(source, options)
         .into_offset_iter()
         .peekable();
+    let mut images = Vec::new();
+    let mut child_end = 0;
     while let Some((event, mut range)) = events.next() {
         match event {
             Event::Start(Tag::Image {
@@ -259,10 +250,26 @@ pub(super) fn collect(source: &str) -> Option<Vec<Picture>> {
                 dest_url,
                 title,
                 ..
-            }) if skip.is_none() => {
-                budget = budget.checked_sub(dest_url.len() + title.len())?;
-                if let Some(item) = markdown_picture(source, range, link_type, &dest_url, &title) {
-                    out.push(item);
+            }) => {
+                // Reserve the row now so nested images retain their source
+                // order. Only the closing event gives us the full caption.
+                let pending = if skip.is_none() {
+                    budget = budget.checked_sub(dest_url.len() + title.len())?;
+                    let index = out.len();
+                    out.push(None);
+                    Some((index, link_type, dest_url, title))
+                } else {
+                    None
+                };
+                images.push(pending);
+                // With no children, the caption ends immediately after "![".
+                range.end = range.start + 2;
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((index, kind, url, title)) = images.pop()?
+                    && let Some(end) = label_end(source, child_end)
+                {
+                    out[index] = markdown_picture(source, range.clone(), end, kind, &url, &title);
                 }
             }
             Event::Html(_) | Event::InlineHtml(_) => {
@@ -277,11 +284,12 @@ pub(super) fn collect(source: &str) -> Option<Vec<Picture>> {
             }
             _ => {}
         }
+        child_end = range.end;
         if out.len() > MAX_PICTURES {
             return None;
         }
     }
-    Some(out)
+    Some(out.into_iter().flatten().collect())
 }
 
 /// Apply replacements in one pass, rejecting overlapping or stale ranges.
@@ -377,6 +385,56 @@ mod tests {
         assert!(changed.contains("[![链接](<x(2).png>)](assets/c(d).png)"));
         assert!(changed.contains("![缩写](<n.png> \"原图\") [文字][id]"));
         assert!(changed.ends_with("[id]: shared.png \"原图\"\r\n"));
+    }
+
+    #[test]
+    fn image_labels_keep_code_brackets_and_trailing_caption_text() {
+        let source = concat!(
+            "![示例 \x60]\x60 及后文][id] [文字][id]\r\n\r\n",
+            r#"![left \] [nested] **right**](<a\>b.png> "title ](a.png)")"#,
+            "\r\n\r\n[id]: a.png \"原图\"\r\n",
+        );
+        let pictures = collect(source).unwrap();
+        assert_eq!(pictures.len(), 2);
+        assert_eq!(pictures[0].caption, "示例 \x60]\x60 及后文");
+        assert_eq!(pictures[1].caption, r"left \] [nested] **right**");
+        let (updated, _) = replace(
+            source,
+            &pictures,
+            &[(0, "new.png".into()), (1, "b.png".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            updated,
+            source
+                .replacen("[id]", "(<new.png> \"原图\")", 1)
+                .replace(r"<a\>b.png>", "b.png")
+        );
+    }
+
+    #[test]
+    fn image_replacements_consume_only_the_selected_reference_suffix() {
+        let source = "![a][] ![a] ![a][b] ![](a.png)\n\n[a]: a.png\n[b]: b.png";
+        let pictures = collect(source).unwrap();
+        let changes = [0, 1, 2, 3].map(|i| (i, format!("{i}.png")));
+        let (updated, _) = replace(source, &pictures, &changes).unwrap();
+        assert_eq!(
+            updated,
+            "![a](<0.png>) ![a](<1.png>) ![a](<2.png>) ![](3.png)\n\n[a]: a.png\n[b]: b.png"
+        );
+    }
+
+    #[test]
+    fn nested_images_keep_their_rows_and_the_outer_caption() {
+        let source = "![outer ![inner][]](outer.png) ![next\r\n  ](next.png)\n\n[inner]: inner.png";
+        let pictures = collect(source).unwrap();
+        assert_eq!(
+            pictures.iter().map(|p| p.url.as_str()).collect::<Vec<_>>(),
+            ["outer.png", "inner.png", "next.png"]
+        );
+        assert_eq!(pictures[0].caption, "outer ![inner][]");
+        let (updated, _) = replace(source, &pictures, &[(0, "new.png".into())]).unwrap();
+        assert_eq!(updated, source.replace("outer.png", "new.png"));
     }
 
     #[test]

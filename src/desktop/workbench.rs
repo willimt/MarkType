@@ -249,8 +249,10 @@ mod image_drop;
 mod image_properties;
 mod image_tools;
 mod knowledge;
+mod markdown_spans;
 mod publish;
 mod revisions;
+mod tab_drag;
 mod tabs;
 mod toolbox;
 mod writing;
@@ -399,7 +401,7 @@ pub(crate) enum OverlayKind {
     FileMenu,
     TabListMenu,
     TabContextMenu {
-        tab_idx: usize,
+        tab_id: usize,
         anchor: Point<Pixels>,
     },
     EditorContextMenu(Point<Pixels>),
@@ -478,6 +480,7 @@ pub struct Workbench {
     toc_resize_hover: bool,
     toc_collapsed: HashSet<usize>,
     folder_root: Option<PathBuf>,
+    workspace_drafts: Vec<workspace::DraftLayout>,
     folder_entries: Vec<FolderEntry>,
     folder_scan: Option<std::sync::Arc<()>>,
     pending_open: Option<std::sync::Arc<Instant>>,
@@ -709,6 +712,7 @@ impl Workbench {
             toc_resize_hover: false,
             toc_collapsed: HashSet::new(),
             folder_root: None,
+            workspace_drafts: Vec::new(),
             folder_entries: Vec::new(),
             folder_scan: None,
             pending_open: None,
@@ -821,6 +825,11 @@ impl Workbench {
                 }
                 wb.push_tab_with_content(args, window, cx);
                 if let Some(tab) = wb.tabs.last_mut() {
+                    tab.is_initial_welcome =
+                        rdoc.initial_welcome && tab.path.is_none() && !rdoc.dirty;
+                    if rdoc.pinned {
+                        wb.tools.pinned.insert(tab.id);
+                    }
                     if tab.recovered
                         && let Some(recovery) = &mut wb.recovery
                     {
@@ -840,7 +849,8 @@ impl Workbench {
                 restored_dirty |= rdoc.dirty;
             }
             wb.active_tab = active;
-            wb.tab_scroll.scroll_to_item(active);
+            // A second window's recovered drafts may include pinned tabs.
+            wb.place_pinned_tabs_first();
         }
 
         if !initial_paths.is_empty() {
@@ -2115,6 +2125,8 @@ impl Workbench {
                     },
                     saved_sha256: tab.file.as_ref().map(|f| f.sha256_hex.clone()),
                     dirty,
+                    pinned: self.tools.pinned.contains(&tab.id),
+                    initial_welcome: tab.is_initial_welcome && !dirty,
                     line_ending_crlf: c.is_crlf(),
                     cursor_byte: c.editor.document.selection().head,
                     cursor_prose: c.uses_prose_canvas().then(|| c.prose.selection().head()),
@@ -3924,8 +3936,13 @@ impl Render for Workbench {
                     .get(idx + 1)
                     .is_some_and(|nt| nt.active || self.hovered_tab == Some(nt.id));
                 let tab_id = tab.id;
-                let title = tab.label.clone();
+                let title = gpui_kit::SharedString::from(tab.label.clone());
                 let pinned = self.tools.pinned.contains(&tab.id);
+                let group_size = if pinned {
+                    self.tools.pinned.len()
+                } else {
+                    tab_count.saturating_sub(self.tools.pinned.len())
+                };
                 let tooltip = tab.tooltip.clone();
 
                 let mut tab_pill = div()
@@ -3994,18 +4011,24 @@ impl Render for Workbench {
                             cx.notify();
                         }
                     }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |wb, _, window, cx| {
-                            cx.stop_propagation();
+                    // GPUI consumes the click when a drag starts. Pressing a background
+                    // tab to move it must not switch the document or reset the outline.
+                    .on_click(cx.listener(move |wb, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(idx) = wb.tab_index(tab_id) {
                             wb.switch_to_tab(idx, window, cx);
-                        }),
-                    )
+                        }
+                    }))
+                    .when(group_size > 1, |pill| {
+                        tab_drag::draggable(pill, tab_id, title.clone(), ui_sz, pal, cx)
+                    })
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |wb, _, window, cx| {
                             cx.stop_propagation();
-                            wb.close_tab_request(idx, window, cx);
+                            if let Some(i) = wb.tab_index(tab_id) {
+                                wb.close_tab_request(i, window, cx);
+                            }
                         }),
                     )
                     .on_mouse_down(
@@ -4013,7 +4036,7 @@ impl Render for Workbench {
                         cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             wb.overlay = OverlayKind::TabContextMenu {
-                                tab_idx: idx,
+                                tab_id,
                                 anchor: ev.position,
                             };
                             cx.notify();
@@ -4078,7 +4101,9 @@ impl Render for Workbench {
                             MouseButton::Left,
                             cx.listener(move |wb, _, window, cx| {
                                 cx.stop_propagation();
-                                wb.close_tab_request(idx, window, cx);
+                                if let Some(i) = wb.tab_index(tab_id) {
+                                    wb.close_tab_request(i, window, cx);
+                                }
                             }),
                         )
                         .child(div().size(px(6.0)).rounded_full().bg(rgb(pal.accent)))
@@ -4095,7 +4120,9 @@ impl Render for Workbench {
                         .tooltip(tr(lang, "tabs.close_tab"))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |wb, _, window, cx| {
-                            wb.close_tab_request(idx, window, cx);
+                            if let Some(i) = wb.tab_index(tab_id) {
+                                wb.close_tab_request(i, window, cx);
+                            }
                         }))
                         .child(icon("close").with_size(px(11.0)))
                         .into_any_element()
@@ -4141,6 +4168,7 @@ impl Render for Workbench {
                         .h_full()
                         .overflow_x_scroll()
                         .track_scroll(&self.tab_scroll)
+                        .on_drop(cx.listener(Self::drop_tab))
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
                             cx.stop_propagation();
@@ -4189,7 +4217,7 @@ impl Render for Workbench {
                 .child(div().flex_1().min_w(px(16.0)).h_full())
                 .into_any_element()
         } else {
-            let cur_idx = self.active_tab;
+            let tab_id = self.tabs[self.active_tab].id;
             let active_title =
                 active_tab_ref.map_or_else(|| "MarkType".into(), |t| t.title.clone());
             let active_path_disp = active_tab_ref
@@ -4224,7 +4252,7 @@ impl Render for Workbench {
                             cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 wb.overlay = OverlayKind::TabContextMenu {
-                                    tab_idx: cur_idx,
+                                    tab_id,
                                     anchor: ev.position,
                                 };
                                 cx.notify();
@@ -6160,7 +6188,8 @@ impl Render for Workbench {
                     .width(260.0)
                     .track_scroll(&self.tab_menu_scroll)
                     .max_height((vp_h - 56.0).max(80.0));
-                for (idx, summary) in open_tabs.iter().enumerate() {
+                for summary in &open_tabs {
+                    let tab_id = summary.id;
                     let ent = cx.entity();
                     let label = if summary.dirty {
                         format!("{}  •", summary.label)
@@ -6173,7 +6202,9 @@ impl Render for Workbench {
                             .on_click(move |w, cx| {
                                 ent.update(cx, |wb, cx| {
                                     wb.overlay = OverlayKind::None;
-                                    wb.switch_to_tab(idx, w, cx);
+                                    if let Some(idx) = wb.tab_index(tab_id) {
+                                        wb.switch_to_tab(idx, w, cx);
+                                    }
                                 });
                             }),
                     );
@@ -6193,152 +6224,18 @@ impl Render for Workbench {
                     cx,
                 ))
             }
-            OverlayKind::TabContextMenu { tab_idx, anchor } => {
-                let vp = window.viewport_size();
-                let left = f32::from(anchor.x).clamp(12.0, (f32::from(vp.width) - 236.0).max(12.0));
-                let top = f32::from(anchor.y).clamp(38.0, (f32::from(vp.height) - 395.0).max(38.0));
-                let has_path = self
-                    .tabs
-                    .get(tab_idx)
-                    .and_then(|t| t.path.as_ref())
-                    .is_some();
-                let has_others = self.tabs.len() > 1;
-                let has_right = tab_idx + 1 < self.tabs.len();
-
-                let mut menu = self.tab_tools_menu(tab_idx, pal, cx).item(
-                    UiMenuRow::new("tc-save", tr(lang, "menu.save_doc"), pal).on_click({
-                        let ent = cx.entity();
-                        move |w, cx| {
-                            ent.update(cx, |wb, cx| {
-                                wb.overlay = OverlayKind::None;
-                                wb.save_tab_at(tab_idx, false, w, cx);
-                            });
-                        }
-                    }),
-                );
-
-                if has_path {
-                    menu = menu
-                        .item(
-                            UiMenuRow::new("tc-copy", tr(lang, "tabs.copy_path"), pal).on_click({
-                                let ent = cx.entity();
-                                move |_, cx| {
-                                    ent.update(cx, |wb, cx| {
-                                        wb.overlay = OverlayKind::None;
-                                        if let Some(p) =
-                                            wb.tabs.get(tab_idx).and_then(|t| t.path.as_deref())
-                                        {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                display_path(p),
-                                            ));
-                                            let msg = if wb.prefs.language.is_english() {
-                                                "Copied file path"
-                                            } else {
-                                                "已复制文件路径"
-                                            };
-                                            wb.show_toast(FeedbackTone::Success, msg, cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                        )
-                        .item(
-                            UiMenuRow::new("tc-reveal", tr(lang, "tabs.show_in_folder"), pal)
-                                .on_click({
-                                    let ent = cx.entity();
-                                    move |_, cx| {
-                                        ent.update(cx, |wb, cx| {
-                                            wb.overlay = OverlayKind::None;
-                                            if let Some(p) = wb
-                                                .tabs
-                                                .get(tab_idx)
-                                                .and_then(|t| t.path.as_ref())
-                                                .cloned()
-                                            {
-                                                cx.reveal_path(&system_open_path(&p));
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        )
-                        .item(
-                            UiMenuRow::new("tc-reload", tr(lang, "dialogs.reload_disk"), pal)
-                                .on_click({
-                                    let ent = cx.entity();
-                                    move |_, cx| {
-                                        ent.update(cx, |wb, cx| {
-                                            wb.overlay = OverlayKind::None;
-                                            wb.reload_tab_from_disk(tab_idx, cx);
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        );
-                }
-
-                menu = menu.separator().item(
-                    UiMenuRow::new("tc-close", tr(lang, "tabs.close_tab"), pal).on_click({
-                        let ent = cx.entity();
-                        move |w, cx| {
-                            ent.update(cx, |wb, cx| {
-                                wb.overlay = OverlayKind::None;
-                                wb.close_tab_request(tab_idx, w, cx);
-                            });
-                        }
-                    }),
-                );
-
-                if has_others {
-                    menu = menu.item(
-                        UiMenuRow::new("tc-close-other", tr(lang, "tabs.close_other_tabs"), pal)
-                            .on_click({
-                                let ent = cx.entity();
-                                move |w, cx| {
-                                    ent.update(cx, |wb, cx| {
-                                        wb.overlay = OverlayKind::None;
-                                        wb.close_other_tabs(tab_idx, w, cx);
-                                    });
-                                }
-                            }),
-                    );
-                }
-
-                if has_right {
-                    menu = menu.item(
-                        UiMenuRow::new("tc-close-right", tr(lang, "tabs.close_tabs_right"), pal)
-                            .on_click({
-                                let ent = cx.entity();
-                                move |w, cx| {
-                                    ent.update(cx, |wb, cx| {
-                                        wb.overlay = OverlayKind::None;
-                                        wb.close_tabs_right(tab_idx, w, cx);
-                                    });
-                                }
-                            }),
-                    );
-                }
-
-                menu = menu.item(
-                    UiMenuRow::new("tc-close-clean", tr(lang, "tabs.close_clean_tabs"), pal)
-                        .on_click({
-                            let ent = cx.entity();
-                            move |w, cx| {
-                                ent.update(cx, |wb, cx| {
-                                    wb.overlay = OverlayKind::None;
-                                    wb.close_clean_tabs(w, cx);
-                                });
-                            }
-                        }),
-                );
-
-                root.child(
-                    self.wrap_popup_menu(
+            OverlayKind::TabContextMenu { tab_id, anchor } => {
+                if let Some(menu) = self.tab_context_menu(tab_id, pal, cx) {
+                    let left = f32::from(anchor.x).clamp(12.0, (vp_w - 236.0).max(12.0));
+                    let top = f32::from(anchor.y).clamp(38.0, (vp_h - 395.0).max(38.0));
+                    root.child(self.wrap_popup_menu(
                         div().absolute().top(px(top)).left(px(left)).child(menu),
                         cx,
-                    ),
-                )
+                    ))
+                } else {
+                    self.overlay = OverlayKind::None;
+                    root
+                }
             }
             OverlayKind::Knowledge => root.child(self.render_knowledge(pal, window, cx)),
             OverlayKind::ImageTools => root.child(self.render_image_tools(pal, window, cx)),

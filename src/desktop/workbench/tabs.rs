@@ -36,15 +36,22 @@ impl Workbench {
             return;
         };
         let id = tab.id;
-        let active = self.tabs[self.active_tab].id;
         if !self.tools.pinned.remove(&id) {
             self.tools.pinned.insert(id);
         }
+        self.place_pinned_tabs_first();
+        self.dirty_since.get_or_insert_with(Instant::now);
+        self.close_tools(w, cx);
+    }
+
+    pub(super) fn place_pinned_tabs_first(&mut self) {
+        let Some(active) = self.tabs.get(self.active_tab).map(|t| t.id) else {
+            return;
+        };
         self.tabs
             .sort_by_key(|t| !self.tools.pinned.contains(&t.id));
         self.active_tab = self.tab_index(active).unwrap_or_default();
         self.tab_scroll.scroll_to_item(self.active_tab);
-        self.close_tools(w, cx);
     }
 
     pub(super) fn remember_closed_tab(&mut self, idx: usize, cx: &App) {
@@ -83,14 +90,14 @@ impl Workbench {
     }
 
     pub(super) fn reopen_closed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = self.tools.closed.pop() {
-            if let Some(idx) = self.tabs.iter().position(|tab| {
+        while let Some(t) = self.tools.closed.pop() {
+            // A file may already have been reopened from the sidebar or a workspace.
+            if self.tabs.iter().any(|tab| {
                 tab.path
                     .as_deref()
                     .is_some_and(|p| same_workspace_path(p, &t.path))
             }) {
-                self.switch_to_tab(idx, w, cx);
-                return;
+                continue;
             }
             if let Err(e) =
                 self.open_file_in_batch(&t.path, t.mode == ViewMode::Reading, true, w, cx)
@@ -123,27 +130,44 @@ impl Workbench {
         );
     }
 
-    pub(super) fn tab_tools_menu(&self, idx: usize, pal: Palette, cx: &Context<Self>) -> UiMenu {
+    pub(super) fn tab_context_menu(
+        &self,
+        id: usize,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> Option<UiMenu> {
+        let idx = self.tab_index(id)?;
+        let lang = self.prefs.language;
         let label = if self.is_pinned(idx) {
             self.tool_text("取消固定", "Unpin tab")
         } else {
             self.tool_text("固定标签", "Pin tab")
         };
-        let pin = cx.entity();
-        let reference = cx.entity();
-        let reopen = cx.entity();
-        UiMenu::new("tab-ctx-menu", pal)
-            .item(
-                UiMenuRow::new("tc-pin", label, pal)
-                    .on_click(move |w, c| pin.update(c, |wb, c| wb.toggle_pinned(idx, w, c))),
-            )
+        // A pending open can replace a tab between rendering the menu and clicking.
+        let action = |run: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+            let host = cx.entity();
+            move |w: &mut Window, c: &mut App| {
+                host.update(c, |wb, cx| {
+                    if !matches!(wb.overlay, OverlayKind::TabContextMenu {tab_id, ..} if tab_id == id) {
+                        return;
+                    }
+                    wb.overlay = OverlayKind::None;
+                    cx.notify();
+                    if let Some(index) = wb.tab_index(id) {
+                        run(wb, index, w, cx);
+                    }
+                });
+            }
+        };
+        let mut menu = UiMenu::new("tab-ctx-menu", pal)
+            .item(UiMenuRow::new("tc-pin", label, pal).on_click(action(Self::toggle_pinned)))
             .item(
                 UiMenuRow::new(
                     "tc-reference",
                     self.tool_text("在右侧对照", "Read on the right"),
                     pal,
                 )
-                .on_click(move |w, c| reference.update(c, |wb, c| wb.set_reference(idx, w, c))),
+                .on_click(action(Self::set_reference)),
             )
             .item(
                 UiMenuRow::new(
@@ -152,11 +176,66 @@ impl Workbench {
                     pal,
                 )
                 .shortcut(format_shortcut_display("ctrl-shift-t"))
-                .on_click(move |w, c| reopen.update(c, |wb, c| wb.run_tool(Tool::Reopen, w, c))),
+                .on_click(action(|wb, _, w, c| wb.run_tool(Tool::Reopen, w, c))),
             )
             .separator()
+            .item(
+                UiMenuRow::new("tc-save", tr(lang, "menu.save_doc"), pal)
+                    .on_click(action(|wb, i, w, c| wb.save_tab_at(i, false, w, c))),
+            );
+        if self.tabs[idx].path.is_some() {
+            menu = menu
+                .item(
+                    UiMenuRow::new("tc-copy", tr(lang, "tabs.copy_path"), pal).on_click(action(
+                        |wb, i, _, c| {
+                            if let Some(path) = &wb.tabs[i].path {
+                                c.write_to_clipboard(ClipboardItem::new_string(display_path(path)));
+                                let msg = wb.tool_text("已复制文件路径", "Copied file path");
+                                wb.show_toast(FeedbackTone::Success, msg, c);
+                            }
+                        },
+                    )),
+                )
+                .item(
+                    UiMenuRow::new("tc-reveal", tr(lang, "tabs.show_in_folder"), pal).on_click(
+                        action(|wb, i, _, c| {
+                            if let Some(path) = &wb.tabs[i].path {
+                                c.reveal_path(&system_open_path(path));
+                            }
+                        }),
+                    ),
+                )
+                .item(
+                    UiMenuRow::new("tc-reload", tr(lang, "dialogs.reload_disk"), pal).on_click(
+                        action(|wb, i, _, c| {
+                            wb.reload_tab_from_disk(i, c);
+                        }),
+                    ),
+                );
+        }
+        menu = menu.separator().item(
+            UiMenuRow::new("tc-close", tr(lang, "tabs.close_tab"), pal)
+                .on_click(action(Self::close_tab_request)),
+        );
+        if self.tabs.len() > 1 {
+            menu = menu.item(
+                UiMenuRow::new("tc-close-other", tr(lang, "tabs.close_other_tabs"), pal)
+                    .on_click(action(Self::close_other_tabs)),
+            );
+        }
+        if idx + 1 < self.tabs.len() {
+            menu = menu.item(
+                UiMenuRow::new("tc-close-right", tr(lang, "tabs.close_tabs_right"), pal)
+                    .on_click(action(Self::close_tabs_right)),
+            );
+        }
+        Some(
+            menu.item(
+                UiMenuRow::new("tc-close-clean", tr(lang, "tabs.close_clean_tabs"), pal)
+                    .on_click(action(|wb, _, w, c| wb.close_clean_tabs(w, c))),
+            ),
+        )
     }
-
     pub(super) fn open_reference(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() < 2 {
             self.show_toast(
