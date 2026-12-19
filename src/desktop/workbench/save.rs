@@ -4,6 +4,18 @@
 use super::*;
 use std::collections::VecDeque;
 
+const AUTO_SAVE_IDLE: Duration = Duration::from_millis(800);
+const AUTO_SAVE_MAX_INTERVAL: Duration = Duration::from_secs(5);
+const AUTO_SAVE_HISTORY_INTERVAL: Duration = Duration::from_secs(60);
+
+fn auto_save_ready(first_dirty: Option<Instant>, last_edit: Option<Instant>, now: Instant) -> bool {
+    let (Some(first), Some(last)) = (first_dirty, last_edit) else {
+        return false;
+    };
+    now.duration_since(last) >= AUTO_SAVE_IDLE
+        || now.duration_since(first) >= AUTO_SAVE_MAX_INTERVAL
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AfterSave {
     Single,
@@ -48,6 +60,137 @@ impl SaveQueue {
 impl Workbench {
     pub(super) fn tab_index(&self, id: usize) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
+    }
+
+    pub(super) fn toggle_auto_save_pref(&mut self, cx: &mut Context<Self>) {
+        self.prefs.auto_save = !self.prefs.auto_save;
+        if self.prefs.auto_save {
+            let now = Instant::now();
+            self.auto_save_first_dirty = Some(now);
+            self.auto_save_last_edit = Some(now);
+        } else {
+            self.auto_save_first_dirty = None;
+            self.auto_save_last_edit = None;
+        }
+        self.persist_prefs();
+        let msg = if self.prefs.auto_save {
+            if self.prefs.language.is_english() {
+                "Auto-save on edit enabled"
+            } else {
+                "已开启修改后自动保存"
+            }
+        } else if self.prefs.language.is_english() {
+            "Auto-save on edit disabled"
+        } else {
+            "已关闭修改后自动保存"
+        };
+        self.show_toast(FeedbackTone::Info, msg, cx);
+        cx.notify();
+    }
+
+    pub(super) fn maybe_auto_save(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs.auto_save {
+            self.auto_save_first_dirty = None;
+            self.auto_save_last_edit = None;
+            return;
+        }
+        if self.preview
+            || self.force_quit_confirmed
+            || self.save_prompt_open
+            || self.knowledge.is_committing()
+        {
+            return;
+        }
+        let now = Instant::now();
+        if !auto_save_ready(self.auto_save_first_dirty, self.auto_save_last_edit, now) {
+            return;
+        }
+        let candidates: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tab)| {
+                (tab.path.is_some() && !tab.conflict && tab.is_dirty(cx)).then_some(idx)
+            })
+            .collect();
+        if candidates.is_empty() {
+            self.auto_save_first_dirty = None;
+            self.auto_save_last_edit = None;
+            return;
+        }
+        let mut deferred = false;
+        let mut changed = false;
+        for idx in candidates {
+            let busy = {
+                let writer = self.tabs[idx].writer.read(cx);
+                writer.prose.preedit().is_some()
+                    || writer.editor.marked_range().is_some()
+                    || writer.block_drag.is_some()
+            };
+            if busy {
+                deferred = true;
+                continue;
+            }
+            let Some(path) = self.tabs[idx].path.clone() else {
+                continue;
+            };
+            let raw = self.tabs[idx]
+                .writer
+                .update(cx, |v, _| v.snapshot_markdown());
+            let text = self.format_content_for_save(raw);
+            let history_due = self.tabs[idx]
+                .last_auto_history_at
+                .is_none_or(|t| now.duration_since(t) >= AUTO_SAVE_HISTORY_INTERVAL);
+            let prior = if !self.prefs.local_history || !history_due {
+                None
+            } else if self.tabs[idx].recovered {
+                read_markdown_file(&path).ok().map(|d| d.text)
+            } else if self.tabs[idx].saved.text != text {
+                Some(self.tabs[idx].saved.text.clone())
+            } else {
+                None
+            };
+            let result = crate::storage::save_named_document(
+                &path,
+                &text,
+                self.tabs[idx].file.as_ref(),
+                &self.draft_images_dir(),
+                &self.tabs[idx].writer.read(cx).draft_assets,
+            );
+            match result {
+                Ok(snapshot) => {
+                    self.tabs[idx].mark_saved(snapshot, text, cx);
+                    self.dirty_since = Some(Instant::now());
+                    if let Some(original) = prior {
+                        self.tabs[idx].last_auto_history_at = Some(now);
+                        self.archive_original(&path, &original, cx);
+                    }
+                    changed = true;
+                }
+                Err(StorageError::ExternalConflict(_)) => {
+                    self.tabs[idx].conflict = true;
+                    let msg = if self.prefs.language.is_english() {
+                        "Auto-save paused: file changed on disk, press Ctrl+S to resolve"
+                    } else {
+                        "自动保存已暂停：文件已在外部被修改，请按 Ctrl+S 解决冲突"
+                    };
+                    self.show_toast(FeedbackTone::Warning, msg, cx);
+                    changed = true;
+                }
+                Err(err) => {
+                    let target = self.tabs[idx].document_identity(cx);
+                    self.show_toast(FeedbackTone::Error, format!("{target} · {err}"), cx);
+                    changed = true;
+                }
+            }
+        }
+        if !deferred {
+            self.auto_save_first_dirty = None;
+            self.auto_save_last_edit = None;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     pub(super) fn save_tab_at(
@@ -398,5 +541,38 @@ mod tests {
             SaveStep::Failed(5, _)
         ));
         assert_eq!(queue.remaining, [7]);
+    }
+
+    #[test]
+    fn auto_save_waits_for_idle_or_max_interval() {
+        let t0 = Instant::now();
+        assert!(!auto_save_ready(None, None, t0));
+        assert!(!auto_save_ready(
+            Some(t0),
+            None,
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!auto_save_ready(
+            Some(t0),
+            Some(t0),
+            t0 + Duration::from_millis(799)
+        ));
+        assert!(auto_save_ready(
+            Some(t0),
+            Some(t0),
+            t0 + Duration::from_millis(800)
+        ));
+        // Continuous typing never hits idle, yet still flushes at max interval.
+        let recent = t0 + Duration::from_millis(4900);
+        assert!(!auto_save_ready(
+            Some(t0),
+            Some(recent),
+            t0 + Duration::from_millis(4999)
+        ));
+        assert!(auto_save_ready(
+            Some(t0),
+            Some(recent),
+            t0 + Duration::from_secs(5)
+        ));
     }
 }

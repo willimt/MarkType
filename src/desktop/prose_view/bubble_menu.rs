@@ -4,7 +4,7 @@ use super::inline::parse_hex_rgb;
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
 use crate::desktop::theme::Palette;
-use crate::desktop::theme::{RADIUS_LG, RADIUS_MD, RADIUS_SM};
+use crate::desktop::theme::{RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL};
 use crate::desktop::writer::{Changed, Writer};
 use gpui_kit::{
     assets::IconName,
@@ -100,7 +100,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                 .rounded(px(RADIUS_LG))
                 .bg(rgb(bp.paper))
                 .border_1()
-                .border_color(rgb(bp.edge()))
+                .border_color(p.floating_border())
                 .shadow_md()
                 .flex()
                 .items_center()
@@ -310,10 +310,10 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
             .when(flip_color_up, |d| d.mb(px(6.)))
             .when(!flip_color_up, |d| d.mt(px(6.)))
             .p(px(10.))
-            .rounded(px(RADIUS_LG))
+            .rounded(px(RADIUS_XL))
             .bg(rgb(bp.paper))
             .border_1()
-            .border_color(rgb(bp.edge()))
+            .border_color(p.floating_border())
             .shadow_lg()
             .flex()
             .flex_col()
@@ -431,7 +431,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     .gap(px(1.))
                     .bg(rgb(bp.paper))
                     .border_1()
-                    .border_color(rgb(bp.edge()))
+                    .border_color(p.floating_border())
                     .rounded(px(RADIUS_LG))
                     .shadow_md()
                     .child(
@@ -742,7 +742,10 @@ pub(in crate::desktop) fn render_prose_link_popover(
             .rounded(px(RADIUS_LG))
             .bg(rgb(bp.paper))
             .border_1()
-            .border_color(rgb(bp.edge()))
+            .border_color(Palette::hsla_alpha(
+                bp.border,
+                if bp.dark { 0.86 } else { 0.78 },
+            ))
             .shadow_lg()
             .flex()
             .items_center()

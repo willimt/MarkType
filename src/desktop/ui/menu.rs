@@ -58,7 +58,7 @@ impl UiMenu {
             div()
                 .h(px(1.0))
                 .my(px(4.0))
-                .bg(Palette::hsla(fp.border))
+                .bg(Palette::hsla_alpha(fp.border, 0.52))
                 .into_any_element(),
         );
         self
@@ -75,7 +75,7 @@ impl RenderOnce for UiMenu {
             .rounded(px(RADIUS_XL))
             .bg(Palette::hsla(fp.paper))
             .border_1()
-            .border_color(Palette::hsla_alpha(fp.border, 0.85))
+            .border_color(self.palette.floating_border())
             .shadow_lg()
             .p(px(6.0))
             .flex()

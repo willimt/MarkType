@@ -165,6 +165,16 @@ impl Palette {
         }
     }
 
+    #[inline]
+    pub fn hairline_border(self) -> Hsla {
+        Palette::hsla_alpha(self.border, if self.dark { 0.78 } else { 0.68 })
+    }
+
+    #[inline]
+    pub fn floating_border(self) -> Hsla {
+        Palette::hsla_alpha(self.floating().border, if self.dark { 0.86 } else { 0.78 })
+    }
+
     pub fn on_accent(self) -> u32 {
         if self.dark { self.paper } else { 0xffffff }
     }
@@ -382,21 +392,21 @@ impl Palette {
             t.font_family = ui_font;
             t.mono_font_family = mono_font;
             t.mono_font_size = px(ui_scale.clamp(12.0, 14.5));
-            t.radius = px(8.);
-            t.radius_lg = px(16.);
+            t.radius = px(RADIUS_MD);
+            t.radius_lg = px(RADIUS_XL);
             t.focus_ring = false;
             let c = &mut t.colors;
             c.background = rgb(self.paper).into();
             c.foreground = rgb(self.ink).into();
             c.border = rgb(self.border).into();
-            c.input = rgb(self.border).into();
+            c.input = self.hairline_border();
             c.window_border = rgb(self.border).into();
             c.muted = rgb(self.surface).into();
             c.muted_foreground = rgb(self.muted).into();
             c.accent = rgb(self.hover).into();
             c.accent_foreground = rgb(self.ink).into();
             c.caret = rgb(self.accent).into();
-            c.ring = rgb(self.accent).into();
+            c.ring = self.accent_soft_alpha(if self.dark { 0.68 } else { 0.52 });
             c.selection = self.selection_bg();
             c.drag_border = rgb(self.accent).into();
             c.drop_target = self.accent_soft_alpha(if self.dark { 0.16 } else { 0.10 });
@@ -418,7 +428,7 @@ impl Palette {
             c.popover = rgb(floating.paper).into();
             c.popover_foreground = rgb(floating.ink).into();
             c.overlay = Hsla {
-                a: if self.dark { 0.48 } else { 0.16 },
+                a: if self.dark { 0.42 } else { 0.15 },
                 ..rgb(0x000000).into()
             };
 

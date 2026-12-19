@@ -3,7 +3,7 @@
 
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
-use crate::desktop::theme::{Palette, THEME_FAMILIES};
+use crate::desktop::theme::{Palette, RADIUS_LG, RADIUS_MD, RADIUS_XL, THEME_FAMILIES};
 use crate::desktop::ui::{
     BoolCb, ButtonScale, ButtonTone, FeedbackTone, StringCb, UiButton, UiCb, UiInlineNotice, UiKbd,
     UiSegmented, UiStepper, UiSwitch, UiTextField, ui_icon,
@@ -246,10 +246,10 @@ pub(crate) fn render_settings_dialog(
         .h_full()
         .flex_shrink_0()
         .bg(rgb(base.rail()))
-        .rounded_tl(px(13.0))
-        .rounded_bl(px(13.0))
+        .rounded_tl(px(RADIUS_XL - 1.0))
+        .rounded_bl(px(RADIUS_XL - 1.0))
         .border_r_1()
-        .border_color(rgb(fp.edge()))
+        .border_color(Palette::hsla_alpha(fp.border, 0.55))
         .px(px(10.0))
         .py(px(14.0))
         .flex()
@@ -295,7 +295,7 @@ pub(crate) fn render_settings_dialog(
                 .h(px(36.0))
                 .w_full()
                 .px(px(10.0))
-                .rounded(px(7.0))
+                .rounded(px(RADIUS_MD))
                 .bg(row_bg)
                 .text_color(rgb(if selected { base.ink } else { base.muted }))
                 .cursor_pointer()
@@ -362,11 +362,15 @@ pub(crate) fn render_settings_dialog(
         .flex()
         .flex_col();
 
+    let setting_group =
+        |id: &'static str, title: Option<SharedString>| setting_group_box(id, title, fp);
+
     match active_tab {
         SettingsTab::General => {
             let u_zh = on_update_prefs.clone();
             let u_en = on_update_prefs.clone();
             let u_ro = on_update_prefs.clone();
+            let u_autosave = on_update_prefs.clone();
             let u_eol1 = on_update_prefs.clone();
             let u_eol2 = on_update_prefs.clone();
             let u_eol3 = on_update_prefs.clone();
@@ -401,6 +405,16 @@ pub(crate) fn render_settings_dialog(
                         "set-grp-files-saving",
                         Some(tr(lang, "settings.sec_files_saving").into()),
                     )
+                    .child(setting_row(
+                        tr(lang, "settings.auto_save"),
+                        tr(lang, "settings.auto_save_desc"),
+                        fp,
+                        UiSwitch::new("set-auto-save", prefs.auto_save).on_toggle(
+                            move |v, w, cx| {
+                                u_autosave(Box::new(move |p| p.auto_save = v), w, cx);
+                            },
+                        ),
+                    ))
                     .child(setting_row(
                         tr(lang, "settings.external_readonly"),
                         tr(lang, "settings.external_readonly_desc"),
@@ -1710,8 +1724,8 @@ pub(crate) fn render_settings_dialog(
         .h(modal_h)
         .bg(rgb(fp.paper))
         .border_1()
-        .border_color(rgb(fp.edge()))
-        .rounded(px(14.0))
+        .border_color(base.floating_border())
+        .rounded(px(RADIUS_XL))
         .shadow_lg()
         .overflow_hidden()
         .flex()
@@ -1783,7 +1797,11 @@ fn setting_row(
 
 /// GPUI Kit [`GroupBox`] configured for Settings sections (outlined card with
 /// compact internal padding so [`setting_row`] dividers align cleanly).
-fn setting_group(id: impl Into<ElementId>, title: Option<SharedString>) -> GroupBox {
+fn setting_group_box(
+    id: impl Into<ElementId>,
+    title: Option<SharedString>,
+    fp: Palette,
+) -> GroupBox {
     let mut content = StyleRefinement::default();
     content.padding.left = Some(px(14.0).into());
     content.padding.right = Some(px(14.0).into());
@@ -1791,6 +1809,11 @@ fn setting_group(id: impl Into<ElementId>, title: Option<SharedString>) -> Group
     content.padding.bottom = Some(px(2.0).into());
     content.gap.width = Some(px(0.0).into());
     content.gap.height = Some(px(0.0).into());
+    content.border_color = Some(fp.hairline_border());
+    content.corner_radii.top_left = Some(px(RADIUS_LG).into());
+    content.corner_radii.top_right = Some(px(RADIUS_LG).into());
+    content.corner_radii.bottom_right = Some(px(RADIUS_LG).into());
+    content.corner_radii.bottom_left = Some(px(RADIUS_LG).into());
 
     let mut title_style = StyleRefinement::default();
     title_style.text.font_size = Some(px(13.0).into());
@@ -1838,16 +1861,16 @@ fn theme_swatch_grid(
                     .h(px(74.0))
                     .w(px(126.0))
                     .p(px(0.0))
-                    .rounded(px(10.0))
+                    .rounded(px(RADIUS_LG))
                     .overflow_hidden()
                     .accessibility_label(label.clone())
                     .bg(rgb(preview_pal.paper))
                     .text_color(rgb(preview_pal.ink))
                     .border(px(if selected { 2.0 } else { 1.0 }))
                     .border_color(if selected {
-                        rgb(preview_pal.accent)
+                        rgb(preview_pal.accent).into()
                     } else {
-                        rgb(preview_pal.edge())
+                        preview_pal.hairline_border()
                     })
                     .when(selected, |b| b.shadow_xs())
                     .cursor_pointer()
@@ -1865,8 +1888,8 @@ fn theme_swatch_grid(
                                     .w(px(28.0))
                                     .h_full()
                                     .bg(rgb(preview_pal.rail()))
-                                    .rounded_tl(px(if selected { 8.0 } else { 9.0 }))
-                                    .rounded_bl(px(if selected { 8.0 } else { 9.0 }))
+                                    .rounded_tl(px(if selected { 6.0 } else { 7.0 }))
+                                    .rounded_bl(px(if selected { 6.0 } else { 7.0 }))
                                     .border_r_1()
                                     .border_color(rgb(preview_pal.edge()))
                                     .px(px(6.0))
@@ -2366,10 +2389,10 @@ fn font_picker_row(props: FontPickerRowProps<'_>) -> impl IntoElement {
         let picker = div()
             .w_full()
             .mb(px(8.0))
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_LG))
             .bg(Palette::hsla(palette.paper))
             .border_1()
-            .border_color(Palette::hsla_alpha(palette.edge(), 0.70))
+            .border_color(palette.hairline_border())
             .px(px(10.0))
             .py(px(8.0))
             .flex()
@@ -2385,7 +2408,7 @@ fn font_picker_row(props: FontPickerRowProps<'_>) -> impl IntoElement {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(UiTextField::new(search_input)),
+                            .child(UiTextField::new(search_input).small().search()),
                     )
                     .child(
                         div()

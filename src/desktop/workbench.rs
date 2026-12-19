@@ -21,10 +21,10 @@ use crate::desktop::settings_view::{
     render_settings_dialog,
 };
 use crate::desktop::theme::{
-    CODE_FONT_CANDIDATES, PROSE_FONT_CANDIDATES, Palette, ProseFontPreset, THEME_FAMILIES,
-    UI_FONT_CANDIDATES, custom_themes_dir, font_is_installed, installed_fonts,
-    invalidate_custom_theme_cache, list_custom_themes, mix_rgb, resolve_code_font, resolve_palette,
-    resolve_prose_font, resolve_ui_font, suggested_fonts,
+    CODE_FONT_CANDIDATES, PROSE_FONT_CANDIDATES, Palette, ProseFontPreset, RADIUS_LG, RADIUS_MD,
+    RADIUS_XL, THEME_FAMILIES, UI_FONT_CANDIDATES, custom_themes_dir, font_is_installed,
+    installed_fonts, invalidate_custom_theme_cache, list_custom_themes, mix_rgb, resolve_code_font,
+    resolve_palette, resolve_prose_font, resolve_ui_font, suggested_fonts,
 };
 use crate::desktop::ui::{
     ButtonTone, FeedbackTone, UiButton, UiCb, UiDialog, UiInlineNotice, UiKbd, UiMenu, UiMenuRow,
@@ -314,6 +314,7 @@ pub(crate) struct TabState {
     pub conflict: bool,
     pub recovered: bool,
     pub is_initial_welcome: bool,
+    last_auto_history_at: Option<Instant>,
     pub writer: Entity<Writer>,
     _sub: Subscription,
 }
@@ -517,6 +518,7 @@ pub struct Workbench {
     ws_switcher_selected: usize,
     ws_switcher_scroll: ScrollHandle,
     zen_mode: bool,
+    zen_exit_hover: bool,
     toast: Option<(FeedbackTone, String, u64)>,
     toast_seq: u64,
     find: FindState,
@@ -526,6 +528,8 @@ pub struct Workbench {
     open_font_picker: Option<usize>,
     dirty_since: Option<Instant>,
     last_checkpoint_at: Instant,
+    auto_save_first_dirty: Option<Instant>,
+    auto_save_last_edit: Option<Instant>,
     recovery: Option<RecoveryCoordinator>,
     image_cache: RemoteImageCache,
     install_kind: InstallKind,
@@ -754,6 +758,7 @@ impl Workbench {
             ws_switcher_selected: 0,
             ws_switcher_scroll: ScrollHandle::new(),
             zen_mode: false,
+            zen_exit_hover: false,
             toast: None,
             toast_seq: 0,
             find: FindState::default(),
@@ -763,6 +768,8 @@ impl Workbench {
             open_font_picker: None,
             dirty_since: None,
             last_checkpoint_at: Instant::now(),
+            auto_save_first_dirty: None,
+            auto_save_last_edit: None,
             recovery,
             image_cache,
             install_kind,
@@ -967,6 +974,7 @@ impl Workbench {
                     };
                     entity.update(cx, |wb, cx| {
                         wb.observe_counts(false, cx);
+                        wb.maybe_auto_save(cx);
                         wb.maybe_flush_checkpoint(cx);
                     });
                     true
@@ -1316,10 +1324,19 @@ impl Workbench {
 
     pub(super) fn toggle_zen_mode(&mut self, cx: &mut Context<Self>) {
         self.zen_mode = !self.zen_mode;
+        self.zen_exit_hover = false;
         self.toc_hover = false;
         self.toc_narrow_open = false;
         self.sidebar_resizing = None;
         self.toc_resizing = None;
+        if self.zen_mode {
+            let msg = if self.prefs.language.is_english() {
+                "Zen Mode · Press F11 or hover top-right to exit"
+            } else {
+                "已进入专注模式 · 按 F11 或移至右上角退出"
+            };
+            self.show_toast(FeedbackTone::Info, msg, cx);
+        }
         cx.notify();
     }
 
@@ -1446,7 +1463,10 @@ impl Workbench {
             move |this, _, ev: &Changed, window, cx| match ev {
                 Changed::Text => {
                     this.writing.counts.changed(id);
-                    this.dirty_since.get_or_insert_with(Instant::now);
+                    let now = Instant::now();
+                    this.dirty_since.get_or_insert(now);
+                    this.auto_save_first_dirty.get_or_insert(now);
+                    this.auto_save_last_edit = Some(now);
                     // Navigation also emits Text. Reuse the existing search
                     // results unless the document, tab or canvas changed.
                     if this.find.open && this.matches_are_current(cx) {
@@ -1528,6 +1548,7 @@ impl Workbench {
             conflict: false,
             recovered,
             is_initial_welcome: false,
+            last_auto_history_at: None,
             writer,
             _sub: sub,
         });
@@ -2796,7 +2817,7 @@ impl Workbench {
         }
 
         let mut dlg = UiDialog::new("update-dlg", tr(lang, "update.dialog_title"), pal)
-            .width(540.0)
+            .width(560.0)
             .on_dismiss({
                 let ent = ent.clone();
                 move |_, cx| {
@@ -2808,12 +2829,20 @@ impl Workbench {
             })
             .child(header_card);
 
-        let notes_max_h = (vp_h - 330.0).clamp(110.0, 210.0);
+        let notes_max_h = (vp_h - 320.0).clamp(140.0, 280.0);
         let render_notes_box = |rel: &ReleaseInfo| {
-            let notes_text = if rel.notes.is_empty() {
-                tr(lang, "update.no_notes")
+            let content: AnyElement = if rel.notes.is_empty() {
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(19.5))
+                    .text_color(Palette::hsla(pal.muted))
+                    .child(tr(lang, "update.no_notes"))
+                    .into_any_element()
             } else {
-                rel.notes.clone()
+                crate::desktop::release_notes::render_release_notes_markdown(
+                    "upd-note", &rel.notes, pal,
+                )
+                .into_any_element()
             };
             let list = div()
                 .id("update-notes-scroll")
@@ -2821,16 +2850,13 @@ impl Workbench {
                 .max_h(px(notes_max_h))
                 .overflow_y_scroll()
                 .track_scroll(&self.update_scroll)
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(8.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(px(RADIUS_LG))
                 .bg(Palette::hsla(pal.surface))
                 .border_1()
-                .border_color(Palette::hsla_alpha(pal.border, 0.6))
-                .text_size(px(13.0))
-                .line_height(px(19.5))
-                .text_color(Palette::hsla(pal.ink))
-                .child(notes_text);
+                .border_color(pal.hairline_border())
+                .child(content);
 
             div()
                 .flex()
@@ -5251,12 +5277,12 @@ impl Render for Workbench {
                 |id: &'static str, label_str: &'static str, tab: knowledge::SidePanelTab| {
                     let active = dock_tab == tab;
                     let active_bg = if pal.dark { pal.hover } else { pal.paper };
-                    let active_border = Palette::hsla_alpha(pal.border, 0.7);
+                    let active_border = pal.hairline_border();
                     div()
                         .id(id)
                         .h(px(24.0))
                         .px(px(8.0))
-                        .rounded(px(5.5))
+                        .rounded(px(RADIUS_MD))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -5266,12 +5292,15 @@ impl Render for Workbench {
                             d.bg(rgb(active_bg))
                                 .border_1()
                                 .border_color(active_border)
+                                .shadow_xs()
                                 .text_color(rgb(pal.ink))
                                 .font_weight(FontWeight::MEDIUM)
                         })
                         .when(!active, |d| {
-                            d.text_color(rgb(pal.muted))
-                                .hover(move |s| s.text_color(rgb(pal.ink)))
+                            d.text_color(rgb(pal.muted)).hover(move |s| {
+                                s.bg(Palette::hsla_alpha(pal.hover, 0.7))
+                                    .text_color(rgb(pal.ink))
+                            })
                         })
                         .on_click(cx.listener(move |wb, _, w, cx| {
                             wb.set_side_panel_tab(tab, w, cx);
@@ -5282,12 +5311,11 @@ impl Render for Workbench {
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(7.0))
-                .bg(Palette::hsla_alpha(
-                    pal.ink,
-                    if pal.dark { 0.07 } else { 0.04 },
-                ))
+                .p(px(2.5))
+                .rounded(px(RADIUS_LG))
+                .bg(Palette::hsla(pal.surface))
+                .border_1()
+                .border_color(pal.hairline_border())
                 .child(dock_tab_btn(
                     "dock-tab-outline",
                     if english { "Outline" } else { "目录" },
@@ -5450,34 +5478,47 @@ impl Render for Workbench {
         }
         if zen {
             let fp = pal.floating();
-            let zen_lbl = format!(
-                "{} ({})",
-                tr(lang, "chrome.zen_exit"),
-                self.format_shortcut_hint("toggle_zen_mode")
-            );
+            let zen_lbl = tr(lang, "chrome.zen_exit");
+            let show_zen_exit = self.zen_exit_hover;
             editor_pane = editor_pane.child(
                 div()
                     .id("zen-exit-zone")
-                    .occlude()
                     .absolute()
-                    .top(px(12.0))
-                    .right(px(16.0))
-                    .child(
-                        Button::new("zen-exit-btn")
-                            .ghost()
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(px(999.0))
-                            .bg(Palette::hsla_alpha(fp.paper, 0.90))
-                            .border_1()
-                            .border_color(Palette::hsla_alpha(fp.border, 0.7))
-                            .shadow_sm()
-                            .text_color(Palette::hsla(fp.muted))
-                            .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.toggle_zen_mode(cx);
-                            }))
-                            .child(div().text_size(px(ui_sz - 0.5)).child(zen_lbl)),
-                    ),
+                    .top_0()
+                    .right_0()
+                    .w(px(220.0))
+                    .h(px(64.0))
+                    .pt(px(12.0))
+                    .pr(px(16.0))
+                    .flex()
+                    .justify_end()
+                    .items_start()
+                    .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                        if wb.zen_exit_hover != *hovered {
+                            wb.zen_exit_hover = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .when(show_zen_exit, |d| {
+                        d.child(
+                            div().occlude().child(
+                                Button::new("zen-exit-btn")
+                                    .ghost()
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(999.0))
+                                    .bg(Palette::hsla_alpha(fp.paper, 0.90))
+                                    .border_1()
+                                    .border_color(pal.floating_border())
+                                    .shadow_sm()
+                                    .text_color(Palette::hsla(fp.muted))
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.toggle_zen_mode(cx);
+                                    }))
+                                    .child(div().text_size(px(ui_sz - 0.5)).child(zen_lbl)),
+                            ),
+                        )
+                    }),
             );
         }
         if !zen && has_headings && !wide_toc_open {
@@ -5531,10 +5572,10 @@ impl Render for Workbench {
                     .child(
                         div()
                             .p(px(2.0))
-                            .rounded(px(8.0))
+                            .rounded(px(RADIUS_LG))
                             .bg(Palette::hsla_alpha(fp.paper, 0.92))
                             .border_1()
-                            .border_color(Palette::hsla_alpha(fp.border, 0.7))
+                            .border_color(pal.floating_border())
                             .shadow_sm()
                             .child(
                                 IconButton::new(
@@ -5564,10 +5605,10 @@ impl Render for Workbench {
                                 .id("toc-peek-card")
                                 .w(px(peek_w))
                                 .max_h(px(card_max_h))
-                                .rounded(px(12.0))
+                                .rounded(px(RADIUS_XL))
                                 .bg(rgb(fp.paper))
                                 .border_1()
-                                .border_color(Palette::hsla_alpha(fp.border, 0.9))
+                                .border_color(pal.floating_border())
                                 .shadow_lg()
                                 .flex()
                                 .flex_col()
@@ -7317,9 +7358,20 @@ impl Render for Workbench {
                                 let prev_lang = wb.prefs.language;
                                 let prev_multi = wb.prefs.multi_tab;
                                 let prev_toc_auto = wb.prefs.toc_auto_open;
+                                let prev_auto_save = wb.prefs.auto_save;
                                 let previous_destination = wb.prefs.image_destination;
                                 mutator(&mut wb.prefs);
                                 wb.prefs = wb.prefs.clone().clamped();
+                                if wb.prefs.auto_save != prev_auto_save {
+                                    if wb.prefs.auto_save {
+                                        let now = Instant::now();
+                                        wb.auto_save_first_dirty = Some(now);
+                                        wb.auto_save_last_edit = Some(now);
+                                    } else {
+                                        wb.auto_save_first_dirty = None;
+                                        wb.auto_save_last_edit = None;
+                                    }
+                                }
                                 crate::i18n::set_language(wb.prefs.language);
                                 if wb.prefs.language != prev_lang {
                                     wb.rebuild_localized_inputs(w, cx);

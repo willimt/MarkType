@@ -242,6 +242,8 @@ settings:
   language: "界面语言"
   language_desc: "切换菜单、设置与提示文本的显示语言"
   sec_files_saving: "文件与保存"
+  auto_save: "修改后自动保存"
+  auto_save_desc: "编辑已保存的本地文稿时，停顿片刻后自动写入磁盘"
   external_readonly: "外部打开文件默认只读预览"
   external_readonly_desc: "通过命令行或文件关联打开文档时优先进入防误触预览"
   line_ending: "新建/保存换行符"

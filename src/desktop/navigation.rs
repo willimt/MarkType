@@ -733,9 +733,10 @@ pub(crate) fn render_sidebar(
             let q = filter_text.trim().to_lowercase().replace('\\', "/");
             body = body.child(
                 div()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .child(UiTextField::new(filter_input).small()),
+                    .px(px(8.0))
+                    .pt(px(2.0))
+                    .pb(px(6.0))
+                    .child(UiTextField::new(filter_input).small().search().on_rail()),
             );
             if scanning {
                 body = body.child(div().px(px(10.)).text_color(rgb(palette.muted)).child(

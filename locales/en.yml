@@ -242,6 +242,8 @@ settings:
   language: "Language"
   language_desc: "Display language for menus, settings, and prompts"
   sec_files_saving: "Files & Saving"
+  auto_save: "Auto-save on edit"
+  auto_save_desc: "Automatically save changes to existing local files shortly after editing"
   external_readonly: "Open external files read-only by default"
   external_readonly_desc: "Prevent accidental edits when opening files via CLI or Explorer"
   line_ending: "Line ending on save"

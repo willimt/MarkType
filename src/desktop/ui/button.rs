@@ -121,7 +121,7 @@ impl RenderOnce for UiButton {
             ButtonTone::Secondary => btn
                 .outline()
                 .bg(Palette::hsla(pal.paper))
-                .border_color(Palette::hsla(pal.border))
+                .border_color(pal.hairline_border())
                 .when(!self.disabled, |b| b.text_color(Palette::hsla(pal.ink))),
             ButtonTone::Ghost => btn
                 .ghost()

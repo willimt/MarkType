@@ -457,7 +457,7 @@ impl Workbench {
     ) -> AnyElement {
         let en = self.prefs.language.is_english();
         let search_box: AnyElement = if let Some(input) = &self.knowledge.dock_search_input {
-            UiTextField::new(input).into_any_element()
+            UiTextField::new(input).small().search().into_any_element()
         } else {
             UiButton::new(
                 "dock-search-activate",

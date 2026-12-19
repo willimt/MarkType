@@ -478,7 +478,11 @@ impl Workbench {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(UiTextField::new(&panel.input)),
+                .child(if matches!(panel.page, Page::Search { .. }) {
+                    UiTextField::new(&panel.input).search()
+                } else {
+                    UiTextField::new(&panel.input)
+                }),
         );
         match panel.page {
             Page::Search { case, regex } => controls

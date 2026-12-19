@@ -158,7 +158,7 @@ impl RenderOnce for UiKbd {
             .border_color(if self.active {
                 self.palette.accent_soft_alpha(0.45)
             } else {
-                Palette::hsla(self.palette.border)
+                self.palette.hairline_border()
             })
             .text_size(px((ui_sz - 1.0).max(11.5)))
             .text_color(if self.active {
@@ -256,12 +256,11 @@ impl RenderOnce for UiStepper {
         };
 
         div()
-            .h(px(32.0))
-            .rounded(px(RADIUS_LG))
+            .h(px(30.0))
+            .rounded(px(RADIUS_MD))
             .bg(rgb(p.paper))
             .border_1()
-            .border_color(rgb(p.edge()))
-            .shadow_xs()
+            .border_color(p.hairline_border())
             .flex()
             .items_center()
             .overflow_hidden()
@@ -347,7 +346,7 @@ impl RenderOnce for UiSegmented {
             .rounded(px(RADIUS_LG))
             .bg(Palette::hsla(pal.surface))
             .border_1()
-            .border_color(Palette::hsla(pal.border))
+            .border_color(pal.hairline_border())
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -374,7 +373,10 @@ impl RenderOnce for UiSegmented {
                     .rounded(px(RADIUS_MD))
                     .bg(bg)
                     .when(item.active, |d| {
-                        d.shadow_sm().font_weight(FontWeight::MEDIUM)
+                        d.border_1()
+                            .border_color(pal.hairline_border())
+                            .shadow_xs()
+                            .font_weight(FontWeight::MEDIUM)
                     })
                     .text_size(px(ui_sz))
                     .text_color(fg)

@@ -291,6 +291,7 @@ pub struct Preferences {
     pub sidebar_width: f32,
     pub column_tier: ColumnTier,
     pub external_open_readonly: bool,
+    pub auto_save: bool,
     pub allow_remote_images: bool,
     pub image_destination: ImageDestination,
     pub upload_compress: bool,
@@ -348,6 +349,7 @@ impl Default for Preferences {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             column_tier: ColumnTier::Standard,
             external_open_readonly: true,
+            auto_save: false,
             allow_remote_images: false,
             image_destination: ImageDestination::Local,
             upload_compress: false,
@@ -1377,5 +1379,20 @@ mod tests {
         assert_eq!(crazy.window_x, None);
         assert_eq!(crazy.window_y, None);
         assert!((crazy.reference_ratio - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_save_defaults_false_and_round_trips() {
+        assert!(!Preferences::default().auto_save);
+        let legacy: Preferences = serde_json::from_str(r#"{"font_size":16}"#).unwrap();
+        assert!(!legacy.auto_save);
+
+        let enabled = Preferences {
+            auto_save: true,
+            ..Preferences::default()
+        };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let decoded: Preferences = serde_json::from_str(&json).unwrap();
+        assert!(decoded.auto_save);
     }
 }

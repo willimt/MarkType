@@ -371,6 +371,22 @@ impl Workbench {
                 }),
             ));
             let ent = cx.entity();
+            let auto_save_label = if self.prefs.auto_save {
+                self.tool_text("关闭修改后自动保存", "Disable Auto-Save on Edit")
+            } else {
+                self.tool_text("开启修改后自动保存", "Enable Auto-Save on Edit")
+            };
+            cmd_rows.push((
+                auto_save_label.into(),
+                String::new(),
+                Rc::new(move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.toggle_auto_save_pref(cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
             cmd_rows.push((
                 self.tool_text("切换专注模式（隐藏外框）", "Toggle Zen Mode")
                     .into(),
@@ -693,7 +709,7 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(UiTextField::new(&self.cmd_palette_input))
+                    .child(UiTextField::new(&self.cmd_palette_input).search())
                     .child(
                         div()
                             .text_size(px(11.5))

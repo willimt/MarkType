@@ -2,7 +2,7 @@
 
 use super::bubble_menu::floating_palette;
 use crate::desktop::assets::icon;
-use crate::desktop::theme::Palette;
+use crate::desktop::theme::{Palette, RADIUS_XL};
 use crate::desktop::writer::Writer;
 use gpui_kit::{component::Sizable, prelude::*, *};
 
@@ -163,9 +163,9 @@ pub(in crate::desktop) fn render_slash_table_picker(
         .p(px(11.))
         .bg(rgb(sp.paper))
         .border_1()
-        .border_color(rgb(sp.edge()))
-        .rounded(px(10.))
-        .shadow_md()
+        .border_color(p.floating_border())
+        .rounded(px(RADIUS_XL))
+        .shadow_lg()
         .flex()
         .flex_col()
         .gap(px(9.))

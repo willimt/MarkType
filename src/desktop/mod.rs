@@ -15,6 +15,7 @@ pub mod navigation;
 pub mod platform;
 pub mod prose_view;
 pub mod recovery;
+pub mod release_notes;
 mod s3;
 pub mod settings_view;
 pub mod theme;

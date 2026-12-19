@@ -670,7 +670,7 @@ impl Workbench {
                         "Type ;name or ；name then Tab. Supports {{date}}, {{time}}, {{title}}, {{filename}}, and {{cursor}}.",
                     )))
                     .when_some(state.snippet_filter.as_ref(), |dlg, filter| {
-                        dlg.child(UiTextField::new(filter))
+                        dlg.child(UiTextField::new(filter).small().search())
                     })
                     .child(list)
                     .child(UiTextField::new(&f.key))

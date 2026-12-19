@@ -7,6 +7,7 @@ use super::source_surface::{Surface, selection_rects};
 use super::{Changed, Writer, resolve_column_layout};
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
+use crate::desktop::theme::RADIUS_XL;
 use crate::mv_core::document::Selection;
 use crate::mv_core::markdown::Block;
 use gpui_kit::{
@@ -1455,12 +1456,12 @@ impl Render for Writer {
                 .top(top)
                 .opacity(slash_presence.progress)
                 .w(menu_w)
-                .p(px(5.))
+                .p(px(6.))
                 .bg(rgb(sp.paper))
                 .border_1()
-                .border_color(rgb(sp.edge()))
-                .rounded(px(9.))
-                .shadow_md();
+                .border_color(p.floating_border())
+                .rounded(px(RADIUS_XL))
+                .shadow_lg();
             let mut items = div()
                 .id("slash-choices")
                 .h(px(final_list_h))
@@ -1690,11 +1691,11 @@ impl Render for Writer {
                         .left(left)
                         .top(top)
                         .w(menu_w)
-                        .p(px(5.))
+                        .p(px(6.))
                         .bg(rgb(sp.paper))
                         .border_1()
-                        .border_color(rgb(sp.edge()))
-                        .rounded(px(9.))
+                        .border_color(p.floating_border())
+                        .rounded(px(RADIUS_XL))
                         .shadow_lg()
                         .child(wiki_list),
                 );

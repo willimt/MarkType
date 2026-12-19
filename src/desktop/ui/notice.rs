@@ -52,9 +52,15 @@ impl RenderOnce for UiInlineNotice {
             .px(px(12.0))
             .py(px(9.0))
             .rounded(px(RADIUS_LG))
-            .bg(Palette::hsla_alpha(color, 0.12))
+            .bg(Palette::hsla_alpha(
+                color,
+                if pal.dark { 0.14 } else { 0.08 },
+            ))
             .border_1()
-            .border_color(Palette::hsla_alpha(color, 0.35))
+            .border_color(Palette::hsla_alpha(
+                color,
+                if pal.dark { 0.32 } else { 0.24 },
+            ))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -98,7 +104,7 @@ impl RenderOnce for UiToast {
             .rounded(px(999.0))
             .bg(Palette::hsla(fp.paper))
             .border_1()
-            .border_color(Palette::hsla(fp.border))
+            .border_color(self.palette.floating_border())
             .shadow_md()
             .flex()
             .items_center()

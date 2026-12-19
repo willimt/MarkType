@@ -1,6 +1,6 @@
 //! Find & Replace over the current source or visual document.
 
-use crate::desktop::theme::Palette;
+use crate::desktop::theme::{Palette, RADIUS_XL};
 use crate::desktop::ui::{
     ButtonScale, ButtonTone, FeedbackTone, UiButton, UiCb, UiInlineNotice, UiTextField,
 };
@@ -101,11 +101,11 @@ pub(crate) fn render_find_bar(
         .occlude()
         .w_full()
         .max_w(px(620.0))
-        .p(px(8.0))
-        .rounded(px(12.0))
+        .p(px(9.0))
+        .rounded(px(RADIUS_XL))
         .bg(Palette::hsla(fp.paper))
         .border_1()
-        .border_color(Palette::hsla(fp.border))
+        .border_color(palette.floating_border())
         .shadow_lg()
         .flex()
         .flex_col()
@@ -138,7 +138,7 @@ pub(crate) fn render_find_bar(
                     div()
                         .min_w(px(140.0))
                         .flex_1()
-                        .child(UiTextField::new(query_input).small()),
+                        .child(UiTextField::new(query_input).small().search()),
                 )
                 .child(
                     div()

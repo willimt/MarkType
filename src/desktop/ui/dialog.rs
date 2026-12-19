@@ -73,7 +73,7 @@ impl RenderOnce for UiDialog {
             .rounded(px(RADIUS_XL))
             .bg(Palette::hsla(fp.paper))
             .border_1()
-            .border_color(Palette::hsla(fp.border))
+            .border_color(pal.floating_border())
             .shadow_lg()
             .p(px(24.0))
             .flex()
@@ -87,7 +87,7 @@ impl RenderOnce for UiDialog {
                     .flex_shrink_0()
                     .pb(px(12.0))
                     .border_b_1()
-                    .border_color(Palette::hsla_alpha(fp.border, 0.7))
+                    .border_color(Palette::hsla_alpha(fp.border, 0.52))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -140,7 +140,7 @@ impl RenderOnce for UiDialog {
                 .gap(px(8.0))
                 .pt(px(12.0))
                 .border_t_1()
-                .border_color(Palette::hsla_alpha(fp.border, 0.7));
+                .border_color(Palette::hsla_alpha(fp.border, 0.52));
             for f in self.footer {
                 row = row.child(f);
             }

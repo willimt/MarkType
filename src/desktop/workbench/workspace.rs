@@ -716,7 +716,7 @@ impl Workbench {
                     cx.notify();
                 });
             })
-            .child(UiTextField::new(&self.ws_switcher_input))
+            .child(UiTextField::new(&self.ws_switcher_input).search())
             .child(list_area);
 
         if self.folder_root.is_some() {
