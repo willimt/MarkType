@@ -57,9 +57,9 @@ pub(super) struct Catalog {
     root: Option<PathBuf>,
     documents: HashMap<PathBuf, PathBuf>,
     directories: HashSet<PathBuf>,
-    // None means there is more than one possible target. Never resolve those
-    // short names according to arbitrary filesystem traversal order.
-    names: HashMap<OsString, Option<PathBuf>>,
+    // Multiple documents can share a short name; track all candidates so an
+    // ambiguous Wiki link can offer a picker instead of picking arbitrarily.
+    names: HashMap<OsString, Vec<PathBuf>>,
 }
 
 impl Catalog {
@@ -112,10 +112,10 @@ impl Catalog {
         }
         if self.root.as_ref().is_some_and(|root| id.starts_with(root)) {
             for name in [id.file_stem(), id.file_name()].into_iter().flatten() {
-                self.names
-                    .entry(name.to_owned())
-                    .and_modify(|v| *v = None)
-                    .or_insert_with(|| Some(id.clone()));
+                let list = self.names.entry(name.to_owned()).or_default();
+                if !list.contains(&id) {
+                    list.push(id.clone());
+                }
             }
         }
         self.documents.insert(id, path.to_owned());
@@ -176,8 +176,11 @@ impl Catalog {
         }
         let relative = key(&relative);
         if relative.components().count() == 1 {
-            let name = self.names.get(relative.as_os_str())?.as_ref()?;
-            self.documents.get(name).map(PathBuf::as_path)
+            let list = self.names.get(relative.as_os_str())?;
+            let [single] = list.as_slice() else {
+                return None;
+            };
+            self.documents.get(single).map(PathBuf::as_path)
         } else {
             let root = key(self.root.as_deref()?);
             let path = key(&root.join(relative));
@@ -185,6 +188,38 @@ impl Catalog {
                 .then(|| self.at(&path, true))
                 .flatten()
         }
+    }
+
+    pub(super) fn ambiguous_candidates(
+        &self,
+        from: Option<&Path>,
+        url: &str,
+        wiki: bool,
+    ) -> Vec<PathBuf> {
+        let url = url.trim();
+        if !wiki || !local_target(url) || url.is_empty() || url.starts_with('.') {
+            return Vec::new();
+        }
+        if self.resolve(from, url, true).is_some() {
+            return Vec::new();
+        }
+        let (relative, _) = local_link_target(url);
+        let relative = key(&relative);
+        if relative.components().count() != 1 {
+            return Vec::new();
+        }
+        let Some(list) = self.names.get(relative.as_os_str()) else {
+            return Vec::new();
+        };
+        if list.len() <= 1 {
+            return Vec::new();
+        }
+        let mut out: Vec<PathBuf> = list
+            .iter()
+            .filter_map(|id| self.documents.get(id).cloned())
+            .collect();
+        out.sort();
+        out
     }
 }
 
@@ -478,6 +513,13 @@ mod tests {
             Some(Path::new("root/标题 #.md"))
         );
         assert!(resolve("root/other.md", "Memo").is_none());
+        assert_eq!(
+            catalog.ambiguous_candidates(Some(Path::new("root/other.md")), "Memo#FAQ", true),
+            vec![
+                PathBuf::from("root/a/Memo.md"),
+                PathBuf::from("root/b/Memo.md")
+            ]
+        );
         for url in [
             "https://example.org",
             "//server/a.md",

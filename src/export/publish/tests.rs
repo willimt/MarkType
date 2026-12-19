@@ -29,7 +29,8 @@ fn read_zip(path: &Path) -> (String, Vec<(String, Vec<u8>)>) {
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).unwrap();
         assert!(f.enclosed_name().is_some());
-        if f.name() == "document.md" {
+        if f.name().ends_with(".md") && !f.name().contains('/') {
+            assert!(md.is_empty());
             f.read_to_string(&mut md).unwrap();
         } else {
             let name = f.name().to_owned();
@@ -387,4 +388,58 @@ fn zip_handles_multiline_html_and_duplicate_basenames() {
         assert!(out.contains(&expected), "{out}");
     }
     assert!(out.contains("width='128'"));
+}
+
+#[test]
+fn workspace_folder_allows_sibling_assets_blocks_escape_and_uses_readable_bundle_names() {
+    let root = tempdir().unwrap();
+    let docs_dir = root.path().join("notes");
+    let assets_dir = root.path().join("assets");
+    fs::create_dir(&docs_dir).unwrap();
+    fs::create_dir(&assets_dir).unwrap();
+    fs::write(assets_dir.join("pic.svg"), A).unwrap();
+    fs::write(root.path().parent().unwrap().join("escape.svg"), B).unwrap();
+
+    let make_ok_doc = || {
+        let mut d = doc(
+            &docs_dir,
+            "# Chapter One\n\n![Diagram](../assets/pic.svg)\n",
+        );
+        d.path = Some(docs_dir.join("Chapter One!.md"));
+        d.folder = Some(root.path().to_owned());
+        d
+    };
+
+    let report = preflight(make_ok_doc(), false, true, &|| false).unwrap();
+    assert!(
+        report.issues.is_empty(),
+        "{:?}",
+        report.issues.iter().map(|i| &i.message).collect::<Vec<_>>()
+    );
+
+    let zip_path = root.path().join("out.zip");
+    let bundled = bundle(make_ok_doc(), &zip_path, false, true, &|| false).unwrap();
+    assert_eq!(bundled.images, 1);
+
+    let archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+    let names = (0..archive.len())
+        .map(|i| archive.name_for_index(i).unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(names.iter().any(|n| n == "chapter-one.md"), "{names:?}");
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("assets/pic-") && n.ends_with(".svg")),
+        "{names:?}"
+    );
+    let (md, files) = read_zip(&zip_path);
+    assert_eq!(files.len(), 1);
+    assert!(md.contains(&files[0].0), "{md}");
+
+    let mut bad_doc = doc(&docs_dir, "![Bad](../../escape.svg)\n");
+    bad_doc.path = Some(docs_dir.join("con.md"));
+    bad_doc.folder = Some(root.path().to_owned());
+    assert_eq!(bundle_markdown_name(bad_doc.path.as_deref()), "document.md");
+    let bad_report = preflight(bad_doc, false, true, &|| false).unwrap();
+    assert_eq!(bad_report.issues.len(), 1);
 }

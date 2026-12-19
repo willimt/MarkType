@@ -351,8 +351,11 @@ pub struct Writer {
     pub(in crate::desktop) scroll_anim: Option<ScrollAnim>,
     pub(in crate::desktop) heading_flash: Option<(usize, std::time::Instant)>,
     pub(in crate::desktop) folds: folding::SectionFolds,
+    saved_fold_keys: Vec<(u8, String, usize)>,
     preferred_x: Option<Pixels>,
     pub(in crate::desktop) slash: Option<usize>,
+    pub(in crate::desktop) wiki_targets: std::sync::Arc<Vec<(String, String)>>,
+    pub(in crate::desktop) wiki_suggest: Option<usize>,
     pub(in crate::desktop) table_picker: bool,
     pub(in crate::desktop) slash_table_dims: (usize, usize),
     slash_scroll: ScrollHandle,
@@ -631,8 +634,11 @@ impl Writer {
             scroll_anim: None,
             heading_flash: None,
             folds: Default::default(),
+            saved_fold_keys: Vec::new(),
             preferred_x: None,
             slash: None,
+            wiki_targets: std::sync::Arc::default(),
+            wiki_suggest: None,
             table_picker: false,
             slash_table_dims: (3, 3),
             slash_scroll: ScrollHandle::new(),
@@ -927,6 +933,7 @@ impl Writer {
         self.editor.cancel_composition();
         self.prose.cancel_preedit();
         self.slash = None;
+        self.wiki_suggest = None;
         self.slash_resume = false;
         if had_active {
             self.changed(window, cx);
@@ -1068,10 +1075,12 @@ impl Writer {
         self.preferred_x = None;
         if self.editor.marked_range().is_some() || self.prose.preedit().is_some() {
             self.slash = None;
+            self.wiki_suggest = None;
         }
         if self.slash.is_some() && self.slash_query().is_none() {
             self.slash = None;
         }
+        self.sync_wiki_suggest();
         window.notify_text_input_changed(&self.focus);
         cx.emit(Changed::Text);
         cx.notify();
@@ -1080,6 +1089,10 @@ impl Writer {
         let was_source = self.editor.source_mode();
         if !was_source && source {
             self.prose.cancel_preedit();
+            if !self.folds.is_empty() {
+                self.folds.refresh(self.prose.doc(), self.prose.revision());
+                self.saved_fold_keys = self.folds.snapshot_keys(self.prose.doc());
+            }
             self.sync_prose_to_editor();
             self.editor.reproject();
         }
@@ -1090,9 +1103,15 @@ impl Writer {
         self.editor.set_source_mode(source);
         if was_source != source {
             transfer_view_selection(&mut self.editor, &mut self.prose);
+            if !source && !self.saved_fold_keys.is_empty() {
+                let keys = std::mem::take(&mut self.saved_fold_keys);
+                self.folds
+                    .restore_keys(self.prose.doc(), self.prose.revision(), &keys);
+            }
         }
         self.read_only = read_only;
         self.slash = None;
+        self.wiki_suggest = None;
         self.image_resize = None;
         self.block_drag = None;
         self.hovered_block = None;
@@ -1363,6 +1382,24 @@ impl Writer {
         self.scroll.set_offset(point(px(0.), px(y)));
     }
 
+    pub fn scroll_progress(&self) -> f32 {
+        let max_y = f32::from(self.scroll.max_offset().y).abs();
+        if max_y <= 1.0 {
+            return 0.0;
+        }
+        (f32::from(-self.scroll.offset().y) / max_y).clamp(0.0, 1.0)
+    }
+
+    pub fn set_scroll_progress(&mut self, ratio: f32) {
+        let max_y = f32::from(self.scroll.max_offset().y).abs();
+        if max_y <= 1.0 {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            let target = -(ratio.clamp(0.0, 1.0) * max_y);
+            self.scroll.set_offset(point(px(0.), px(target)));
+        }
+    }
+
     pub fn clear_search_highlights(&mut self, cx: &mut Context<Self>) {
         if !self.search_highlights.is_empty() || self.active_search_match.is_some() {
             self.search_highlights = Default::default();
@@ -1456,10 +1493,12 @@ impl Writer {
         self.preferred_x = None;
         if self.editor.marked_range().is_some() || self.prose.preedit().is_some() {
             self.slash = None;
+            self.wiki_suggest = None;
         }
         if self.slash.is_some() && self.slash_query().is_none() {
             self.slash = None;
         }
+        self.sync_wiki_suggest();
         cx.emit(Changed::Text);
         cx.notify();
     }

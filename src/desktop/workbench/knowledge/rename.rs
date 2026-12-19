@@ -39,6 +39,19 @@ impl Change {
         Some((&self.before[edit.range.clone()], &edit.replacement))
     }
 
+    pub(super) fn all_examples(&self) -> Vec<(&str, &str)> {
+        self.edits
+            .iter()
+            .take(50)
+            .map(|edit| {
+                (
+                    self.before[edit.range.clone()].as_ref(),
+                    edit.replacement.as_str(),
+                )
+            })
+            .collect()
+    }
+
     fn remap_cursor(&self, byte: usize) -> usize {
         let mut offset = byte;
         for edit in &self.edits {
@@ -90,16 +103,8 @@ impl Plan {
     }
 }
 
-fn destination(old: &Path, name: &str, en: bool) -> Result<PathBuf, String> {
-    let invalid = || {
-        label(
-            en,
-            "Enter a valid filename without a folder path.",
-            "请输入有效的文件名，不要包含目录路径。",
-        )
-        .to_owned()
-    };
-    let base = name
+fn valid_segment(segment: &str) -> bool {
+    let base = segment
         .split('.')
         .next()
         .unwrap_or_default()
@@ -113,14 +118,26 @@ fn destination(old: &Path, name: &str, en: bool) -> Result<PathBuf, String> {
             n.len() == 1 && n.as_bytes()[0].is_ascii_digit() || matches!(n, "¹" | "²" | "³")
         })
     });
-    if reserved
-        || name.is_empty()
-        || name.trim() != name
-        || name.starts_with('.')
-        || name.ends_with('.')
-        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-        || name.contains(char::is_control)
-    {
+    !reserved
+        && !segment.is_empty()
+        && segment.trim() == segment
+        && !segment.starts_with('.')
+        && !segment.ends_with('.')
+        && !segment.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        && !segment.contains(char::is_control)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn destination(old: &Path, name: &str, en: bool) -> Result<PathBuf, String> {
+    let invalid = || {
+        label(
+            en,
+            "Enter a valid filename without a folder path.",
+            "请输入有效的文件名，不要包含目录路径。",
+        )
+        .to_owned()
+    };
+    if !valid_segment(name) {
         return Err(invalid());
     }
     let mut new = old.with_file_name(name);
@@ -151,6 +168,74 @@ fn destination(old: &Path, name: &str, en: bool) -> Result<PathBuf, String> {
     Ok(new)
 }
 
+fn destination_in_root(old: &Path, root: &Path, name: &str, en: bool) -> Result<PathBuf, String> {
+    let normalized = name.trim().replace('\\', "/");
+    if !normalized.contains('/') {
+        return destination(old, name, en);
+    }
+    let invalid = || {
+        label(
+            en,
+            "Enter a valid workspace-relative path (no .., leading slash, or reserved names).",
+            "请输入有效的相对路径（不要包含 ..、前导斜杠或系统保留名称）。",
+        )
+        .to_owned()
+    };
+    if normalized.starts_with('/') || normalized.ends_with('/') {
+        return Err(invalid());
+    }
+    let mut rel = PathBuf::new();
+    for part in normalized.split('/') {
+        if !valid_segment(part) {
+            return Err(invalid());
+        }
+        rel.push(part);
+    }
+    let mut new = root.join(rel);
+    if !links::markdown(&new) {
+        new = new.with_added_extension(old.extension().ok_or_else(invalid)?);
+    }
+    if new
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .encode_utf16()
+        .count()
+        > 255
+    {
+        return Err(invalid());
+    }
+    // Check every existing ancestor between root and target parent is a real dir (no symlink/file)
+    let rel_from_root = new.strip_prefix(root).map_err(|_| invalid())?;
+    let mut cur = root.to_path_buf();
+    if let Some(parent_rel) = rel_from_root.parent() {
+        for comp in parent_rel.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(invalid());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    if links::key(&new) == links::key(old)
+        || fs::symlink_metadata(&new).is_ok()
+        || new.try_exists().map_err(|e| e.to_string())?
+    {
+        return Err(label(
+            en,
+            "Choose a different path. The destination is already in use.",
+            "目标路径已被占用，请换一个名称。",
+        )
+        .to_owned());
+    }
+    Ok(new)
+}
+
 fn edits_for(
     text: &str,
     from: &Path,
@@ -166,6 +251,8 @@ fn edits_for(
     } else {
         from
     };
+    let moving_dir = links::key(from) == old
+        && plan.old.parent().map(links::key) != plan.new.parent().map(links::key);
     let ambiguous = || {
         label(
             plan.en,
@@ -190,13 +277,30 @@ fn edits_for(
             return Ok(());
         };
         if links::key(dest) != old {
-            // A new basename can shadow an unrelated Wiki shortcut. Changing
-            // the meaning of an otherwise untouched link is also a conflict.
+            // A new basename can shadow an unrelated Wiki shortcut, or moving a file
+            // across directories can change its own relative outgoing links.
             if after
                 .resolve(Some(from_after), link.url, link.wiki)
                 .map(links::key)
                 != Some(links::key(dest))
             {
+                if moving_dir {
+                    let replacement = links::replacement(&link, from_after, dest, dest, after)
+                        .ok_or_else(ambiguous)?;
+                    let range = link.path.ok_or_else(ambiguous)?;
+                    if range.is_empty() {
+                        return Err(ambiguous());
+                    }
+                    let start = range.start;
+                    let edit = Edit { range, replacement };
+                    if let Some(previous) = edits.get(&start)
+                        && previous != &edit
+                    {
+                        return Err(ambiguous());
+                    }
+                    edits.insert(start, edit);
+                    return Ok(());
+                }
                 return Err(ambiguous());
             }
             return Ok(());
@@ -280,7 +384,7 @@ pub(super) fn preview(
         .as_deref()
         .expect("rename requires a saved file");
     let old_key = links::key(source);
-    let new = destination(source, query, ws.en)?;
+    let new = destination_in_root(source, root, query, ws.en)?;
     if ws
         .open
         .iter()
@@ -304,7 +408,14 @@ pub(super) fn preview(
         .find(|e| !e.is_dir && links::key(&e.path) == old_key)
         .map(|e| e.path.clone())
         .ok_or_else(|| changed_open_file(ws.en, source))?;
-    let new = old.with_file_name(new.file_name().expect("checked filename"));
+    let rel_new = new
+        .strip_prefix(root)
+        .map_or_else(|_| new.clone(), |rel| root.join(rel));
+    let new = if rel_new.parent().map(links::key) == old.parent().map(links::key) {
+        old.with_file_name(rel_new.file_name().expect("checked filename"))
+    } else {
+        rel_new
+    };
     let mut plan = Plan {
         old,
         new,

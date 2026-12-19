@@ -29,6 +29,7 @@ pub(crate) struct OpenTabSummary {
     pub active: bool,
     pub dirty: bool,
     pub read_only: bool,
+    pub pinned: bool,
 }
 
 pub(crate) struct SidebarProps<'a> {
@@ -73,6 +74,8 @@ pub(crate) struct SidebarCallbacks {
     pub on_new_file: UiCb,
     pub on_open_entry: PathCb,
     pub on_toggle_subdir: PathCb,
+    pub on_remove_recent: PathCb,
+    pub on_clear_recent: UiCb,
 }
 
 struct FolderItem {
@@ -257,7 +260,7 @@ impl RenderOnce for FolderRow {
 pub(crate) fn render_sidebar(
     props: SidebarProps<'_>,
     callbacks: SidebarCallbacks,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let SidebarProps {
         lang,
         palette,
@@ -300,6 +303,8 @@ pub(crate) fn render_sidebar(
         on_new_file,
         on_open_entry,
         on_toggle_subdir,
+        on_remove_recent,
+        on_clear_recent,
     } = callbacks;
 
     let has_folder = folder_root.is_some();
@@ -588,6 +593,14 @@ pub(crate) fn render_sidebar(
                                                 .bg(Palette::hsla(palette.accent)),
                                         )
                                     })
+                                    .when(doc_tab.pinned, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(Palette::hsla(palette.accent))
+                                                .child(icon("pin").with_size(px(11.5))),
+                                        )
+                                    })
                                     .when(doc_tab.read_only, |d| {
                                         d.child(
                                             div()
@@ -863,63 +876,90 @@ pub(crate) fn render_sidebar(
     );
 
     // ── 3. Recent Files (`最近浏览 N`) ───────────────────────────────────────
+    let recent_empty = recent_paths.is_empty();
     body = body.child(
-        Button::new("sb-sec-recent")
-            .ghost()
-            .w_full()
-            .min_w_0()
-            .h(px(32.0))
-            .px(px(8.0))
-            .rounded(px(7.0))
-            .cursor_pointer()
-            .text_color(rgb(palette.muted))
-            .on_click(move |_, w, cx| on_toggle_recent(w, cx))
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
+                Button::new("sb-sec-recent")
+                    .ghost()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .text_color(rgb(palette.muted))
+                    .on_click(move |_, w, cx| on_toggle_recent(w, cx))
                     .child(
                         div()
-                            .min_w_0()
+                            .w_full()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                icon(if recent_expanded {
-                                    "chevron"
-                                } else {
-                                    "chevron-right"
-                                })
-                                .with_size(px(12.0)),
-                            )
+                            .justify_between()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(ui_font_size))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(soft_label))
-                                    .truncate()
-                                    .child(tr(lang, "sidebar.recent")),
-                            ),
-                    )
-                    .when(!recent_paths.is_empty(), |d| {
-                        d.child(
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        icon(if recent_expanded {
+                                            "chevron"
+                                        } else {
+                                            "chevron-right"
+                                        })
+                                        .with_size(px(12.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(ui_font_size))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(soft_label))
+                                            .truncate()
+                                            .child(tr(lang, "sidebar.recent")),
+                                    ),
+                            )
+                            .when(!recent_empty, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(Palette::hsla_alpha(
+                                            palette.ink,
+                                            if palette.dark { 0.08 } else { 0.05 },
+                                        ))
+                                        .text_size(px(ui_font_size - 1.5))
+                                        .text_color(rgb(palette.muted))
+                                        .child(format!("{}", recent_paths.len())),
+                                )
+                            }),
+                    ),
+            )
+            .when(!recent_empty, |d| {
+                d.child(
+                    Button::new("sb-recent-clear")
+                        .ghost()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .on_click(move |_, w, cx| {
+                            cx.stop_propagation();
+                            on_clear_recent(w, cx);
+                        })
+                        .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(Palette::hsla_alpha(
-                                    palette.ink,
-                                    if palette.dark { 0.08 } else { 0.05 },
-                                ))
                                 .text_size(px(ui_font_size - 1.5))
                                 .text_color(rgb(palette.muted))
-                                .child(format!("{}", recent_paths.len())),
-                        )
-                    }),
-            ),
+                                .child(if lang.is_english() { "Clear" } else { "清空" }),
+                        ),
+                )
+            }),
     );
 
     if recent_expanded {
@@ -935,38 +975,82 @@ pub(crate) fn render_sidebar(
         } else {
             for (idx, path) in recent_paths.iter().enumerate() {
                 let open_recent = on_open_entry.clone();
+                let remove_recent = on_remove_recent.clone();
                 let p_clone = path.clone();
+                let p_rm = path.clone();
                 let is_active = active_file.is_some_and(|p| p == path);
+                let selected_bg = palette.nav_selected_bg(true);
                 let label = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_owned)
                     .unwrap_or_else(|| display_path(path));
                 body = body.child(
-                    Button::new(("sb-recent-item", idx))
-                        .ghost()
+                    div()
+                        .id(("sb-recent-row", idx))
                         .w_full()
-                        .min_w_0()
-                        .h(px(30.0))
-                        .px(px(10.0))
                         .rounded(px(7.0))
-                        .when(is_active, |b| b.bg(rgb(palette.nav_selected_bg(true))))
-                        .tooltip(display_path(path))
-                        .cursor_pointer()
-                        .on_click(move |_, w, cx| open_recent(p_clone.clone(), w, cx))
+                        .when(is_active, |d| d.bg(rgb(selected_bg)))
+                        .hover(move |s| {
+                            s.bg(rgb(if is_active {
+                                selected_bg
+                            } else {
+                                palette.hover
+                            }))
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .pr(px(4.0))
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(ui_font_size))
-                                .text_color(Palette::hsla(if is_active {
-                                    palette.ink
+                            Button::new(("sb-recent-item", idx))
+                                .ghost()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(px(7.0))
+                                .tooltip(display_path(path))
+                                .cursor_pointer()
+                                .on_click(move |_, w, cx| open_recent(p_clone.clone(), w, cx))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(ui_font_size))
+                                        .text_color(Palette::hsla(if is_active {
+                                            palette.ink
+                                        } else {
+                                            palette.muted
+                                        }))
+                                        .child(div().truncate().child(label)),
+                                ),
+                        )
+                        .child(
+                            Button::new(("sb-recent-rm", idx))
+                                .ghost()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .p(px(0.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .tooltip(if lang.is_english() {
+                                    "Remove from recent"
                                 } else {
-                                    palette.muted
-                                }))
-                                .child(div().truncate().child(label)),
+                                    "从最近列表中移除"
+                                })
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    remove_recent(p_rm.clone(), w, cx);
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(rgb(palette.muted))
+                                        .child("×"),
+                                ),
                         ),
                 );
             }

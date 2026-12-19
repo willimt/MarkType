@@ -6,7 +6,131 @@ use super::*;
 use crate::export::publish::{
     self as tools, BundleReport, CheckReport, Document, MAX_CHAPTERS, MergedDocument,
 };
+use serde::{Deserialize, Serialize};
+use std::path::Component;
 use std::sync::{Arc, Weak};
+
+pub(super) const BOOK_MANIFEST_FILE: &str = ".marktype-book.json";
+const MAX_BOOK_MANIFEST_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BookManifest {
+    version: u32,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    download_remote_images: bool,
+    #[serde(default)]
+    chapters: Vec<String>,
+}
+
+fn serialize_book_manifest(
+    base_dir: &Path,
+    entries: &[Entry],
+    download_remote_images: bool,
+    title: String,
+) -> Result<(String, usize), String> {
+    let norm_base = normalize_workspace_path(base_dir);
+    let base_key = crate::preferences::workspace_path_key(&norm_base);
+    let base_comps = base_key.components().count();
+    let mut chapters = Vec::new();
+    let mut skipped = 0usize;
+    for entry in entries {
+        let Some(path) = entry.path.as_deref() else {
+            skipped += 1;
+            continue;
+        };
+        let norm_path = normalize_workspace_path(path);
+        let key = crate::preferences::workspace_path_key(&norm_path);
+        if !key.starts_with(&base_key) {
+            skipped += 1;
+            continue;
+        }
+        let rel = norm_path
+            .strip_prefix(&norm_base)
+            .map(|r| r.to_path_buf())
+            .unwrap_or_else(|_| norm_path.components().skip(base_comps).collect());
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        chapters.push(rel_str);
+    }
+    let manifest = BookManifest {
+        version: 1,
+        title,
+        download_remote_images,
+        chapters,
+    };
+    let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    Ok((json, skipped))
+}
+
+fn parse_book_manifest(
+    raw: &[u8],
+    base_dir: &Path,
+    english: bool,
+) -> Result<(BookManifest, Vec<PathBuf>, usize), String> {
+    if raw.len() > MAX_BOOK_MANIFEST_BYTES {
+        return Err(if english {
+            "Book manifest exceeds 512 KiB limit."
+        } else {
+            "书单文件超过 512 KiB 上限。"
+        }
+        .into());
+    }
+    let manifest: BookManifest = serde_json::from_slice(raw).map_err(|e| {
+        if english {
+            format!("Invalid book manifest: {e}")
+        } else {
+            format!("书单文件格式无效：{e}")
+        }
+    })?;
+    if manifest.version != 1 {
+        return Err(if english {
+            format!("Unsupported book manifest version: {}", manifest.version)
+        } else {
+            format!("不支持的书单版本：{}", manifest.version)
+        });
+    }
+    let base_key = crate::preferences::workspace_path_key(base_dir);
+    let mut paths = Vec::new();
+    let mut skipped = 0usize;
+    for raw_rel in &manifest.chapters {
+        let rel = raw_rel.trim().replace('\\', "/");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains(':')
+            || rel.chars().any(char::is_control)
+        {
+            skipped += 1;
+            continue;
+        }
+        let mut candidate = base_dir.to_path_buf();
+        let mut safe = true;
+        for comp in Path::new(&rel).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => candidate.push(seg),
+                _ => {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if !safe
+            || !crate::preferences::workspace_path_key(&candidate).starts_with(&base_key)
+            || !tools::is_markdown(&candidate)
+            || !std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file())
+        {
+            skipped += 1;
+            continue;
+        }
+        paths.push(candidate);
+    }
+    Ok((manifest, paths, skipped))
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -24,13 +148,21 @@ struct Entry {
     folder: Option<PathBuf>,
 }
 
+fn folder_containing(tab_path: Option<&Path>, folder_root: Option<&Path>) -> Option<PathBuf> {
+    let path = tab_path?;
+    let root = folder_root?;
+    let key = crate::preferences::workspace_path_key(path);
+    let root_key = crate::preferences::workspace_path_key(root);
+    key.starts_with(&root_key).then(|| root.to_path_buf())
+}
+
 impl Entry {
-    fn open(tab: &TabState) -> Self {
+    fn open(tab: &TabState, folder_root: Option<&Path>) -> Self {
         Self {
             title: tab.title.clone(),
             path: tab.path.clone(),
             tab: Some(tab.id),
-            folder: None,
+            folder: folder_containing(tab.path.as_deref(), folder_root),
         }
     }
 
@@ -288,7 +420,7 @@ impl Workbench {
         self.export.format = fmt;
         self.export.source_id = None;
         self.export.prepare_form();
-        self.export.typst_status = crate::export::typst::runner::detect_typst();
+        self.refresh_typst_status(cx);
         let english = self.prefs.language.is_english();
         let fm = if let Some(doc) = &self.publish.merged {
             let n = doc.chapters;
@@ -341,7 +473,9 @@ impl Workbench {
             let Some(tab) = self.tabs.get(self.active_tab) else {
                 return false;
             };
-            self.publish.entries.push(Entry::open(tab));
+            self.publish
+                .entries
+                .push(Entry::open(tab, self.folder_root.as_deref()));
         }
         self.overlay = OverlayKind::Publish;
         window.focus(&self.wb_focus, cx);
@@ -351,6 +485,39 @@ impl Workbench {
 
     pub(super) fn open_merge_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.begin_publish(Mode::Merge, window, cx);
+        if self.publish.entries.is_empty()
+            && let Some(root) = self.folder_root.clone()
+        {
+            let manifest_path = root.join(BOOK_MANIFEST_FILE);
+            if manifest_path.is_file() {
+                match self.load_book_manifest_from(&manifest_path, cx) {
+                    Ok((loaded, skipped)) if loaded > 0 => {
+                        let en = self.prefs.language.is_english();
+                        self.publish.note = Some(if skipped > 0 {
+                            if en {
+                                format!(
+                                    "Loaded {loaded} chapters from {BOOK_MANIFEST_FILE} ({skipped} skipped)."
+                                )
+                            } else {
+                                format!(
+                                    "已从 {BOOK_MANIFEST_FILE} 载入 {loaded} 篇章节（跳过 {skipped} 项）。"
+                                )
+                            }
+                        } else if en {
+                            format!("Loaded {loaded} chapters from {BOOK_MANIFEST_FILE}.")
+                        } else {
+                            format!("已从 {BOOK_MANIFEST_FILE} 载入 {loaded} 篇章节。")
+                        });
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.publish.error = Some(err);
+                        cx.notify();
+                    }
+                }
+            }
+        }
     }
     pub(super) fn open_preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.begin_publish(Mode::Preflight, window, cx) {
@@ -370,6 +537,7 @@ impl Workbench {
     }
 
     fn add_tabs(&mut self, cx: &mut Context<Self>) {
+        let folder_root = self.folder_root.as_deref();
         let entries = self
             .tabs
             .iter()
@@ -377,7 +545,7 @@ impl Workbench {
                 (!tab.is_initial_welcome || tab.is_dirty(cx))
                     && tab.path.as_deref().is_none_or(tools::is_markdown)
             })
-            .map(Entry::open)
+            .map(|tab| Entry::open(tab, folder_root))
             .collect();
         self.publish.add(entries, self.prefs.language.is_english());
         cx.notify();
@@ -584,6 +752,109 @@ impl Workbench {
         );
     }
 
+    pub(super) fn apply_preflight_fix(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.publish.job.is_some() {
+            return;
+        }
+        let Some(checked) = &self.publish.checked else {
+            return;
+        };
+        let online = checked.online;
+        let Some(issue) = checked.report.issues.get(index) else {
+            return;
+        };
+        let Some(fix) = issue.fix.clone() else {
+            return;
+        };
+        let start = issue.start;
+        let Some(entry) = self.publish.entries.first().cloned() else {
+            return;
+        };
+        match fix {
+            tools::QuickFix::FixHeadingLevel {
+                target_level: expected,
+            } => {
+                let Some(tab) = self.tabs.iter().find(|t| entry.matches(t)) else {
+                    return;
+                };
+                let writer = tab.writer.clone();
+                let source = writer.update(cx, |w, _| w.snapshot_markdown());
+                if start > source.len() || !source.is_char_boundary(start) {
+                    return;
+                }
+                let line_start = source[..start].rfind('\n').map_or(0, |p| p + 1);
+                let line_end = source[start..]
+                    .find('\n')
+                    .map_or(source.len(), |p| start + p);
+                let line = &source[line_start..line_end];
+                let indent = line
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                let hashes = line[indent..].bytes().take_while(|&b| b == b'#').count();
+                if hashes == 0 {
+                    return;
+                }
+                let replacement = "#".repeat(expected.clamp(1, 6) as usize);
+                let mut updated = String::with_capacity(source.len());
+                updated.push_str(&source[..line_start + indent]);
+                updated.push_str(&replacement);
+                updated.push_str(&source[line_start + indent + hashes..]);
+                writer.update(cx, |w, cx| {
+                    w.replace_source_all_with_baseline(&source, &updated, window, cx)
+                });
+            }
+            tools::QuickFix::RemoveEmptyHeading => {
+                let Some(tab) = self.tabs.iter().find(|t| entry.matches(t)) else {
+                    return;
+                };
+                let writer = tab.writer.clone();
+                let source = writer.update(cx, |w, _| w.snapshot_markdown());
+                if start > source.len() || !source.is_char_boundary(start) {
+                    return;
+                }
+                let line_start = source[..start].rfind('\n').map_or(0, |p| p + 1);
+                let line_end = source[start..]
+                    .find('\n')
+                    .map_or(source.len(), |p| start + p);
+                let (del_start, del_end) = if line_end < source.len() {
+                    (line_start, line_end + 1)
+                } else if line_start > 0 {
+                    let prev = if source[..line_start].ends_with("\r\n") {
+                        line_start - 2
+                    } else {
+                        line_start - 1
+                    };
+                    (prev, line_end)
+                } else {
+                    (line_start, line_end)
+                };
+                let mut updated = String::with_capacity(source.len());
+                updated.push_str(&source[..del_start]);
+                updated.push_str(&source[del_end..]);
+                writer.update(cx, |w, cx| {
+                    w.replace_source_all_with_baseline(&source, &updated, window, cx)
+                });
+            }
+            tools::QuickFix::CreateMissingNote { rel_path: rel } => {
+                if let Err(err) = self.create_missing_note_on_disk(
+                    &rel,
+                    entry.path.as_deref().and_then(Path::parent),
+                    cx,
+                ) {
+                    self.show_toast(FeedbackTone::Error, err, cx);
+                    return;
+                }
+            }
+        }
+        self.run_checks(online, window, cx);
+    }
+
     fn jump_to_issue(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(checked) = &self.publish.checked else {
             return;
@@ -622,6 +893,193 @@ impl Workbench {
             }
         });
         cx.notify();
+    }
+
+    pub(super) fn save_book_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let en = self.prefs.language.is_english();
+        if self.publish.entries.is_empty() {
+            return;
+        }
+        if let Some(root) = self.folder_root.clone() {
+            let dest = root.join(BOOK_MANIFEST_FILE);
+            let entries = self.publish.entries.clone();
+            let download = self.publish.download;
+            match serialize_book_manifest(&root, &entries, download, String::new()) {
+                Ok((json, skipped)) => {
+                    if let Err(err) = crate::storage::write_atomic_bytes(&dest, json.as_bytes()) {
+                        self.publish.error = Some(err.to_string());
+                    } else {
+                        self.publish.error = None;
+                        self.publish.note = Some(if skipped > 0 {
+                            if en {
+                                format!(
+                                    "Saved {BOOK_MANIFEST_FILE} ({skipped} unsaved or external tabs skipped)."
+                                )
+                            } else {
+                                format!(
+                                    "已保存 {BOOK_MANIFEST_FILE}（跳过 {skipped} 篇未保存或工作区外文稿）。"
+                                )
+                            }
+                        } else if en {
+                            format!("Saved {BOOK_MANIFEST_FILE}.")
+                        } else {
+                            format!("已保存 {BOOK_MANIFEST_FILE}。")
+                        });
+                    }
+                }
+                Err(err) => self.publish.error = Some(err),
+            }
+            cx.notify();
+            return;
+        }
+        let start = self
+            .publish
+            .entries
+            .iter()
+            .find_map(|e| e.path.as_deref().and_then(Path::parent))
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_user_dir);
+        let rx = cx.prompt_for_new_path(&start, Some(BOOK_MANIFEST_FILE));
+        let entries = self.publish.entries.clone();
+        let download = self.publish.download;
+        let ticket = self.publish.start();
+        cx.spawn_in(window, async move |this, cx| {
+            let pick = rx.await;
+            let _ = cx.update(|_, cx| {
+                let _ = this.update(cx, |wb, cx| {
+                    if !wb.current_publish(&ticket) {
+                        return;
+                    }
+                    wb.publish.job = None;
+                    let Ok(Ok(Some(dest))) = pick else {
+                        cx.notify();
+                        return;
+                    };
+                    let base = dest.parent().map(Path::to_path_buf).unwrap_or(start);
+                    match serialize_book_manifest(&base, &entries, download, String::new()) {
+                        Ok((json, skipped)) => {
+                            if let Err(err) =
+                                crate::storage::write_atomic_bytes(&dest, json.as_bytes())
+                            {
+                                wb.publish.error = Some(err.to_string());
+                            } else {
+                                wb.publish.error = None;
+                                wb.publish.note = Some(if skipped > 0 {
+                                    if en {
+                                        format!("Saved book manifest ({skipped} skipped).")
+                                    } else {
+                                        format!("已保存书单（跳过 {skipped} 项）。")
+                                    }
+                                } else if en {
+                                    "Saved book manifest.".into()
+                                } else {
+                                    "已保存书单。".into()
+                                });
+                            }
+                        }
+                        Err(err) => wb.publish.error = Some(err),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn load_book_manifest_from(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(usize, usize), String> {
+        let en = self.prefs.language.is_english();
+        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+        let base_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let (manifest, paths, skipped) = parse_book_manifest(&raw, base_dir, en)?;
+        let folder_root = self
+            .folder_root
+            .clone()
+            .or_else(|| Some(base_dir.to_path_buf()));
+        let mut rebuilt = Vec::new();
+        for p in paths {
+            if let Some(tab) = self.tabs.iter().find(|t| {
+                t.path
+                    .as_deref()
+                    .is_some_and(|tp| same_workspace_path(tp, &p))
+            }) {
+                rebuilt.push(Entry::open(tab, folder_root.as_deref()));
+            } else {
+                rebuilt.push(Entry::disk(p, folder_root.clone()));
+            }
+        }
+        let loaded = rebuilt.len();
+        self.publish.entries = rebuilt;
+        self.publish.download = manifest.download_remote_images;
+        self.publish.page = 0;
+        self.publish.error = None;
+        cx.notify();
+        Ok((loaded, skipped))
+    }
+
+    pub(super) fn pick_book_manifest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.publish.job.is_some() {
+            return;
+        }
+        let en = self.prefs.language.is_english();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                if en {
+                    "Load book manifest (.marktype-book.json)"
+                } else {
+                    "载入合集书单 (.marktype-book.json)"
+                }
+                .into(),
+            ),
+        });
+        let ticket = self.publish.start();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let pick = rx.await;
+            let _ = cx.update(|_, cx| {
+                let _ = this.update(cx, |wb, cx| {
+                    if !wb.current_publish(&ticket) {
+                        return;
+                    }
+                    wb.publish.job = None;
+                    let Ok(Ok(Some(paths))) = pick else {
+                        cx.notify();
+                        return;
+                    };
+                    let Some(path) = paths.into_iter().next() else {
+                        cx.notify();
+                        return;
+                    };
+                    match wb.load_book_manifest_from(&path, cx) {
+                        Ok((loaded, skipped)) => {
+                            wb.publish.note = Some(if skipped > 0 {
+                                if en {
+                                    format!("Loaded {loaded} chapters ({skipped} skipped).")
+                                } else {
+                                    format!("已载入 {loaded} 篇章节（跳过 {skipped} 项）。")
+                                }
+                            } else if en {
+                                format!("Loaded {loaded} chapters.")
+                            } else {
+                                format!("已载入 {loaded} 篇章节。")
+                            });
+                        }
+                        Err(err) => wb.publish.error = Some(err),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn save_bundle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -745,5 +1203,46 @@ mod tests {
             vec!["b.md", "a.md", "c.md"]
         );
         assert_eq!(tools.entries[1].folder.as_deref(), Some(Path::new(".")));
+    }
+
+    #[test]
+    fn book_manifest_round_trips_and_rejects_traversal_and_oversized_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let chapters_dir = dir.path().join("chapters");
+        std::fs::create_dir_all(&chapters_dir).unwrap();
+        let ch1 = dir.path().join("intro.md");
+        let ch2 = chapters_dir.join("part2.md");
+        std::fs::write(&ch1, "# Intro").unwrap();
+        std::fs::write(&ch2, "# Part 2").unwrap();
+        let entries = vec![
+            Entry::disk(ch1.clone(), Some(dir.path().to_path_buf())),
+            Entry {
+                title: "Untitled".into(),
+                path: None,
+                tab: Some(9),
+                folder: None,
+            },
+            Entry::disk(ch2.clone(), Some(dir.path().to_path_buf())),
+        ];
+        let (json, skipped) =
+            serialize_book_manifest(dir.path(), &entries, true, "My Book".into()).unwrap();
+        assert_eq!(skipped, 1);
+        assert!(json.contains("\"chapters/part2.md\""), "{json}");
+
+        let (manifest, parsed_paths, parse_skipped) =
+            parse_book_manifest(json.as_bytes(), dir.path(), true).unwrap();
+        assert!(manifest.download_remote_images);
+        assert_eq!(parse_skipped, 0);
+        assert_eq!(parsed_paths.len(), 2);
+
+        let traversal = br#"{"version":1,"chapters":["intro.md","../outside.md","missing.md"]}"#;
+        let (_, safe_paths, bad_skipped) =
+            parse_book_manifest(traversal, dir.path(), true).unwrap();
+        assert_eq!(safe_paths.len(), 1);
+        assert_eq!(bad_skipped, 2);
+
+        let big = vec![b' '; MAX_BOOK_MANIFEST_BYTES + 1];
+        assert!(parse_book_manifest(&big, dir.path(), true).is_err());
+        assert!(parse_book_manifest(br#"{"version":9}"#, dir.path(), true).is_err());
     }
 }

@@ -18,6 +18,7 @@ pub struct HtmlExportOptions<'a> {
     pub english: bool,
     pub base_dir: Option<&'a Path>,
     pub inline_local_images: bool,
+    pub show_toc: bool,
     pub highlight_code: Option<HighlightHook<'a>>,
     pub render_mermaid: Option<MermaidHook<'a>>,
 }
@@ -888,7 +889,7 @@ fn export_html(
         }
         body.push_str("</ol></section>\n");
     }
-    let toc_html = if toc.is_empty() {
+    let toc_html = if !opts.show_toc || toc.is_empty() {
         String::new()
     } else {
         let toc_heading = if opts.english {
@@ -1012,6 +1013,7 @@ mod tests {
                 title: "Test",
                 palette: ExportPalette::default(),
                 light_print: false,
+                show_toc: true,
                 english: false,
                 base_dir: None,
                 inline_local_images: false,
@@ -1100,6 +1102,7 @@ mod tests {
                 title: "Doc <1>",
                 palette: ExportPalette::default(),
                 light_print: false,
+                show_toc: true,
                 english: false,
                 base_dir: None,
                 inline_local_images: false,
@@ -1122,6 +1125,7 @@ mod tests {
                 title: "Safety",
                 palette: ExportPalette::default(),
                 light_print: false,
+                show_toc: true,
                 english: false,
                 base_dir: None,
                 inline_local_images: false,
@@ -1143,6 +1147,7 @@ mod tests {
                 title: "Math",
                 palette: ExportPalette::default(),
                 light_print: false,
+                show_toc: true,
                 english: false,
                 base_dir: None,
                 inline_local_images: false,
@@ -1173,6 +1178,7 @@ mod tests {
                 title: "Img",
                 palette: ExportPalette::default(),
                 light_print: false,
+                show_toc: true,
                 english: false,
                 base_dir: Some(&doc_dir),
                 inline_local_images: true,
@@ -1202,6 +1208,7 @@ mod tests {
                 english: true,
                 base_dir: None,
                 inline_local_images: false,
+                show_toc: true,
                 highlight_code: None,
                 render_mermaid: None,
             },
@@ -1222,6 +1229,7 @@ mod tests {
                 english: true,
                 base_dir: None,
                 inline_local_images: false,
+                show_toc: true,
                 highlight_code: None,
                 render_mermaid: None,
             },
@@ -1231,5 +1239,24 @@ mod tests {
                 r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,"#
             )
         );
+    }
+
+    #[test]
+    fn html_export_can_omit_toc_when_disabled() {
+        let html = export_to_html(
+            "# Heading\n\nBody text",
+            HtmlExportOptions {
+                title: "No TOC",
+                palette: ExportPalette::default(),
+                light_print: false,
+                english: true,
+                base_dir: None,
+                inline_local_images: false,
+                show_toc: false,
+                highlight_code: None,
+                render_mermaid: None,
+            },
+        );
+        assert!(!html.contains(r#"class="toc""#));
     }
 }

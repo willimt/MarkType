@@ -842,7 +842,7 @@ fn main() {
                 assert!(bytes.starts_with(b"%PDF-"), "Output is not a valid PDF");
                 assert!(bytes.len() > 2000);
             }
-            TypstAvailability::Missing => {
+            TypstAvailability::Missing | TypstAvailability::Checking => {
                 // Still verify .typ generation cleanly
                 let typ_path = dir.path().join("out.typ");
                 let res = run_typst_export(TypstExportRequest {

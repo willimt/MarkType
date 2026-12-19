@@ -15,7 +15,7 @@
 
 MarkType 是一款用 Rust 和 GPUI 构建的 Windows 原生 Markdown 编辑器。打开已有文件夹，沿用原来的目录结构写笔记、整理长文和编写技术文档。文稿保存在本地，图片按需上传。
 
-**[v0.6.1 更新](https://github.com/willimt/MarkType/releases/tag/v0.6.1)**　现在可以拖动标签调整顺序，整理其他标签时，当前文稿保持选中。右键固定的标签在重启后仍会保留。
+**[v0.7.0 更新](https://github.com/willimt/MarkType/releases/tag/v0.7.0)**　全面升级沉浸写作与界面细节（Zen 模式、`Ctrl+/` 快捷键速查、Windows 自绘标题栏控制按钮），新增 `[[` Wiki 补全、可停靠「目录 / 链接 / 搜索」侧栏、双栏对照实时同步、交互式图片裁剪、HTML 浏览器预览与 ZIP Deflate 打包，并支持 `.marktype-book.json` 合集书单与完整窗口布局持久化。
 
 **快速开始**　安装版可关联 `.md` 和 `.markdown` 文件。便携版解压后运行 `marktype.exe`。按 `Ctrl+O` 打开文稿，或按 `Ctrl+Shift+O` 打开整个文件夹。
 

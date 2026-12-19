@@ -1,5 +1,5 @@
 use crate::desktop::assets::icon;
-use crate::desktop::theme::{Palette, mix_rgb};
+use crate::desktop::theme::{Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, mix_rgb};
 use crate::desktop::ui::{BoolCb, UiCb};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -108,6 +108,7 @@ impl UiKbd {
 
 impl RenderOnce for UiKbd {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
         if self.keycap {
             let mut kbd = Kbd::label(self.text)
                 .outline()
@@ -116,12 +117,16 @@ impl RenderOnce for UiKbd {
                 .min_w(px(if self.compact { 20.0 } else { 23.0 }))
                 .px(px(if self.compact { 5.0 } else { 7.0 }))
                 .py(px(0.0))
-                .rounded(px(if self.compact { 4.5 } else { 5.5 }))
+                .rounded(px(if self.compact { RADIUS_SM } else { RADIUS_MD }))
                 .flex()
                 .items_center()
                 .justify_center()
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(if self.compact { 11.5 } else { 12.0 }))
+                .text_size(px(if self.compact {
+                    (ui_sz - 2.0).max(11.0)
+                } else {
+                    (ui_sz - 1.5).max(11.5)
+                }))
                 .whitespace_nowrap();
             if self.active {
                 let surface = mix_rgb(
@@ -142,7 +147,7 @@ impl RenderOnce for UiKbd {
             })
             .px(px(if self.compact { 4.5 } else { 6.0 }))
             .py(px(if self.compact { 1.0 } else { 2.0 }))
-            .rounded(px(4.0))
+            .rounded(px(RADIUS_SM))
             .bg(if self.active {
                 self.palette
                     .accent_soft_alpha(if self.palette.dark { 0.22 } else { 0.12 })
@@ -155,7 +160,7 @@ impl RenderOnce for UiKbd {
             } else {
                 Palette::hsla(self.palette.border)
             })
-            .text_size(px(12.5))
+            .text_size(px((ui_sz - 1.0).max(11.5)))
             .text_color(if self.active {
                 Palette::hsla(self.palette.accent)
             } else {
@@ -222,9 +227,10 @@ impl UiStepper {
 }
 
 impl RenderOnce for UiStepper {
-    fn render(self, _: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         let divider = Palette::hsla_alpha(p.edge(), 0.55);
+        let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
 
         let make_btn = |id: ElementId,
                         glyph: &'static str,
@@ -237,8 +243,8 @@ impl RenderOnce for UiStepper {
                 .w(px(28.0))
                 .h(px(28.0))
                 .p(px(0.0))
-                .when(is_left, |b| b.rounded_l(px(7.0)).rounded_r(px(0.0)))
-                .when(!is_left, |b| b.rounded_r(px(7.0)).rounded_l(px(0.0)))
+                .when(is_left, |b| b.rounded_l(px(RADIUS_MD)).rounded_r(px(0.0)))
+                .when(!is_left, |b| b.rounded_r(px(RADIUS_MD)).rounded_l(px(0.0)))
                 .disabled(!enabled)
                 .accessibility_label(label.clone())
                 .tooltip(label)
@@ -251,7 +257,7 @@ impl RenderOnce for UiStepper {
 
         div()
             .h(px(32.0))
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_LG))
             .bg(rgb(p.paper))
             .border_1()
             .border_color(rgb(p.edge()))
@@ -273,7 +279,7 @@ impl RenderOnce for UiStepper {
                     .min_w(px(54.0))
                     .px(px(6.0))
                     .text_center()
-                    .text_size(px(13.5))
+                    .text_size(px(ui_sz))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(p.ink))
                     .child(self.value_text),
@@ -328,8 +334,9 @@ impl UiSegmented {
 }
 
 impl RenderOnce for UiSegmented {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pal = self.palette;
+        let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
         let mut row = div()
             .id(self.id)
             .occlude()
@@ -337,7 +344,7 @@ impl RenderOnce for UiSegmented {
             .items_center()
             .gap(px(2.0))
             .p(px(2.5))
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_LG))
             .bg(Palette::hsla(pal.surface))
             .border_1()
             .border_color(Palette::hsla(pal.border))
@@ -358,20 +365,24 @@ impl RenderOnce for UiSegmented {
             } else {
                 Palette::hsla(pal.muted)
             };
+            let pressed_bg = Palette::hsla(pal.pressed());
             row = row.child(
                 div()
                     .id(("seg", idx))
                     .px(px(12.0))
                     .py(px(5.0))
-                    .rounded(px(7.0))
+                    .rounded(px(RADIUS_MD))
                     .bg(bg)
                     .when(item.active, |d| {
                         d.shadow_sm().font_weight(FontWeight::MEDIUM)
                     })
-                    .text_size(px(13.5))
+                    .text_size(px(ui_sz))
                     .text_color(fg)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(Palette::hsla(pal.hover)))
+                    .when(!item.active, |d| {
+                        d.hover(move |s| s.bg(Palette::hsla(pal.hover)))
+                            .active(move |s| s.bg(pressed_bg))
+                    })
                     .on_click(move |_, w, cx| cb(w, cx))
                     .child(item.label),
             );

@@ -13,9 +13,12 @@ use super::preview::compute_table_col_shares;
 use super::text_element::TextBlockElement;
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
+use crate::desktop::theme::{RADIUS_LG, RADIUS_SM};
+use crate::desktop::ui::ui_icon;
 use crate::desktop::writer::{Changed, Writer};
 use crate::rich_editor::model::Node;
 use gpui_kit::{
+    assets::IconName,
     component::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
@@ -66,7 +69,8 @@ pub(super) fn render_block_node(
                 2 => 1.44,
                 3 => 1.22,
                 4 => 1.08,
-                _ => 0.98,
+                5 => 1.02,
+                _ => 0.96,
             };
             let font_size = px(prose_size * scale);
             let line_height = font_size
@@ -78,10 +82,12 @@ pub(super) fn render_block_node(
                 };
             let weight = if level <= 2 {
                 FontWeight::BOLD
-            } else {
+            } else if level <= 5 {
                 FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
             };
-            let heading_color: Hsla = if level >= 5 {
+            let heading_color: Hsla = if level >= 6 {
                 rgb(p.muted).into()
             } else {
                 rgb(p.heading_ink()).into()
@@ -108,6 +114,9 @@ pub(super) fn render_block_node(
             };
             div()
                 .w_full()
+                .when(bctx.in_quote, |d| {
+                    d.mt(px(if level <= 3 { 10. } else { 6. }))
+                })
                 .mb(px(match level {
                     1 => 6.,
                     2 => 4.,
@@ -309,7 +318,7 @@ pub(super) fn render_block_node(
                 let c = node.child(i).clone();
                 let sz = c.node_size();
                 if i == 0
-                    && let Some((_, _, prefix_len)) = callout
+                    && let Some((_, _, prefix_len, _)) = callout
                 {
                     let first_start = cpos + 1;
                     let prefix_end = first_start + prefix_len;
@@ -334,31 +343,49 @@ pub(super) fn render_block_node(
                 ));
                 cpos += sz;
             }
-            if let Some((label, color_hex, _)) = callout {
+            if let Some((label, color_hex, _, kind)) = callout {
+                let callout_icon = match kind {
+                    1 => icon("sparkles")
+                        .with_size(px(13.5))
+                        .text_color(rgb(color_hex))
+                        .into_any_element(),
+                    3 => ui_icon(IconName::TriangleAlert, 13.5, color_hex).into_any_element(),
+                    4 => ui_icon(IconName::CircleX, 13.5, color_hex).into_any_element(),
+                    _ => ui_icon(IconName::Info, 13.5, color_hex).into_any_element(),
+                };
                 div()
                     .w_full()
                     .my(px(6.))
                     .px(px(14.))
                     .py(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_LG))
                     .bg(Hsla {
-                        a: if p.dark { 0.12 } else { 0.06 },
+                        a: if p.dark { 0.11 } else { 0.06 },
                         ..rgb(color_hex).into()
                     })
                     .border_1()
                     .border_color(Hsla {
-                        a: 0.24,
+                        a: 0.18,
                         ..rgb(color_hex).into()
                     })
+                    .border_l_3()
+                    .border_color(rgb(color_hex))
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(rgb(color_hex))
-                            .child(label),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(callout_icon)
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(color_hex))
+                                    .child(label),
+                            ),
                     )
                     .child(inner)
                     .into_any_element()
@@ -371,12 +398,12 @@ pub(super) fn render_block_node(
                     .gap(px(12.))
                     .child(
                         div()
-                            .w(px(2.5))
+                            .w(px(3.))
                             .my(px(2.))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(Hsla {
-                                a: 0.36,
+                                a: 0.46,
                                 ..rgb(p.muted).into()
                             }),
                     )
@@ -396,7 +423,7 @@ pub(super) fn render_block_node(
                 1 => "◦",
                 _ => "▪",
             };
-            let first_line_h = px(prose_size * 1.68);
+            let first_line_h = px(prose_size * writer.line_height_ratio);
             let mut list = div().w_full().my(px(2.)).flex().flex_col().gap(px(2.));
             let mut cpos = node_pos + 1;
             let child_ctx = BlockCtx {
@@ -461,7 +488,7 @@ pub(super) fn render_block_node(
             list.into_any_element()
         }
         "taskList" => {
-            let first_line_h = px(prose_size * 1.68);
+            let first_line_h = px(prose_size * writer.line_height_ratio);
             let mut list = div().w_full().my(px(2.)).flex().flex_col().gap(px(2.));
             let mut cpos = node_pos + 1;
             for i in 0..node.child_count() {
@@ -620,7 +647,7 @@ pub(super) fn render_block_node(
                                             a: 0.72,
                                             ..rgb(p.muted).into()
                                         })
-                                        .child("YAML"),
+                                        .child(if toml { "TOML" } else { "YAML" }),
                                 )
                             }),
                     );
@@ -791,7 +818,8 @@ pub(super) fn render_block_node(
             let runs_spec = collect_code_spans(writer, block_id, &lang, &text);
             let content_start = node_pos + 1;
             let content_end = content_start + node.content().size();
-            let font_size = px(writer.code_size.clamp(12., 18.));
+            let code_px = writer.code_size.clamp(12., 18.);
+            let font_size = px(code_px);
             let line_height = font_size * 1.62;
             let label = if lang.is_empty() {
                 crate::desktop::editor_i18n::current()
@@ -806,17 +834,19 @@ pub(super) fn render_block_node(
             let copy_text = text.clone();
 
             // Subtle line numbers gutter (pinned on the left while code scrolls horizontally)
+            let digits = (line_count.max(1).ilog10() + 1) as f32;
+            let gutter_w = (digits * code_px * 0.68 + 18.0).max(34.0);
             let mut gutter = div()
-                .w(px(32.))
+                .w(px(gutter_w))
                 .pr(px(10.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .items_end()
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(prose_size * 0.76))
+                .text_size(px(code_px * 0.88))
                 .text_color(Hsla {
-                    a: if dimmed { 0.14 } else { 0.36 },
+                    a: if dimmed { 0.18 } else { 0.52 },
                     ..rgb(p.muted).into()
                 });
             for n in 1..=line_count {
@@ -841,7 +871,7 @@ pub(super) fn render_block_node(
                 .bg(rgb(p.rail()))
                 .border_1()
                 .border_color(Hsla {
-                    a: 0.68,
+                    a: 0.72,
                     ..rgb(if caret_in_code && !writer.read_only {
                         p.accent
                     } else {
@@ -849,13 +879,15 @@ pub(super) fn render_block_node(
                     })
                     .into()
                 })
-                .hover(move |s| {
-                    s.border_color(Hsla {
-                        a: 0.68,
-                        ..rgb(p.accent).into()
+                .when(!caret_in_code || writer.read_only, |d| {
+                    d.hover(move |s| {
+                        s.border_color(Hsla {
+                            a: 0.55,
+                            ..rgb(p.muted).into()
+                        })
                     })
                 })
-                .rounded(px(9.))
+                .rounded(px(RADIUS_LG))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -1049,16 +1081,16 @@ pub(super) fn render_block_node(
                 .border_1()
                 .border_color(if is_active {
                     Hsla {
-                        a: 0.42,
+                        a: 0.48,
                         ..rgb(p.accent).into()
                     }
                 } else {
                     Hsla {
-                        a: 0.68,
+                        a: 0.78,
                         ..rgb(p.edge()).into()
                     }
                 })
-                .rounded(px(9.))
+                .rounded(px(RADIUS_LG))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -1068,6 +1100,10 @@ pub(super) fn render_block_node(
                 });
 
             let mut rpos = node_pos + 1;
+            let inner_border = Hsla {
+                a: 0.48,
+                ..rgb(p.edge()).into()
+            };
             for r_idx in 0..node.child_count() {
                 let row = node.child(r_idx).clone();
                 let r_sz = row.node_size();
@@ -1075,7 +1111,20 @@ pub(super) fn render_block_node(
                     .w_full()
                     .flex()
                     .items_stretch()
-                    .when(r_idx > 0, |d| d.border_t_1().border_color(rgb(p.edge())));
+                    .when(r_idx > 0 && r_idx % 2 == 0, |d| {
+                        d.bg(Hsla {
+                            a: 0.30,
+                            ..rgb(p.rail()).into()
+                        })
+                    })
+                    .when(r_idx > 0, |d| {
+                        d.border_t_1().border_color(inner_border).hover(move |s| {
+                            s.bg(Hsla {
+                                a: 0.25,
+                                ..rgb(p.hover).into()
+                            })
+                        })
+                    });
 
                 let mut cpos = rpos + 1;
                 let col_count = row.child_count();
@@ -1138,7 +1187,7 @@ pub(super) fn render_block_node(
                                         d.rounded_tr(px(8.))
                                     })
                             })
-                            .when(c_idx > 0, |d| d.border_l_1().border_color(rgb(p.edge())))
+                            .when(c_idx > 0, |d| d.border_l_1().border_color(inner_border))
                             .child(cell_content),
                     );
                     cpos += c_sz;
@@ -1163,6 +1212,20 @@ pub(super) fn render_block_node(
                 }))
             };
 
+            let table_toolbar_top = writer
+                .prose_layout
+                .borrow()
+                .table_bounds
+                .iter()
+                .find(|(pos, _)| *pos == node_pos)
+                .map_or(-38., |(_, bounds)| {
+                    let top = f32::from(bounds.top() - writer.scroll.bounds().top());
+                    if top >= 44. || bounds.bottom() <= writer.scroll.bounds().top() {
+                        -38.
+                    } else {
+                        (6. - top).max(6.)
+                    }
+                });
             div()
                 .relative()
                 .w_full()
@@ -1183,7 +1246,7 @@ pub(super) fn render_block_node(
                                 .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
                                 .on_scroll(|_, _, c| c.stop_propagation())
                                 .absolute()
-                                .top(px(-38.))
+                                .top(px(table_toolbar_top))
                                 .left_0()
                                 .h(px(32.))
                                 .px(px(4.))
@@ -1193,7 +1256,7 @@ pub(super) fn render_block_node(
                                 .bg(rgb(surface.paper))
                                 .border_1()
                                 .border_color(rgb(surface.edge()))
-                                .rounded(px(8.))
+                                .rounded(px(RADIUS_LG))
                                 .shadow_md()
                                 .child(make_tbtn(
                                     ("pm-row-up", my_table_id),
@@ -1251,6 +1314,50 @@ pub(super) fn render_block_node(
                                         .mx(px(3.))
                                         .bg(rgb(surface.edge())),
                                 )
+                                .children(
+                                    [
+                                        (
+                                            ("pm-sort-asc", my_table_id),
+                                            IconName::ArrowUp,
+                                            crate::desktop::editor_i18n::current().table_sort_asc,
+                                            false,
+                                        ),
+                                        (
+                                            ("pm-sort-desc", my_table_id),
+                                            IconName::ArrowDown,
+                                            crate::desktop::editor_i18n::current().table_sort_desc,
+                                            true,
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .map(
+                                        |(id, ic, tip, desc)| {
+                                            Button::new(id)
+                                                .ghost()
+                                                .p_0()
+                                                .size(px(24.))
+                                                .rounded(px(6.))
+                                                .cursor_pointer()
+                                                .tooltip(tip)
+                                                .on_click(cx.listener(move |s, _, w, c| {
+                                                    if !s.read_only
+                                                        && s.prose.sort_table_column(desc)
+                                                    {
+                                                        s.after_prose_edit(w, c);
+                                                    }
+                                                    s.focus(w, c);
+                                                }))
+                                                .child(ui_icon(ic, 13.0, surface.muted))
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(1.))
+                                        .h(px(16.))
+                                        .mx(px(3.))
+                                        .bg(rgb(surface.edge())),
+                                )
                                 .child(make_tbtn(
                                     ("pm-tbl-del", my_table_id),
                                     "trash",
@@ -1268,7 +1375,7 @@ pub(super) fn render_block_node(
             div()
                 .w_full()
                 .py(px(14.))
-                .rounded(px(3.))
+                .rounded(px(RADIUS_SM))
                 .when(selected, |d| d.bg(p.selection_bg()))
                 .child(div().w_full().h(px(1.)).bg(Hsla {
                     a: 0.58,

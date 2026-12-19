@@ -70,9 +70,12 @@ actions!(
         ToggleReadingMode,
         Search,
         OpenReplace,
+        FindNext,
+        FindPrev,
         ToggleSource,
         ToggleParagraphFocus,
         ToggleTypewriter,
+        ToggleZenMode,
         CommandPalette,
         ShortcutsHelp,
         OpenSettings,
@@ -236,12 +239,24 @@ pub fn run() {
 fn window_options(prefs: &crate::preferences::Preferences, cx: &App) -> WindowOptions {
     let w = prefs.window_width.clamp(800.0, 2400.0);
     let h = prefs.window_height.clamp(560.0, 1600.0);
+    let restored = if let (Some(x), Some(y)) = (prefs.window_x, prefs.window_y)
+        && cx.displays().iter().any(|d| {
+            let b = d.bounds();
+            x + w > f32::from(b.left()) + 64.0
+                && x < f32::from(b.right()) - 64.0
+                && y + 64.0 > f32::from(b.top())
+                && y < f32::from(b.bottom()) - 64.0
+        }) {
+        Bounds::new(gpui_kit::point(px(x), px(y)), size(px(w), px(h)))
+    } else {
+        Bounds::centered(None, size(px(w), px(h)), cx)
+    };
     let mut opts = TitleBar::window_options();
-    opts.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
-        None,
-        size(px(w), px(h)),
-        cx,
-    )));
+    opts.window_bounds = Some(if prefs.window_maximized {
+        WindowBounds::Maximized(restored)
+    } else {
+        WindowBounds::Windowed(restored)
+    });
     opts.window_min_size = Some(Size {
         width: px(760.0),
         height: px(520.0),
@@ -288,9 +303,12 @@ fn default_app_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-r", ToggleReadingMode, Some("MarkType")),
         KeyBinding::new("ctrl-f", Search, Some("MarkType")),
         KeyBinding::new("ctrl-h", OpenReplace, Some("MarkType")),
+        KeyBinding::new("f3", FindNext, Some("MarkType")),
+        KeyBinding::new("shift-f3", FindPrev, Some("MarkType")),
         KeyBinding::new("ctrl-shift-m", ToggleSource, Some("MarkType")),
         KeyBinding::new("f8", ToggleParagraphFocus, Some("MarkType")),
         KeyBinding::new("f9", ToggleTypewriter, Some("MarkType")),
+        KeyBinding::new("f11", ToggleZenMode, Some("MarkType")),
         KeyBinding::new("ctrl-p", CommandPalette, Some("MarkType")),
         KeyBinding::new("ctrl-/", ShortcutsHelp, Some("MarkType")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("MarkType")),

@@ -1,8 +1,13 @@
-use crate::desktop::theme::Palette;
+use crate::desktop::theme::{Palette, RADIUS_MD, RADIUS_XL};
 use crate::desktop::ui::UiCb;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, Styled, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -52,19 +57,23 @@ impl UiDialog {
 }
 
 impl RenderOnce for UiDialog {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pal = self.palette;
+        let fp = pal.floating();
         let viewport = window.viewport_size();
         let dismiss = self.on_backdrop_click;
+        let close_cb = dismiss.clone();
+        let title_sz = (f32::from(cx.theme().font_size) + 2.5).clamp(15.0, 18.0);
+        let backdrop_color = cx.theme().colors.overlay;
         let mut card = div()
             .id(self.id)
             .w(px(self.width))
             .max_w((viewport.width - px(32.0)).min(px(860.0)))
             .max_h(viewport.height - px(32.0))
-            .rounded(px(14.0))
-            .bg(Palette::hsla(pal.paper))
+            .rounded(px(RADIUS_XL))
+            .bg(Palette::hsla(fp.paper))
             .border_1()
-            .border_color(Palette::hsla(pal.border))
+            .border_color(Palette::hsla(fp.border))
             .shadow_lg()
             .p(px(24.0))
             .flex()
@@ -78,11 +87,35 @@ impl RenderOnce for UiDialog {
                     .flex_shrink_0()
                     .pb(px(12.0))
                     .border_b_1()
-                    .border_color(Palette::hsla_alpha(pal.border, 0.7))
-                    .text_size(px(16.5))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(Palette::hsla(pal.ink))
-                    .child(self.title),
+                    .border_color(Palette::hsla_alpha(fp.border, 0.7))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(title_sz))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(Palette::hsla(fp.ink))
+                            .child(self.title),
+                    )
+                    .when_some(close_cb, |hdr, cb| {
+                        hdr.child(
+                            Button::new("dialog-header-close")
+                                .ghost()
+                                .size(px(28.0))
+                                .p(px(0.0))
+                                .rounded(px(RADIUS_MD))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_color(Palette::hsla(fp.muted))
+                                .icon(IconName::X)
+                                .on_click(move |_, w, cx| cb(w, cx)),
+                        )
+                    }),
             );
 
         let mut body = div()
@@ -91,7 +124,7 @@ impl RenderOnce for UiDialog {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .overflow_y_scroll();
+            .overflow_y_scrollbar();
         for child in self.children {
             body = body.child(div().flex_shrink_0().w_full().child(child));
         }
@@ -107,7 +140,7 @@ impl RenderOnce for UiDialog {
                 .gap(px(8.0))
                 .pt(px(12.0))
                 .border_t_1()
-                .border_color(Palette::hsla_alpha(pal.border, 0.7));
+                .border_color(Palette::hsla_alpha(fp.border, 0.7));
             for f in self.footer {
                 row = row.child(f);
             }
@@ -119,7 +152,7 @@ impl RenderOnce for UiDialog {
             .occlude()
             .absolute()
             .inset_0()
-            .bg(Palette::hsla_alpha(0x000000, 0.36))
+            .bg(backdrop_color)
             .flex()
             .items_center()
             .justify_center()

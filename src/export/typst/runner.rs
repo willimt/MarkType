@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -11,14 +11,39 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+static CUSTOM_TYPST_BIN: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Configure an explicit Typst CLI executable path from user preferences.
+pub fn set_custom_typst_bin_path(path: Option<&str>) {
+    let next = path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Ok(mut guard) = CUSTOM_TYPST_BIN.write() {
+        *guard = next;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypstAvailability {
+    Checking,
     Found { path: PathBuf, version: String },
     Missing,
 }
 
 pub fn detect_typst() -> TypstAvailability {
+    let configured = CUSTOM_TYPST_BIN.read().ok().and_then(|guard| guard.clone());
+    detect_typst_with_override(configured.as_deref().and_then(|p| p.to_str()))
+}
+
+pub fn detect_typst_with_override(custom_path: Option<&str>) -> TypstAvailability {
     let mut candidates = Vec::new();
+    if let Some(raw) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            candidates.push(p);
+        }
+    }
     if let Ok(env_bin) = std::env::var("MARKTYPE_TYPST_BIN") {
         let p = PathBuf::from(env_bin);
         if p.is_file() {
@@ -125,4 +150,23 @@ pub fn installed_typst_fonts() -> Option<&'static HashSet<String>> {
             (!set.is_empty()).then_some(set)
         })
         .as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_typst_with_override_handles_empty_or_missing_paths() {
+        // Empty or nonexistent custom overrides fall back cleanly without panicking
+        // and never claim the missing path was Found.
+        let missing = r"Z:\definitely_missing_marktype_dir\typst.exe";
+        for ov in [None, Some(""), Some("   "), Some(missing)] {
+            let res = detect_typst_with_override(ov);
+            assert!(!matches!(res, TypstAvailability::Checking));
+            if let TypstAvailability::Found { path, .. } = res {
+                assert_ne!(path, Path::new(missing));
+            }
+        }
+    }
 }

@@ -51,7 +51,7 @@ impl Workbench {
             && self.export.preview.is_none()
         {
             self.export.format = ExportFormat::TypstPdf;
-            self.export.typst_status = crate::export::typst::runner::detect_typst();
+            self.refresh_typst_status(cx);
             self.overlay = OverlayKind::Export;
         }
         if self.overlay != OverlayKind::Export

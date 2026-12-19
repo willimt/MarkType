@@ -11,7 +11,7 @@ pub struct BlockEntry {
     pub suffix: &'static str,
 }
 
-pub const BLOCKS: [BlockEntry; 14] = [
+pub const BLOCKS: [BlockEntry; 19] = [
     BlockEntry {
         group: "基础块",
         icon: "paragraph",
@@ -168,10 +168,62 @@ pub const BLOCKS: [BlockEntry; 14] = [
         prefix: "```mermaid\n",
         suffix: "\n```",
     },
+    BlockEntry {
+        group: "基础块",
+        icon: "h3",
+        title: "标题 4",
+        description: "更细粒度的四级标题",
+        keywords: "h4 heading4 标题4 四级标题 ####",
+        hint: "####",
+        prefix: "#### ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "基础块",
+        icon: "quote",
+        title: "标注 · NOTE",
+        description: "补充背景与参考说明的提示卡片",
+        keywords: "callout note info 笔记 提示 标注 卡片",
+        hint: "[!NOTE]",
+        prefix: "> [!NOTE]\n> ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "基础块",
+        icon: "sparkles",
+        title: "提示 · TIP",
+        description: "实践技巧与建议高亮卡片",
+        keywords: "callout tip 技巧 建议 提示 卡片",
+        hint: "[!TIP]",
+        prefix: "> [!TIP]\n> ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "基础块",
+        icon: "quote",
+        title: "注意 · WARNING",
+        description: "风险警示与重要提醒卡片",
+        keywords: "callout warning caution 警告 注意 提醒 卡片",
+        hint: "[!WARNING]",
+        prefix: "> [!WARNING]\n> ",
+        suffix: "",
+    },
+    BlockEntry {
+        group: "插入",
+        icon: "code",
+        title: "YAML 属性",
+        description: "在文首插入文档属性 Frontmatter",
+        keywords: "frontmatter yaml metadata 元数据 属性 ---",
+        hint: "---",
+        prefix: "---\ntitle: \ndate: \n---\n",
+        suffix: "",
+    },
 ];
 
 /// Display order for the grouped `/` Slash Menu, preserving `BLOCKS` indices.
-pub(super) const SLASH_ORDER: [usize; 14] = [0, 1, 2, 3, 6, 4, 5, 8, 11, 7, 12, 13, 10, 9];
+pub(super) const SLASH_ORDER: [usize; 19] = [
+    0, 1, 2, 3, 14, 6, 15, 16, 17, 4, 5, 8, 11, 7, 12, 13, 10, 9, 18,
+];
 
 pub fn localized_block_group(index: usize) -> &'static str {
     let t = crate::desktop::editor_i18n::current();
@@ -200,6 +252,11 @@ pub fn localized_block_title(index: usize) -> &'static str {
         11 => t.block_image_title,
         12 => t.block_math_title,
         13 => t.block_mermaid_title,
+        14 => t.ph_heading_4,
+        15 => t.block_callout_note_title,
+        16 => t.block_callout_tip_title,
+        17 => t.block_callout_warning_title,
+        18 => t.block_frontmatter_title,
         _ => BLOCKS.get(index).map(|b| b.title).unwrap_or(""),
     }
 }
@@ -221,6 +278,11 @@ pub fn localized_block_desc(index: usize) -> &'static str {
         11 => t.block_image_desc,
         12 => t.block_math_desc,
         13 => t.block_mermaid_desc,
+        14 => t.block_h4_desc,
+        15 => t.block_callout_note_desc,
+        16 => t.block_callout_tip_desc,
+        17 => t.block_callout_warning_desc,
+        18 => t.block_frontmatter_desc,
         _ => BLOCKS.get(index).map(|b| b.description).unwrap_or(""),
     }
 }
@@ -237,13 +299,15 @@ pub fn localized_table_op(op: usize) -> &'static str {
         6 => t.table_op_align_left,
         7 => t.table_op_align_center,
         8 => t.table_op_align_right,
+        9 => t.table_op_sort_asc,
+        10 => t.table_op_sort_desc,
         _ => TABLE_OPS.get(op).map(|b| b.1).unwrap_or(""),
     }
 }
 
 /// Table operations, offered by the format menu while the caret is in a
 /// table. Indices passed to `block` start at `BLOCKS.len()`.
-pub const TABLE_OPS: [(&str, &str); 9] = [
+pub const TABLE_OPS: [(&str, &str); 11] = [
     ("plus", "表格：下方插入行"),
     ("plus", "表格：上方插入行"),
     ("minus", "表格：删除当前行"),
@@ -253,4 +317,6 @@ pub const TABLE_OPS: [(&str, &str); 9] = [
     ("list", "表格：本列左对齐"),
     ("list", "表格：本列居中"),
     ("list", "表格：本列右对齐"),
+    ("list", "表格：本列升序排列"),
+    ("list", "表格：本列降序排列"),
 ];

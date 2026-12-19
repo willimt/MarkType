@@ -212,10 +212,38 @@ impl Workbench {
                         dialog = dialog.child(self.warning_list(&report.warnings, l, pal, false));
                     }
                 } else {
-                    dialog=dialog.child(stack().child(row(pal).child(ui_icon(IconName::FileText,18.0,pal.accent)).child("document.md"))
-                        .child(row(pal).child(ui_icon(IconName::FolderOpen,18.0,pal.accent)).child("assets/")))
-                        .child(hint(pal,l.t("打包当前编辑内容和文稿目录内的图片，相同图片只保存一份。解压后打开 document.md 即可阅读，原稿保持不变。",
-                                          "Packages your current edits and images inside the document folder, with duplicates removed. Unzip and open document.md. The original stays unchanged.")));
+                    let md_name = tools::bundle_markdown_name(
+                        self.publish
+                            .entries
+                            .first()
+                            .and_then(|entry| entry.path.as_deref()),
+                    );
+                    dialog = dialog
+                        .child(
+                            stack()
+                                .child(
+                                    row(pal)
+                                        .child(ui_icon(IconName::FileText, 18.0, pal.accent))
+                                        .child(md_name.clone()),
+                                )
+                                .child(
+                                    row(pal)
+                                        .child(ui_icon(IconName::FolderOpen, 18.0, pal.accent))
+                                        .child("assets/"),
+                                ),
+                        )
+                        .child(hint(
+                            pal,
+                            if l.0 {
+                                format!(
+                                    "Packages your current edits and images inside the document folder, with duplicates removed. Unzip and open {md_name}. The original stays unchanged."
+                                )
+                            } else {
+                                format!(
+                                    "打包当前编辑内容和文稿目录内的图片，相同图片只保存一份。解压后打开 {md_name} 即可阅读，原稿保持不变。"
+                                )
+                            },
+                        ));
                 }
                 dialog
                     .child(self.download_option(l, pal, cx))
@@ -314,6 +342,17 @@ impl Workbench {
                         wb.publish.page = 0;
                         cx.notify();
                     })),
+            )
+            .child(
+                UiButton::new("merge-save-book", l.t("保存书单", "Save Book"), pal)
+                    .tone(ButtonTone::Ghost)
+                    .disabled(count == 0)
+                    .on_click(cx.listener(|wb, _, w, cx| wb.save_book_manifest(w, cx))),
+            )
+            .child(
+                UiButton::new("merge-load-book", l.t("载入书单", "Load Book"), pal)
+                    .tone(ButtonTone::Ghost)
+                    .on_click(cx.listener(|wb, _, w, cx| wb.pick_book_manifest(w, cx))),
             );
         let mut list = stack().child(actions);
         if count == 0 {
@@ -447,20 +486,31 @@ impl Workbench {
                 if !issue.excerpt.is_empty() {
                     desc = desc.child(hint(pal, issue.excerpt.clone()).truncate());
                 }
-                list = list.child(
-                    row(pal)
-                        .id(("publish-issue", i))
-                        .cursor_pointer()
-                        .hover(move |el| el.bg(Palette::hsla(pal.hover)))
-                        .child(
-                            div()
-                                .min_w(px(65.0))
-                                .text_color(Palette::hsla(pal.accent))
-                                .child(position),
-                        )
-                        .child(desc)
-                        .on_click(cx.listener(move |wb, _, w, cx| wb.jump_to_issue(i, w, cx))),
-                );
+                let has_fix = issue.fix.is_some();
+                let mut issue_row = row(pal)
+                    .id(("publish-issue", i))
+                    .cursor_pointer()
+                    .hover(move |el| el.bg(Palette::hsla(pal.hover)))
+                    .child(
+                        div()
+                            .min_w(px(65.0))
+                            .text_color(Palette::hsla(pal.accent))
+                            .child(position),
+                    )
+                    .child(div().flex_1().min_w_0().child(desc))
+                    .on_click(cx.listener(move |wb, _, w, cx| wb.jump_to_issue(i, w, cx)));
+                if has_fix {
+                    issue_row = issue_row.child(
+                        UiButton::new(("publish-fix", i), l.t("修复", "Fix"), pal)
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Secondary)
+                            .on_click(cx.listener(move |wb, _, w, cx| {
+                                cx.stop_propagation();
+                                wb.apply_preflight_fix(i, w, cx);
+                            })),
+                    );
+                }
+                list = list.child(issue_row);
             }
             if count > PAGE {
                 list = list.child(self.page_controls(count, l, pal, cx));

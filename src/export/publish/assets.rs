@@ -53,9 +53,71 @@ impl From<String> for StageError {
     }
 }
 
+pub(crate) fn ascii_stem(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.as_str(),
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        )
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn bundle_markdown_name(path: Option<&Path>) -> String {
+    if let Some(stem) = path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .and_then(ascii_stem)
+    {
+        format!("{stem}.md")
+    } else {
+        "document.md".to_owned()
+    }
+}
+
 struct Assets<'a> {
     dir: TempDir,
     files: BTreeSet<String>,
+    by_digest: HashMap<String, String>,
     sent: usize,
     resolved: HashMap<PathBuf, String>,
     remote: HashMap<String, Result<String, StageError>>,
@@ -83,6 +145,7 @@ impl<'a> Assets<'a> {
         Ok(Self {
             dir,
             files: BTreeSet::new(),
+            by_digest: HashMap::new(),
             sent: 0,
             resolved: HashMap::new(),
             remote: HashMap::new(),
@@ -93,7 +156,7 @@ impl<'a> Assets<'a> {
         })
     }
 
-    fn stage(&mut self, bytes: Vec<u8>) -> Result<String, StageError> {
+    fn stage(&mut self, bytes: Vec<u8>, hint: Option<&str>) -> Result<String, StageError> {
         let format = MediaFormat::sniff(&bytes, None).ok_or_else(|| {
             text(
                 self.english,
@@ -102,7 +165,20 @@ impl<'a> Assets<'a> {
             )
         })?;
         let digest = storage::sha256_hex(&bytes);
-        let file = format!("assets/{digest}.{}", format.extension());
+        if let Some(existing) = self.by_digest.get(&digest) {
+            return Ok(existing.clone());
+        }
+        let ext = format.extension();
+        let file = if let Some(stem) = hint.and_then(ascii_stem) {
+            let candidate = format!("assets/{stem}-{}.{ext}", &digest[..8]);
+            if self.files.contains(&candidate) {
+                format!("assets/{digest}.{ext}")
+            } else {
+                candidate
+            }
+        } else {
+            format!("assets/{digest}.{ext}")
+        };
         if !self.files.contains(&file) {
             if self.files.len() >= MAX_ASSETS || self.sent + bytes.len() > MAX_TOTAL_BYTES {
                 return Err(StageError::Failed(text(
@@ -116,6 +192,7 @@ impl<'a> Assets<'a> {
             self.files.insert(file.clone());
             self.sent += bytes.len();
         }
+        self.by_digest.insert(digest, file.clone());
         Ok(file)
     }
 
@@ -129,10 +206,16 @@ impl<'a> Assets<'a> {
                 .web
                 .as_mut()
                 .ok_or_else(|| text(en, "远程图片保留原链接", "Remote image kept as a link"))?;
+            let remote_hint = url
+                .split(['?', '#'])
+                .next()
+                .and_then(|s| s.rsplit('/').next())
+                .and_then(|seg| seg.rsplit_once('.').map(|(stem, _)| stem).or(Some(seg)))
+                .filter(|s| !s.is_empty());
             let result = web
                 .fetch(url, true, self.cancelled)
                 .map_err(StageError::Missing)
-                .and_then(|bytes| self.stage(bytes));
+                .and_then(|bytes| self.stage(bytes, remote_hint));
             self.remote.insert(url.to_owned(), result.clone());
             return result;
         }
@@ -155,7 +238,8 @@ impl<'a> Assets<'a> {
         if bytes.len() > MAX_IMAGE_BYTES {
             return Err(text(en, "图片超过 20 MiB", "Image exceeds 20 MiB").into());
         }
-        let file = self.stage(bytes)?;
+        let local_hint = path.file_stem().and_then(|s| s.to_str());
+        let file = self.stage(bytes, local_hint)?;
         self.resolved.insert(path, file.clone());
         Ok(file)
     }
@@ -277,19 +361,26 @@ pub(crate) fn bundle(
     }
 
     // Staging + atomic replacement prevent a partial archive on cancellation.
-    // No user-supplied filename is ever passed to start_file.
     let io = |e| io_error(english, e);
     let mut archive = zip::ZipWriter::new(tempfile::tempfile().map_err(io)?);
-    let opts =
+    let deflate_opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let stored_opts =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let md_name = bundle_markdown_name(doc.path.as_deref());
     archive
-        .start_file("document.md", opts)
+        .start_file(&md_name, deflate_opts)
         .map_err(|e| io_error(english, e))?;
     archive.write_all(md.as_bytes()).map_err(io)?;
     for name in &assets.files {
         if cancelled() {
             return Err(cancelled_message(english));
         }
+        let opts = if name.ends_with(".svg") {
+            deflate_opts
+        } else {
+            stored_opts
+        };
         archive
             .start_file(name, opts)
             .map_err(|e| io_error(english, e))?;

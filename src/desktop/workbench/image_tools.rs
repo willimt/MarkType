@@ -11,7 +11,7 @@ mod refs;
 use super::*;
 use crate::desktop::media::RemoteImageState;
 use crate::desktop::ui::{ButtonScale, UiSegmented};
-use gpui_kit::EntityId;
+use gpui_kit::{Bounds, EntityId};
 pub(super) use raster::{MAX_SOURCE_BYTES, UploadOptions};
 use refs::Picture;
 use std::collections::BTreeSet;
@@ -192,6 +192,8 @@ struct Panel {
     workspace: Option<PathBuf>,
     inventory: Option<cleanup::Inventory>,
     pending: Option<jobs::Batch>,
+    crop_drag: Option<((f32, f32), (f32, f32))>,
+    crop_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Panel {
@@ -257,6 +259,7 @@ impl Panel {
         self.page = 0;
         self.preview = None;
         self.confirm = None;
+        self.crop_drag = None;
     }
 }
 
@@ -408,9 +411,59 @@ impl Workbench {
             workspace: self.folder_root.clone(),
             inventory: None,
             pending: None,
+            crop_drag: None,
+            crop_bounds: Rc::new(std::cell::Cell::new(None)),
         });
         self.overlay = OverlayKind::ImageTools;
         window.focus(&self.wb_focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_image_tools_for_edit(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_image_tools(window, cx);
+        if let Some(panel) = &mut self.image_tools.panel
+            && let Some(idx) = panel.pictures.iter().position(|p| p.url == url)
+        {
+            panel.tab = Tab::Edit;
+            panel.selected = BTreeSet::from([idx]);
+            panel.page = idx / 5;
+            panel.crop_drag = None;
+            cx.notify();
+        }
+    }
+
+    fn apply_crop_pixels(
+        &mut self,
+        x: Option<u32>,
+        y: Option<u32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = &mut self.image_tools.panel else {
+            return;
+        };
+        let vals = [
+            (Field::X, x.map_or_else(String::new, |v| v.to_string())),
+            (Field::Y, y.map_or_else(String::new, |v| v.to_string())),
+            (Field::Width, w.map_or_else(String::new, |v| v.to_string())),
+            (Field::Height, h.map_or_else(String::new, |v| v.to_string())),
+        ];
+        for (fld, val) in vals {
+            let entity = panel.field(fld).clone();
+            if entity.read(cx).value() != val {
+                entity.update(cx, |input, cx| input.set_value(val, window, cx));
+            }
+        }
+        panel.preview = None;
+        panel.confirm = None;
+        panel.notice = None;
         cx.notify();
     }
 

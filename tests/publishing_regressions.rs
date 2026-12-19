@@ -16,6 +16,7 @@ fn options(dir: &Path) -> HtmlExportOptions<'_> {
         title: "Test",
         palette: Default::default(),
         light_print: false,
+        show_toc: true,
         english: true,
         base_dir: Some(dir),
         inline_local_images: true,

@@ -115,14 +115,20 @@ impl RenderOnce for UiButton {
             btn = btn.tooltip(tip);
         }
 
+        let pal = self.palette;
         btn = match self.tone {
             ButtonTone::Primary => btn.primary(),
-            ButtonTone::Secondary => btn.outline(),
-            ButtonTone::Ghost => btn.ghost(),
+            ButtonTone::Secondary => btn
+                .outline()
+                .bg(Palette::hsla(pal.paper))
+                .border_color(Palette::hsla(pal.border))
+                .when(!self.disabled, |b| b.text_color(Palette::hsla(pal.ink))),
+            ButtonTone::Ghost => btn
+                .ghost()
+                .when(!self.disabled, |b| b.text_color(Palette::hsla(pal.ink))),
             ButtonTone::Danger => btn.danger(),
         };
 
-        let _ = self.palette;
         if let Some(cb) = self.on_click {
             btn = btn.on_click(move |ev, w, cx| cb(ev, w, cx));
         }

@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::desktop::ui::ButtonScale;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{ListSizingBehavior, ScrollStrategy, uniform_list};
 use search::Row;
+use std::io::Write;
+use std::path::Component;
 
 fn muted(text: impl Into<String>, pal: Palette) -> Div {
     div()
@@ -83,7 +86,27 @@ impl Workbench {
                 self.close_knowledge(window, cx);
                 cx.stop_propagation();
             }
+            "enter" | "return" if matches!(panel.page, Page::Ambiguous { .. }) => {
+                let sel = panel.selected;
+                self.open_knowledge_hit(sel, window, cx);
+                cx.stop_propagation();
+            }
             "up" | "down" if panel.page != Page::Rename => {
+                if let Page::Ambiguous { candidates, .. } = &panel.page
+                    && !candidates.is_empty()
+                {
+                    let last = candidates.len() - 1;
+                    panel.selected = if key == "up" {
+                        panel.selected.checked_sub(1).unwrap_or(last)
+                    } else if panel.selected == last {
+                        0
+                    } else {
+                        panel.selected + 1
+                    };
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(Ok(Output::Results(results))) = &panel.result
                     && !results.hits.is_empty()
                 {
@@ -111,6 +134,139 @@ impl Workbench {
         }
     }
 
+    pub(in crate::desktop::workbench) fn create_missing_note_on_disk(
+        &mut self,
+        raw_url: &str,
+        base_dir: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, String> {
+        let en = self.prefs.language.is_english();
+        let invalid = || {
+            label(
+                en,
+                "Cannot create note: target path is invalid or outside the workspace.",
+                "无法创建文稿：目标路径无效或位于工作区外。",
+            )
+            .to_owned()
+        };
+        let path_part = raw_url.trim().split(['#', '?']).next().unwrap_or_default();
+        let decoded = crate::export::percent_decode_path(path_part).replace('\\', "/");
+        if decoded.is_empty()
+            || !links::local_target(path_part)
+            || decoded.starts_with('/')
+            || decoded.contains([':', '<', '>', '"', '|', '?', '*'])
+            || decoded.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let base_dir = base_dir
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.tabs
+                    .get(self.active_tab)
+                    .and_then(|t| t.path.as_deref())
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| self.folder_root.clone())
+            .ok_or_else(invalid)?;
+        let mut target = base_dir;
+        for comp in Path::new(&decoded).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !target.pop() {
+                        return Err(invalid());
+                    }
+                }
+                Component::Normal(seg) => {
+                    let s = seg.to_str().ok_or_else(invalid)?;
+                    if s.is_empty() || s.starts_with('.') || s.ends_with('.') {
+                        return Err(invalid());
+                    }
+                    target.push(seg);
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        if !links::markdown(&target) {
+            target = target.with_added_extension("md");
+        }
+        if let Some(root) = &self.folder_root
+            && !links::key(&target).starts_with(links::key(root))
+        {
+            return Err(invalid());
+        }
+        if target.exists() {
+            return Ok(target);
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let stem = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+        let mut file = std::fs::File::create_new(&target).map_err(|e| e.to_string())?;
+        file.write_all(format!("# {stem}\n\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        self.refresh_folder(cx);
+        Ok(target)
+    }
+
+    pub(in crate::desktop::workbench) fn create_missing_note(
+        &mut self,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let target = self.create_missing_note_on_disk(raw_url, None, cx)?;
+        self.open_selected_file(target, window, cx);
+        Ok(())
+    }
+
+    fn save_dirty_and_retry_rename(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut had_error = false;
+        for idx in 0..self.tabs.len() {
+            if !self.tabs[idx].is_dirty(cx)
+                || self.tabs[idx].path.is_none()
+                || self.tabs[idx].conflict
+            {
+                continue;
+            }
+            let path = self.tabs[idx].path.clone().unwrap();
+            let raw = self.tabs[idx]
+                .writer
+                .update(cx, |v, _| v.snapshot_markdown());
+            let text = self.format_content_for_save(raw);
+            let res = crate::storage::save_named_document(
+                &path,
+                &text,
+                self.tabs[idx].file.as_ref(),
+                &self.draft_images_dir(),
+                &self.tabs[idx].writer.read(cx).draft_assets,
+            );
+            match res {
+                Ok(snapshot) => {
+                    self.tabs[idx].mark_saved(snapshot, text, cx);
+                }
+                Err(err) => {
+                    had_error = true;
+                    let name = self.tabs[idx].document_identity(cx);
+                    self.show_toast(FeedbackTone::Error, format!("{name} · {err}"), cx);
+                }
+            }
+        }
+        if !had_error {
+            let ws = Arc::new(Workspace::capture(self, cx));
+            if let Some(panel) = &mut self.knowledge.panel {
+                panel.workspace = ws;
+            }
+            self.schedule_knowledge(false, cx);
+        }
+    }
+
     pub(super) fn open_knowledge_hit(
         &mut self,
         index: usize,
@@ -123,6 +279,20 @@ impl Workbench {
         let Some(panel) = &self.knowledge.panel else {
             return;
         };
+        if let Page::Ambiguous {
+            fragment,
+            candidates,
+            ..
+        } = &panel.page
+        {
+            let Some(path) = candidates.get(index).cloned() else {
+                return;
+            };
+            let landing = Landing::Heading(fragment.clone());
+            self.close_knowledge(window, cx);
+            self.open_selected_at(path, landing, window, cx);
+            return;
+        }
         let Some(Ok(Output::Results(results))) = &panel.result else {
             return;
         };
@@ -133,6 +303,17 @@ impl Workbench {
         let tab = hit.tab.and_then(|id| self.tab_index(id));
         let landing = hit.landing.clone();
         self.close_knowledge(window, cx);
+        self.navigate_to_hit(path, tab, landing, window, cx);
+    }
+
+    pub(super) fn navigate_to_hit(
+        &mut self,
+        path: Option<PathBuf>,
+        tab: Option<usize>,
+        landing: Landing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.find.open {
             self.find.open = false;
             self.find.clear_results();
@@ -270,26 +451,29 @@ impl Workbench {
 
     fn query_controls(&self, panel: &Panel, pal: Palette, cx: &Context<Self>) -> Div {
         let en = panel.workspace.en;
-        let toggle =
-            |id: &'static str, text: &'static str, hint: &'static str, selected: bool, new_page| {
-                UiButton::new(id, text, pal)
-                    .tone(if selected {
-                        ButtonTone::Primary
-                    } else {
-                        ButtonTone::Secondary
-                    })
-                    .scale(ButtonScale::Sm)
-                    .tooltip(hint)
-                    .on_click(cx.listener(move |wb, _, window, cx| {
-                        if let Some(p) = &mut wb.knowledge.panel
-                            && !p.committing
-                        {
-                            p.page = new_page;
-                            Self::focus_input(&p.input, window, cx);
-                            wb.schedule_knowledge(false, cx);
-                        }
-                    }))
-            };
+        let toggle = |id: &'static str,
+                      text: &'static str,
+                      hint: &'static str,
+                      selected: bool,
+                      new_page: Page| {
+            UiButton::new(id, text, pal)
+                .tone(if selected {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Secondary
+                })
+                .scale(ButtonScale::Sm)
+                .tooltip(hint)
+                .on_click(cx.listener(move |wb, _, window, cx| {
+                    if let Some(p) = &mut wb.knowledge.panel
+                        && !p.committing
+                    {
+                        p.page = new_page.clone();
+                        Self::focus_input(&p.input, window, cx);
+                        wb.schedule_knowledge(false, cx);
+                    }
+                }))
+        };
         let controls = div().w_full().flex().items_center().gap(px(8.0)).child(
             div()
                 .flex_1()
@@ -334,7 +518,7 @@ impl Workbench {
                     outgoing,
                     Page::Links { outgoing: true },
                 )),
-            Page::Rename => controls,
+            Page::Rename | Page::Ambiguous { .. } => controls,
         }
     }
 
@@ -348,7 +532,7 @@ impl Workbench {
             return div().into_any_element();
         };
         let en = panel.workspace.en;
-        let title = match panel.page {
+        let title = match &panel.page {
             Page::Search { .. } => label(en, "Workspace search", "全文搜索").to_owned(),
             Page::Links { .. } => format!(
                 "{}  ·  {}",
@@ -356,6 +540,11 @@ impl Workbench {
                 panel.workspace.current().title
             ),
             Page::Rename => label(en, "Rename and update links", "重命名并更新链接").to_owned(),
+            Page::Ambiguous { target, .. } => label(
+                en,
+                format!("Disambiguate link · {target}"),
+                format!("选择目标文稿 · {target}"),
+            ),
         };
         let mut dialog = UiDialog::new("workspace-knowledge", title, pal).width(680.0);
         if panel.committing {
@@ -374,6 +563,62 @@ impl Workbench {
         dialog = dialog.on_dismiss(move |w, cx| {
             ent.update(cx, |wb, cx| wb.close_knowledge(w, cx));
         });
+        if let Page::Ambiguous { candidates, .. } = &panel.page {
+            let max_h = (f32::from(window.viewport_size().height) - 300.0).clamp(120.0, 360.0);
+            let mut list = div()
+                .id("ambiguous-list")
+                .w_full()
+                .max_h(px(max_h))
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            for (idx, cand) in candidates.iter().enumerate() {
+                let short = panel.workspace.short_path(cand);
+                let selected = idx == panel.selected;
+                list = list.child(
+                    div()
+                        .id(("ambiguous-cand", idx))
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(13.0))
+                        .text_color(Palette::hsla(pal.ink))
+                        .when(selected, |d| d.bg(Palette::hsla_alpha(pal.accent, 0.13)))
+                        .hover(|h| h.bg(Palette::hsla_alpha(pal.accent, 0.10)))
+                        .on_click(cx.listener(move |wb, _, w, cx| {
+                            wb.open_knowledge_hit(idx, w, cx);
+                        }))
+                        .child(short),
+                );
+            }
+            return dialog
+                .child(muted(
+                    label(
+                        en,
+                        "Multiple notes match this link. Choose which document to open:",
+                        "有多篇文稿匹配该短名称，请选择要打开的文稿：",
+                    ),
+                    pal,
+                ))
+                .child(list.overflow_y_scrollbar())
+                .footer_action(
+                    UiButton::new("knowledge-close", label(en, "Cancel", "取消"), pal)
+                        .on_click(cx.listener(|wb, _, w, cx| wb.close_knowledge(w, cx))),
+                )
+                .footer_action(
+                    UiButton::new("knowledge-open", label(en, "Open", "打开"), pal)
+                        .tone(ButtonTone::Primary)
+                        .on_click(cx.listener(|wb, _, w, cx| {
+                            if let Some(panel) = &wb.knowledge.panel {
+                                wb.open_knowledge_hit(panel.selected, w, cx);
+                            }
+                        })),
+                )
+                .into_any_element();
+        }
         if panel.page == Page::Rename {
             let title = &panel.workspace.current().title;
             dialog = dialog.child(
@@ -390,12 +635,19 @@ impl Workbench {
         }
         dialog = dialog.child(self.query_controls(panel, pal, cx));
         let mut count = 0;
-        let mut height = 32.0;
+        let height = 32.0;
         let mut apply = false;
+        let mut missing_items: Vec<search::MissingLink> = Vec::new();
+        let mut rename_error = false;
         match &panel.result {
             Some(Ok(Output::Results(results))) => {
                 count = results.rows.len();
                 apply = !results.hits.is_empty();
+                if matches!(panel.page, Page::Links { outgoing: true })
+                    && !results.missing_links.is_empty()
+                {
+                    missing_items = results.missing_links.clone();
+                }
                 dialog = dialog.child(muted(status(panel, results), pal));
             }
             Some(Ok(Output::Rename(plan))) => {
@@ -408,11 +660,92 @@ impl Workbench {
                     format!("重命名为 {name} · 涉及 {files} 篇文稿 · 更新 {changed} 处链接"),
                 );
                 dialog = dialog.child(UiInlineNotice::new(FeedbackTone::Info, summary, pal));
-                count = files;
-                height = 54.0;
+                let max_h = (f32::from(window.viewport_size().height) - 320.0).clamp(120.0, 388.0);
+                let mut list = div()
+                    .id("rename-diff-list")
+                    .w_full()
+                    .max_h(px(max_h))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.));
+                for (row_idx, change) in plan.changes.iter().enumerate() {
+                    let c_cnt = change.count();
+                    let cname = panel.workspace.short_path(&change.original.path);
+                    let expanded = panel.expanded_rename.contains(&row_idx);
+                    let mut card = div()
+                        .id(("rename-row", row_idx))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(Palette::hsla_alpha(pal.border, 0.55))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(Palette::hsla_alpha(pal.accent, 0.06)))
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            if let Some(p) = &mut wb.knowledge.panel {
+                                if !p.expanded_rename.remove(&row_idx) {
+                                    p.expanded_rename.insert(row_idx);
+                                }
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(px(13.0))
+                                        .child(format!(
+                                            "{} {cname}",
+                                            if expanded { "▾" } else { "▸" }
+                                        )),
+                                )
+                                .child(muted(
+                                    label(en, format!("{c_cnt} links"), format!("{c_cnt} 处链接")),
+                                    pal,
+                                )),
+                        );
+                    if expanded {
+                        let pairs = change.all_examples();
+                        if pairs.is_empty() {
+                            card = card
+                                .child(muted(label(en, "File rename only", "仅更改文件名"), pal));
+                        } else {
+                            for (a, b) in pairs {
+                                card = card.child(
+                                    div()
+                                        .pl(px(14.0))
+                                        .pt(px(2.0))
+                                        .text_size(px(12.0))
+                                        .text_color(Palette::hsla(pal.muted))
+                                        .truncate()
+                                        .child(format!("{a}  →  {b}")),
+                                );
+                            }
+                        }
+                    } else {
+                        let sample = change.example().map_or_else(
+                            || label(en, "File name only", "仅更改文件名").to_owned(),
+                            |(a, b)| format!("{a}  →  {b}"),
+                        );
+                        card = card.child(muted(sample, pal).pl(px(14.0)).truncate());
+                    }
+                    list = list.child(card);
+                }
+                dialog = dialog.child(list.overflow_y_scrollbar());
                 apply = true;
             }
             Some(Err(error)) => {
+                rename_error = panel.page == Page::Rename;
                 dialog = dialog.child(UiInlineNotice::new(
                     FeedbackTone::Warning,
                     error.clone(),
@@ -425,8 +758,8 @@ impl Workbench {
                 } else if panel.page == Page::Rename {
                     label(
                         en,
-                        "Enter a new name to preview changes to this workspace.",
-                        "输入新名称，预览当前工作区内的引用变更。",
+                        "Enter a new name or subfolder/name to move or rename across this workspace.",
+                        "输入新名称或 目录/文件名，预览当前工作区内的重命名与移动变更。",
                     )
                 } else if panel.workspace.root.is_some() {
                     label(
@@ -465,11 +798,95 @@ impl Workbench {
                     .vertical_scrollbar(&base),
             );
         }
+        if !missing_items.is_empty() {
+            let mut mlist = div()
+                .id("missing-links-list")
+                .w_full()
+                .max_h(px(140.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            for (mi, m) in missing_items.into_iter().enumerate() {
+                let target_url = m.raw_url.clone();
+                mlist = mlist.child(
+                    div()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(Palette::hsla(pal.surface))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(muted(format!("L{}", m.line), pal).w(px(40.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(Palette::hsla(pal.ink))
+                                .child(if m.wiki {
+                                    format!("[[{}]]", m.raw_url)
+                                } else {
+                                    format!("{} → {}", m.label, m.raw_url)
+                                }),
+                        )
+                        .child(
+                            UiButton::new(("create-missing", mi), label(en, "Create", "创建"), pal)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Secondary)
+                                .on_click(cx.listener(move |wb, _, w, cx| {
+                                    match wb.create_missing_note(&target_url, w, cx) {
+                                        Ok(()) => wb.close_knowledge(w, cx),
+                                        Err(err) => wb.show_toast(FeedbackTone::Error, err, cx),
+                                    }
+                                })),
+                        ),
+                );
+            }
+            dialog = dialog
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Palette::hsla(pal.muted))
+                        .child(label(en, "Unresolved local links", "未创建的本地链接")),
+                )
+                .child(mlist.overflow_y_scrollbar());
+        }
+        if matches!(panel.page, Page::Search { .. } | Page::Links { .. }) {
+            dialog = dialog.footer_action(
+                UiButton::new(
+                    "knowledge-dock",
+                    label(en, "Dock to sidebar", "停靠到侧栏"),
+                    pal,
+                )
+                .tone(ButtonTone::Ghost)
+                .on_click(cx.listener(|wb, _, w, cx| wb.dock_from_knowledge_modal(w, cx))),
+            );
+        }
         if panel.result.is_some() {
             dialog = dialog.footer_action(
                 UiButton::new("knowledge-refresh", label(en, "Refresh", "刷新"), pal)
                     .tone(ButtonTone::Ghost)
                     .on_click(cx.listener(|wb, _, _, cx| wb.schedule_knowledge(false, cx))),
+            );
+        }
+        let has_dirty_saved = rename_error
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.is_dirty(cx) && t.path.is_some() && !t.conflict);
+        if has_dirty_saved {
+            dialog = dialog.footer_action(
+                UiButton::new(
+                    "knowledge-save-retry",
+                    label(en, "Save dirty tabs & retry", "保存已修改文稿并重试"),
+                    pal,
+                )
+                .tone(ButtonTone::Secondary)
+                .on_click(cx.listener(|wb, _, w, cx| wb.save_dirty_and_retry_rename(w, cx))),
             );
         }
         dialog = dialog.footer_action(

@@ -853,14 +853,9 @@ impl Element for Surface {
                 ));
             }
         }
+        let is_focused = focus.is_focused(window);
         for rect in selection_rects(rows, sel_range.clone()) {
-            window.paint_quad(fill(
-                rect,
-                Hsla {
-                    a: 0.18,
-                    ..rgb(p.accent).into()
-                },
-            ));
+            window.paint_quad(fill(rect, p.selection_bg_focused(is_focused)));
         }
         for row in rows.iter() {
             if row.table_index.is_some() && row.table_index != active_table {

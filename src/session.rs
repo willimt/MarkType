@@ -48,6 +48,17 @@ pub struct RecoveryDoc {
     pub view_mode: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedTabEntry {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub view_mode: String,
+    #[serde(default)]
+    pub cursor: usize,
+    #[serde(default)]
+    pub scroll_bits: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryJournal {
     pub version: u32,
@@ -58,6 +69,8 @@ pub struct RecoveryJournal {
     pub folder_root: Option<PathBuf>,
     #[serde(default)]
     pub recent_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub closed_tabs: Vec<ClosedTabEntry>,
     pub docs: Vec<RecoveryDoc>,
 }
 
@@ -69,6 +82,7 @@ impl Default for RecoveryJournal {
             active_tab: 0,
             folder_root: None,
             recent_paths: Vec::new(),
+            closed_tabs: Vec::new(),
             docs: Vec::new(),
         }
     }
@@ -1347,5 +1361,32 @@ mod tests {
         };
         assert!(!writer.write_if_newer(late).unwrap());
         assert!(!recovery_journal_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn closed_tabs_round_trip_and_missing_field_defaults_empty() {
+        let legacy: RecoveryJournal = serde_json::from_str(
+            r#"{"version":1,"generation":1,"active_tab":0,"folder_root":null,"recent_paths":[],"docs":[]}"#,
+        )
+        .unwrap();
+        assert!(legacy.closed_tabs.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = OrderedSessionWriter::new(dir.path().to_path_buf());
+        let journal = RecoveryJournal {
+            generation: 1,
+            closed_tabs: vec![ClosedTabEntry {
+                path: dir.path().join("note.md"),
+                view_mode: "source".into(),
+                cursor: 42,
+                scroll_bits: (-128.0f32).to_bits(),
+            }],
+            ..Default::default()
+        };
+        assert!(writer.write_if_newer(journal).unwrap());
+        let loaded = load_recovery_journal(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.closed_tabs.len(), 1);
+        assert_eq!(loaded.closed_tabs[0].view_mode, "source");
+        assert_eq!(loaded.closed_tabs[0].cursor, 42);
     }
 }

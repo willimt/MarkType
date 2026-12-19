@@ -89,6 +89,8 @@ impl Workbench {
             self.toc_hover = false;
             self.toc_resizing = None;
             self.toc_resize_hover = false;
+            self.prefs.toc_pinned = Some(self.toc_pinned);
+            self.persist_prefs();
         } else {
             self.toc_narrow_open = !self.toc_narrow_open;
         }

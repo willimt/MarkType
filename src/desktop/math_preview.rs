@@ -11,7 +11,10 @@
 //! - Horizontal scrolling for wide display equations while keeping the exact raw LaTeX
 //!   untouched in the ProseMirror document.
 
-use super::{theme::Palette, writer::Writer};
+use super::{
+    theme::{Palette, RADIUS_MD},
+    writer::Writer,
+};
 use gpui_kit::{
     component::{ActiveTheme, Sizable, scroll::ScrollableElement},
     prelude::*,
@@ -1879,20 +1882,21 @@ pub(super) fn render_math_block_preview(
                 }),
         )
         .when(!is_empty_math || !read_only, |d| {
+            let fp = p.floating();
             d.child(
                 div()
                     .absolute()
-                    .top(px(-12.))
-                    .right(px(10.))
+                    .top(px(8.))
+                    .right(px(8.))
                     .p(px(2.))
-                    .rounded(px(7.))
-                    .bg(rgb(p.paper))
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgb(fp.paper))
                     .border_1()
                     .border_color(Hsla {
                         a: 0.72,
-                        ..rgb(p.edge()).into()
+                        ..rgb(fp.edge()).into()
                     })
-                    .shadow_xs()
+                    .shadow_md()
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -1908,8 +1912,8 @@ pub(super) fn render_math_block_preview(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(rgb(p.muted))
-                                .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
+                                .text_color(rgb(fp.muted))
+                                .hover(move |s| s.bg(rgb(fp.hover)).text_color(rgb(fp.ink)))
                                 .tooltip(|w, c| {
                                     gpui_kit::component::tooltip::Tooltip::new(
                                         crate::desktop::editor_i18n::current().img_zoom_tip,
@@ -1930,7 +1934,7 @@ pub(super) fn render_math_block_preview(
                     })
                     .when(!read_only, |bar| {
                         bar.when(!is_empty_math, |b| {
-                            b.child(div().w(px(1.)).h(px(12.)).bg(rgb(p.edge())))
+                            b.child(div().w(px(1.)).h(px(12.)).bg(rgb(fp.edge())))
                         })
                         .child(
                             div()
@@ -1941,8 +1945,8 @@ pub(super) fn render_math_block_preview(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(rgb(p.muted))
-                                .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.accent)))
+                                .text_color(rgb(fp.muted))
+                                .hover(move |s| s.bg(rgb(fp.hover)).text_color(rgb(fp.accent)))
                                 .tooltip(|w, c| {
                                     gpui_kit::component::tooltip::Tooltip::new(
                                         crate::desktop::editor_i18n::current().edit_source,

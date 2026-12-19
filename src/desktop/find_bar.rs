@@ -95,16 +95,17 @@ pub(crate) fn render_find_bar(
         format!("{cur} / {}", state.matches.len())
     };
 
+    let fp = palette.floating();
     div()
         .id("find-bar")
         .occlude()
         .w_full()
-        .max_w(px(600.0))
+        .max_w(px(620.0))
         .p(px(8.0))
         .rounded(px(12.0))
-        .bg(Palette::hsla(palette.paper))
+        .bg(Palette::hsla(fp.paper))
         .border_1()
-        .border_color(Palette::hsla(palette.border))
+        .border_color(Palette::hsla(fp.border))
         .shadow_lg()
         .flex()
         .flex_col()
@@ -116,6 +117,7 @@ pub(crate) fn render_find_bar(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(4.0))
                 .when(!read_only, |row| {
@@ -123,6 +125,7 @@ pub(crate) fn render_find_bar(
                         UiButton::new("find-toggle-replace", tr(lang, "find.replace"), palette)
                             .scale(ButtonScale::Sm)
                             .tone(ButtonTone::Ghost)
+                            .tooltip(tr(lang, "find.toggle_replace_tip"))
                             .icon(if state.show_replace {
                                 IconName::ChevronDown
                             } else {
@@ -133,7 +136,7 @@ pub(crate) fn render_find_bar(
                 })
                 .child(
                     div()
-                        .min_w_0()
+                        .min_w(px(140.0))
                         .flex_1()
                         .child(UiTextField::new(query_input).small()),
                 )
@@ -152,6 +155,7 @@ pub(crate) fn render_find_bar(
                         } else {
                             ButtonTone::Ghost
                         })
+                        .tooltip(tr(lang, "find.case_sensitive"))
                         .on_click(move |_, w, cx| on_toggle_case(w, cx)),
                 )
                 .child(
@@ -162,6 +166,7 @@ pub(crate) fn render_find_bar(
                         } else {
                             ButtonTone::Ghost
                         })
+                        .tooltip(tr(lang, "find.whole_word"))
                         .on_click(move |_, w, cx| on_toggle_word(w, cx)),
                 )
                 .child(
@@ -172,6 +177,7 @@ pub(crate) fn render_find_bar(
                         } else {
                             ButtonTone::Ghost
                         })
+                        .tooltip(tr(lang, "find.regex"))
                         .on_click(move |_, w, cx| on_toggle_regex(w, cx)),
                 )
                 .child(
@@ -182,6 +188,7 @@ pub(crate) fn render_find_bar(
                         } else {
                             ButtonTone::Ghost
                         })
+                        .tooltip(tr(lang, "find.selection_scope"))
                         .on_click(move |_, w, cx| on_toggle_scope(w, cx)),
                 )
                 .child(
@@ -189,6 +196,7 @@ pub(crate) fn render_find_bar(
                         .scale(ButtonScale::Sm)
                         .tone(ButtonTone::Ghost)
                         .icon(IconName::ArrowUp)
+                        .tooltip(format!("{} (Shift+F3)", tr(lang, "find.prev")))
                         .on_click(move |_, w, cx| on_prev(w, cx)),
                 )
                 .child(
@@ -196,6 +204,7 @@ pub(crate) fn render_find_bar(
                         .scale(ButtonScale::Sm)
                         .tone(ButtonTone::Ghost)
                         .icon(IconName::ArrowDown)
+                        .tooltip(format!("{} (F3)", tr(lang, "find.next")))
                         .on_click(move |_, w, cx| on_next(w, cx)),
                 )
                 .child(
@@ -203,6 +212,7 @@ pub(crate) fn render_find_bar(
                         .scale(ButtonScale::Sm)
                         .tone(ButtonTone::Ghost)
                         .icon(IconName::X)
+                        .tooltip(format!("{} (Esc)", tr(lang, "dialogs.close")))
                         .on_click(move |_, w, cx| on_close(w, cx)),
                 ),
         )

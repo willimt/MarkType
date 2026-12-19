@@ -1,7 +1,7 @@
 use super::{assets::icon, theme::Palette};
 use gpui_kit::{
     component::{
-        Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
     },
     prelude::*,
@@ -64,6 +64,11 @@ impl IconButton {
     pub fn compact(mut self) -> Self {
         self.glyph_size = 15.5;
         self.button = self.button.size(px(28.)).rounded(px(7.));
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.button = self.button.disabled(disabled);
         self
     }
 

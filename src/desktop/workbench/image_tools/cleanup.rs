@@ -42,6 +42,7 @@ impl Candidate {
 pub(super) struct Inventory {
     pub items: Vec<Candidate>,
     pub documents: usize,
+    pub skipped_links: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -210,7 +211,8 @@ impl Workspace {
                 let path = entry.map_err(|_| self.incomplete())?.path();
                 let meta = fs::symlink_metadata(&path).map_err(|_| self.incomplete())?;
                 if link(&meta) {
-                    return Err(self.incomplete());
+                    inventory.skipped_links += 1;
+                    continue;
                 }
                 if meta.is_dir() {
                     if path
@@ -483,5 +485,32 @@ mod tests {
         assert!(scope.scan(&AtomicBool::new(false)).is_err());
         assert!(Workspace::new(dir.path(), "../assets", true).is_err());
         assert!(scope.scan(&AtomicBool::new(true)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_workspace_are_safely_skipped_without_aborting_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join(picture(0)), b"unused").unwrap();
+        std::os::unix::fs::symlink(dir.path(), assets.join("loop")).unwrap();
+        let mut scope = Workspace::new(dir.path(), "assets", true).unwrap();
+        let inv = scope.scan(&AtomicBool::new(false)).unwrap();
+        assert_eq!(inv.skipped_links, 1);
+        assert_eq!(inv.items.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_symlink_check_preserves_regular_asset_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join(picture(0)), b"unused").unwrap();
+        let mut scope = Workspace::new(dir.path(), "assets", true).unwrap();
+        let inv = scope.scan(&AtomicBool::new(false)).unwrap();
+        assert_eq!(inv.skipped_links, 0);
+        assert_eq!(inv.items.len(), 1);
     }
 }

@@ -87,7 +87,12 @@ impl Plan {
         let source = self.source();
         self.check_file(&self.old)?;
         verify(&self.old, &source.original.sha256_hex, self.en)?;
-        let stage = Staging::create(self.old.parent().expect("saved workspace file"))?;
+        if let Some(parent) = self.new.parent()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let stage = Staging::create(&self.root)?;
         // Most notes contain no self-links. Preserve file identity, hard
         // links, metadata and permissions by moving the original in that case.
         let moved = source.before == source.after;

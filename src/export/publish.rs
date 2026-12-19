@@ -5,9 +5,9 @@ mod network;
 mod preflight;
 mod scan;
 
-pub(crate) use assets::{BundleReport, MergedDocument, bundle, merge};
+pub(crate) use assets::{BundleReport, MergedDocument, bundle, bundle_markdown_name, merge};
 pub(crate) use network::Web;
-pub(crate) use preflight::{CheckReport, preflight};
+pub(crate) use preflight::{CheckReport, QuickFix, preflight};
 
 use crate::{export::decode_image_path, storage};
 use std::{

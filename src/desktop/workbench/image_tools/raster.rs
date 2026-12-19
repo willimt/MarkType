@@ -22,6 +22,7 @@ pub(in crate::desktop::workbench) struct UploadOptions {
     pub compress: bool,
     pub webp: bool,
     pub max_width: u32,
+    pub quality: u8,
 }
 
 impl UploadOptions {
@@ -32,6 +33,15 @@ impl UploadOptions {
             max_width: prefs
                 .upload_max_width
                 .min(crate::image_size::MAX_IMAGE_WIDTH),
+            quality: 82,
+        }
+    }
+
+    pub fn effective_quality(self) -> u8 {
+        if self.quality == 0 {
+            82
+        } else {
+            self.quality.clamp(50, 95)
         }
     }
 
@@ -153,11 +163,16 @@ fn decode(payload: &ImagePayload, english: bool) -> Result<DynamicImage, String>
     Ok(image)
 }
 
-fn encode(image: DynamicImage, format: MediaFormat, compress: bool) -> image::ImageResult<Vec<u8>> {
+fn encode(
+    image: DynamicImage,
+    format: MediaFormat,
+    compress: bool,
+    quality: u8,
+) -> image::ImageResult<Vec<u8>> {
     let mut bytes = Vec::new();
     match format {
         MediaFormat::Jpeg => {
-            JpegEncoder::new_with_quality(&mut bytes, if compress { 82 } else { 94 })
+            JpegEncoder::new_with_quality(&mut bytes, if compress { quality } else { 94 })
                 .encode_image(&image.into_rgb8())?;
         }
         MediaFormat::Png => {
@@ -244,8 +259,13 @@ impl Edit {
                 size,
             });
         }
-        let bytes = encode(image, format, self.output.compress)
-            .map_err(|_| tr_image(english, "图片编码失败。", "Could not encode this image."))?;
+        let bytes = encode(
+            image,
+            format,
+            self.output.compress,
+            self.output.effective_quality(),
+        )
+        .map_err(|_| tr_image(english, "图片编码失败。", "Could not encode this image."))?;
         let payload = if same && bytes.len() >= source.bytes.len() {
             source.clone()
         } else {
@@ -272,7 +292,7 @@ mod tests {
     fn sample() -> ImagePayload {
         let image = RgbaImage::from_fn(12, 8, |x, y| Rgba([x as u8, y as u8, 200, 80]));
         ImagePayload {
-            bytes: encode(DynamicImage::ImageRgba8(image), MediaFormat::Png, false).unwrap(),
+            bytes: encode(DynamicImage::ImageRgba8(image), MediaFormat::Png, false, 82).unwrap(),
             format: MediaFormat::Png,
             alt: "图注".into(),
             original_name: None,
@@ -314,6 +334,7 @@ mod tests {
             DynamicImage::ImageLuma16(original.clone()),
             MediaFormat::Png,
             false,
+            90,
         )
         .unwrap();
         let result = Edit {
@@ -382,6 +403,7 @@ mod tests {
             webp: true,
             compress: true,
             max_width: 10,
+            quality: 0,
         };
         for (fmt, bytes) in [
             (MediaFormat::Gif, b"GIF89a".as_slice()),

@@ -1,6 +1,29 @@
-//! Command Palette (`Ctrl+P`) with quick workspace file search and Shortcuts Help modal.
+//! Command Palette (`Ctrl+P`) with mode prefixes, fuzzy ranking, and full Shortcuts Help.
 
 use super::*;
+use crate::preferences::match_workspace_query;
+use gpui_kit::component::scroll::ScrollableElement;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteScope {
+    All,
+    Commands,
+    Headings,
+    Files,
+}
+
+fn parse_palette_query(raw: &str) -> (PaletteScope, &str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        (PaletteScope::Commands, rest.trim_start())
+    } else if let Some(rest) = trimmed.strip_prefix('@') {
+        (PaletteScope::Headings, rest.trim_start())
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        (PaletteScope::Files, rest.trim_start())
+    } else {
+        (PaletteScope::All, trimmed)
+    }
+}
 
 impl Workbench {
     pub(super) fn build_command_palette_rows(
@@ -15,67 +38,187 @@ impl Workbench {
         } else {
             (Rc::default(), ViewMode::LivePreview)
         };
-        let query = self
-            .cmd_palette_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        let query_path = query.replace('\\', "/");
+        let raw_query = self.cmd_palette_input.read(cx).value().to_string();
+        let (scope, query) = parse_palette_query(&raw_query);
+        let query_norm = query.replace('\\', "/");
 
-        let mut rows: Vec<(String, String, UiCb)> = Vec::new();
-        for (i, title) in self.tab_display_labels().into_iter().enumerate() {
-            let tab = &self.tabs[i];
-            let title = if tab.path.is_none() {
-                tab.document_identity(cx)
+        let mut scored: Vec<(u32, usize, String, String, UiCb)> = Vec::new();
+        let mut seq = 0usize;
+        let mut push_candidate = |label: String, hint: String, cb: UiCb, alt: &str| -> bool {
+            if query.is_empty() {
+                scored.push((0, seq, label, hint, cb));
+                seq += 1;
+                return true;
+            }
+            let s1 = match_workspace_query(&label, alt, query);
+            let s2 = match_workspace_query(&label, &hint, &query_norm);
+            if let Some(score) = match (s1, s2) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            } {
+                scored.push((score, seq, label, hint, cb));
+                seq += 1;
+                true
             } else {
-                title
+                false
+            }
+        };
+
+        // 1. Open Tabs (Files scope or All)
+        if matches!(scope, PaletteScope::All | PaletteScope::Files) {
+            for (i, title) in self.tab_display_labels().into_iter().enumerate() {
+                let tab = &self.tabs[i];
+                let title = if tab.path.is_none() {
+                    tab.document_identity(cx)
+                } else {
+                    title
+                };
+                let ent = cx.entity();
+                let prefix = if english {
+                    "Switch Tab: "
+                } else {
+                    "切换文档："
+                };
+                let alt = tab.path.as_deref().map(display_path).unwrap_or_default();
+                push_candidate(
+                    format!("{prefix}{title}"),
+                    "Tab".into(),
+                    Rc::new(move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.overlay = OverlayKind::None;
+                            wb.switch_to_tab(i, w, cx);
+                        });
+                    }),
+                    &alt,
+                );
+            }
+        }
+
+        // 2. Active Document Headings (Headings scope or All, capped when query is empty)
+        if matches!(scope, PaletteScope::All | PaletteScope::Headings) {
+            let max_empty = if scope == PaletteScope::Headings {
+                usize::MAX
+            } else {
+                8
             };
+            let iter = active_headings.iter();
+            let items: Vec<_> = if query.is_empty() {
+                iter.take(max_empty).cloned().collect()
+            } else {
+                iter.cloned().collect()
+            };
+            for (pos, level, title) in items {
+                let ent = cx.entity();
+                let prefix = if english {
+                    "Jump Heading: "
+                } else {
+                    "跳转标题："
+                };
+                push_candidate(
+                    format!("{prefix}{title}"),
+                    format!("H{level}"),
+                    Rc::new(move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.overlay = OverlayKind::None;
+                            wb.remember_location(cx);
+                            if let Some(t) = wb.tabs.get(wb.active_tab) {
+                                t.writer.update(cx, |v, cx| {
+                                    v.jump_to_outline_pos(pos, w, cx);
+                                    v.focus(w, cx);
+                                });
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    "",
+                );
+            }
+        }
+
+        // 3. Core Commands & Writing Tools (Commands scope or All)
+        if matches!(scope, PaletteScope::All | PaletteScope::Commands) {
+            let mut cmd_rows: Vec<(String, String, UiCb)> = Vec::new();
             let ent = cx.entity();
-            let prefix = if english {
-                "Switch Tab: "
-            } else {
-                "切换文档："
-            };
-            rows.push((
-                format!("{prefix}{title}"),
-                "Tab".into(),
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.new_doc"),
+                self.format_shortcut_hint("new_doc"),
                 Rc::new(move |w, cx| {
                     ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
-                        wb.switch_to_tab(i, w, cx);
+                        wb.new_document(w, cx);
                     });
                 }),
             ));
-        }
-        for &(pos, level, ref title) in active_headings.iter() {
             let ent = cx.entity();
-            let prefix = if english {
-                "Jump Heading: "
-            } else {
-                "跳转标题："
-            };
-            rows.push((
-                format!("{prefix}{title}"),
-                format!("H{level}"),
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.open_doc"),
+                self.format_shortcut_hint("open_doc"),
                 Rc::new(move |w, cx| {
                     ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
-                        wb.remember_location(cx);
-                        if let Some(t) = wb.tabs.get(wb.active_tab) {
-                            t.writer.update(cx, |v, cx| {
-                                v.jump_to_outline_pos(pos, w, cx);
-                                v.focus(w, cx);
-                            });
-                        }
-                        cx.notify();
+                        wb.prompt_open_file(w, cx);
                     });
                 }),
             ));
-        }
-        {
             let ent = cx.entity();
-            rows.push((
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.open_folder"),
+                self.format_shortcut_hint("open_folder"),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.prompt_open_folder(w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.save_doc"),
+                self.format_shortcut_hint("save_doc"),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.save_active_tab(w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.save_as"),
+                self.format_shortcut_hint("save_as"),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.save_tab_at(wb.active_tab, true, w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.save_all"),
+                format_shortcut_display("ctrl-alt-s"),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.save_all_tabs(w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.close_doc"),
+                self.format_shortcut_hint("close_doc"),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.close_tab_request(wb.active_tab, w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
                 tr(self.prefs.language, "menu.export_typst"),
                 self.format_shortcut_hint("export_typst"),
                 Rc::new(move |w, cx| {
@@ -85,19 +228,19 @@ impl Workbench {
                     });
                 }),
             ));
-            let ent2 = cx.entity();
-            rows.push((
+            let ent = cx.entity();
+            cmd_rows.push((
                 tr(self.prefs.language, "menu.export_html"),
                 self.format_shortcut_hint("export_html"),
                 Rc::new(move |w, cx| {
-                    ent2.update(cx, |wb, cx| {
+                    ent.update(cx, |wb, cx| {
                         wb.open_export_dialog(ExportFormat::Html, cx);
                         wb.sync_export_inputs(w, cx);
                     });
                 }),
             ));
-            let ent3 = cx.entity();
-            rows.push((
+            let ent = cx.entity();
+            cmd_rows.push((
                 if english {
                     "Toggle Live Preview / Source View".into()
                 } else {
@@ -105,7 +248,7 @@ impl Workbench {
                 },
                 self.format_shortcut_hint("toggle_source"),
                 Rc::new(move |_, cx| {
-                    ent3.update(cx, |wb, cx| {
+                    ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
                         let next = if active_mode == ViewMode::Source {
                             ViewMode::LivePreview
@@ -116,8 +259,8 @@ impl Workbench {
                     });
                 }),
             ));
-            let ent4 = cx.entity();
-            rows.push((
+            let ent = cx.entity();
+            cmd_rows.push((
                 if english {
                     "Toggle Reading / Edit Mode".into()
                 } else {
@@ -125,18 +268,32 @@ impl Workbench {
                 },
                 format_shortcut_display("ctrl-shift-r"),
                 Rc::new(move |_, cx| {
-                    ent4.update(cx, |wb, cx| {
+                    ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
                         wb.toggle_reading_mode(cx);
                     });
                 }),
             ));
-            let ent5 = cx.entity();
-            rows.push((
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.toggle_sidebar"),
+                self.format_shortcut_hint("toggle_sidebar"),
+                Rc::new(move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.sidebar_open = !wb.sidebar_open;
+                        wb.sidebar_resizing = None;
+                        wb.sidebar_resize_hover = false;
+                        cx.notify();
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
                 tr(self.prefs.language, "menu.toggle_toc"),
                 format_shortcut_display("ctrl-shift-l"),
                 Rc::new(move |window, cx| {
-                    ent5.update(cx, |wb, cx| {
+                    ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
                         let vp_w = f32::from(window.viewport_size().width);
                         let sb_w = if wb.sidebar_open {
@@ -150,135 +307,298 @@ impl Workbench {
                     });
                 }),
             ));
-            let ent_toc_side = cx.entity();
+            let ent = cx.entity();
             let (move_toc_key, next_toc_pos) = match self.prefs.toc_position {
                 TocPosition::Right => ("toc.move_left", TocPosition::Left),
                 TocPosition::Left => ("toc.move_right", TocPosition::Right),
             };
-            rows.push((
+            cmd_rows.push((
                 tr(self.prefs.language, move_toc_key),
                 String::new(),
                 Rc::new(move |_, cx| {
-                    ent_toc_side.update(cx, |wb, cx| {
+                    ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
                         wb.set_toc_position(next_toc_pos, cx);
                     });
                 }),
             ));
-            let ent6 = cx.entity();
-            rows.push((
+            let ent = cx.entity();
+            cmd_rows.push((
+                self.tool_text("折叠全部章节", "Fold All Sections").into(),
+                String::new(),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.fold_all_sections(w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                self.tool_text("展开全部章节", "Unfold All Sections").into(),
+                String::new(),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.unfold_all_sections(w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                self.tool_text("切换段落聚焦模式", "Toggle Paragraph Focus")
+                    .into(),
+                self.format_shortcut_hint("paragraph_focus"),
+                Rc::new(move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.toggle_paragraph_focus_pref(cx);
+                        cx.notify();
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                self.tool_text("切换打字机模式", "Toggle Typewriter Mode")
+                    .into(),
+                self.format_shortcut_hint("typewriter"),
+                Rc::new(move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.toggle_typewriter_pref(cx);
+                        cx.notify();
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                self.tool_text("切换专注模式（隐藏外框）", "Toggle Zen Mode")
+                    .into(),
+                format_shortcut_display("f11"),
+                Rc::new(move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.toggle_zen_mode(cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "find.find_placeholder")
+                    .trim_end_matches("...")
+                    .to_owned(),
+                self.format_shortcut_hint("find_replace"),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.open_find(false, w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "chrome.search_tooltip"),
+                self.format_shortcut_hint("open_replace"),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.open_find(true, w, cx);
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                self.tool_text("切换浅色 / 深色 / 跟随系统", "Cycle Appearance Theme")
+                    .into(),
+                String::new(),
+                Rc::new(move |w, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::None;
+                        wb.prefs.appearance = match wb.prefs.appearance {
+                            AppearanceMode::Light => AppearanceMode::Dark,
+                            AppearanceMode::Dark => AppearanceMode::System,
+                            AppearanceMode::System => AppearanceMode::Light,
+                        };
+                        wb.persist_prefs();
+                        wb.sync_theme(w, cx);
+                        cx.notify();
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
                 tr(self.prefs.language, "menu.switch_workspace"),
                 self.format_shortcut_hint("switch_workspace"),
                 Rc::new(move |w, cx| {
-                    ent6.update(cx, |wb, cx| {
+                    ent.update(cx, |wb, cx| {
                         wb.open_workspace_switcher(w, cx);
                     });
                 }),
             ));
-            let ent7 = cx.entity();
-            rows.push((
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.settings"),
+                self.format_shortcut_hint("settings"),
+                Rc::new(move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.sync_export_templates();
+                        wb.open_font_picker = None;
+                        wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                        cx.notify();
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
+                tr(self.prefs.language, "menu.shortcuts_help"),
+                self.format_shortcut_hint("shortcuts_help"),
+                Rc::new(move |_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.overlay = OverlayKind::ShortcutsHelp;
+                        cx.notify();
+                    });
+                }),
+            ));
+            let ent = cx.entity();
+            cmd_rows.push((
                 tr(self.prefs.language, "menu.check_updates"),
                 format!("v{CURRENT_VERSION}"),
                 Rc::new(move |_, cx| {
-                    ent7.update(cx, |wb, cx| {
+                    ent.update(cx, |wb, cx| {
                         wb.start_update_check(true, false, cx);
                     });
                 }),
             ));
+
+            self.append_tools(&mut cmd_rows, cx);
+            for (lbl, hint, cb) in cmd_rows {
+                push_candidate(lbl, hint, cb, "");
+            }
         }
 
-        self.append_tools(&mut rows, cx);
-        let mut filtered: Vec<(String, String, UiCb)> = rows
-            .into_iter()
-            .filter(|(l, _, _)| query.is_empty() || l.to_lowercase().contains(&query))
-            .collect();
-
-        // Append closed workspace files for fast keyboard navigation (`Ctrl+P`).
-        if let Some(root) = self.folder_root.as_deref() {
-            let file_prefix = if english {
-                "Open File: "
-            } else {
-                "打开文件："
-            };
-            let open_paths: HashSet<_> = self
+        // 4. Closed workspace files & non-workspace recent files (Files scope or All)
+        if matches!(scope, PaletteScope::All | PaletteScope::Files) {
+            let mut seen_paths: HashSet<_> = self
                 .tabs
                 .iter()
                 .filter_map(|t| t.path.as_deref())
                 .map(crate::preferences::workspace_path_key)
                 .collect();
-            let mut added_files = 0usize;
-            for entry in self.folder_entries.iter().filter(|e| !e.is_dir) {
-                if query.is_empty() && added_files >= 15 {
-                    break;
+
+            if let Some(root) = self.folder_root.as_deref() {
+                let file_prefix = if english {
+                    "Open File: "
+                } else {
+                    "打开文件："
+                };
+                let mut added_files = 0usize;
+                for entry in self.folder_entries.iter().filter(|e| !e.is_dir) {
+                    if query.is_empty() && scope != PaletteScope::Files && added_files >= 15 {
+                        break;
+                    }
+                    let key = crate::preferences::workspace_path_key(&entry.path);
+                    if !seen_paths.insert(key) {
+                        continue;
+                    }
+                    let rel_hint = entry
+                        .path
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| entry.name.clone());
+                    let label = format!("{file_prefix}{}", entry.name);
+                    let file_path = entry.path.clone();
+                    let ent_f = cx.entity();
+                    if push_candidate(
+                        label,
+                        rel_hint.clone(),
+                        Rc::new(move |w, cx| {
+                            let path = file_path.clone();
+                            ent_f.update(cx, |wb, cx| {
+                                wb.overlay = OverlayKind::None;
+                                wb.open_selected_file(path, w, cx);
+                                cx.notify();
+                            });
+                        }),
+                        &rel_hint,
+                    ) {
+                        added_files += 1;
+                    }
                 }
-                if open_paths.contains(&crate::preferences::workspace_path_key(&entry.path)) {
+            }
+
+            let recent_prefix = if english {
+                "Recent File: "
+            } else {
+                "最近文件："
+            };
+            for recent in &self.recent_paths {
+                let key = crate::preferences::workspace_path_key(recent);
+                if !seen_paths.insert(key) || !recent.is_file() {
                     continue;
                 }
-                let rel_hint = entry
-                    .path
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|| entry.name.clone());
-                let label = format!("{file_prefix}{}", entry.name);
-                if !query.is_empty()
-                    && !label.to_lowercase().contains(&query)
-                    && !rel_hint.to_lowercase().contains(&query_path)
-                {
-                    continue;
-                }
-                added_files += 1;
-                let file_path = entry.path.clone();
-                let ent_f = cx.entity();
-                filtered.push((
+                let name = recent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let path_disp = display_path(recent);
+                let label = format!("{recent_prefix}{name}");
+                let target = recent.clone();
+                let ent_r = cx.entity();
+                push_candidate(
                     label,
-                    rel_hint,
+                    path_disp.clone(),
                     Rc::new(move |w, cx| {
-                        let path = file_path.clone();
-                        ent_f.update(cx, |wb, cx| {
+                        let path = target.clone();
+                        ent_r.update(cx, |wb, cx| {
                             wb.overlay = OverlayKind::None;
                             wb.open_selected_file(path, w, cx);
                             cx.notify();
                         });
                     }),
-                ));
+                    &path_disp,
+                );
             }
         }
 
-        let ws_prefix = tr(self.prefs.language, "workspace.switch_prefix");
-        for ws in &self.prefs.recent_workspaces {
-            if self
-                .folder_root
-                .as_deref()
-                .is_some_and(|cur| same_workspace_path(cur, &ws.path))
-            {
-                continue;
+        // 5. Recent Workspaces (All scope)
+        if scope == PaletteScope::All {
+            let ws_prefix = tr(self.prefs.language, "workspace.switch_prefix");
+            for ws in &self.prefs.recent_workspaces {
+                if self
+                    .folder_root
+                    .as_deref()
+                    .is_some_and(|cur| same_workspace_path(cur, &ws.path))
+                {
+                    continue;
+                }
+                let ws_name = Self::workspace_display_name(&ws.path);
+                let label = format!("{ws_prefix}{ws_name}");
+                let path_disp = display_path(&ws.path);
+                let target_dir = ws.path.clone();
+                let ent_ws = cx.entity();
+                push_candidate(
+                    label,
+                    path_disp.clone(),
+                    Rc::new(move |w, cx| {
+                        let dir = target_dir.clone();
+                        ent_ws.update(cx, |wb, cx| {
+                            wb.switch_to_workspace(dir, w, cx);
+                        });
+                    }),
+                    &path_disp,
+                );
             }
-            let ws_name = Self::workspace_display_name(&ws.path);
-            let label = format!("{ws_prefix}{ws_name}");
-            let path_disp = display_path(&ws.path);
-            let path_norm = path_disp.replace('\\', "/").to_lowercase();
-            if !query.is_empty()
-                && !label.to_lowercase().contains(&query)
-                && !path_norm.contains(&query_path)
-            {
-                continue;
-            }
-            let target_dir = ws.path.clone();
-            let ent_ws = cx.entity();
-            filtered.push((
-                label,
-                path_disp,
-                Rc::new(move |w, cx| {
-                    let dir = target_dir.clone();
-                    ent_ws.update(cx, |wb, cx| {
-                        wb.switch_to_workspace(dir, w, cx);
-                    });
-                }),
-            ));
         }
 
-        filtered
+        if !query.is_empty() {
+            scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        scored
+            .into_iter()
+            .map(|(_, _, lbl, hint, cb)| (lbl, hint, cb))
+            .collect()
     }
 
     pub(super) fn render_command_palette_overlay(
@@ -355,15 +675,32 @@ impl Workbench {
         };
 
         let ent_d = cx.entity();
+        let hint_text = if lang.is_english() {
+            "Tip: > Commands  ·  @ Headings  ·  # Files"
+        } else {
+            "提示：> 筛选命令  ·  @ 筛选标题  ·  # 筛选文件"
+        };
         UiDialog::new("cmd-palette-dlg", tr(lang, "menu.command_palette"), pal)
-            .width(520.0)
+            .width(540.0)
             .on_dismiss(move |_, cx| {
                 ent_d.update(cx, |wb, cx| {
                     wb.overlay = OverlayKind::None;
                     cx.notify();
                 });
             })
-            .child(UiTextField::new(&self.cmd_palette_input))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(UiTextField::new(&self.cmd_palette_input))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(Palette::hsla(pal.muted))
+                            .child(hint_text),
+                    ),
+            )
             .child(list_area)
             .into_any_element()
     }
@@ -374,63 +711,245 @@ impl Workbench {
         pal: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let mut grid = div().grid().grid_cols(2).gap(px(8.0));
-        for spec in CUSTOMIZABLE_SHORTCUTS {
-            let lbl = if lang.is_english() {
-                spec.label_en
-            } else {
-                spec.label_zh
-            };
-            let key = self
-                .prefs
-                .effective_shortcut(spec.id)
-                .unwrap_or(spec.default_win);
-            grid = grid.child(
+        let english = lang.is_english();
+        let custom_key = |id: &str, fallback: &str| {
+            self.prefs
+                .effective_shortcut(id)
+                .unwrap_or(fallback)
+                .to_owned()
+        };
+
+        type ShortcutGroup<'a> = (&'a str, &'a str, Vec<(String, String)>);
+        let groups: [ShortcutGroup<'_>; 4] = [
+            (
+                "文档与标签",
+                "Documents & Tabs",
+                vec![
+                    (tr(lang, "menu.new_doc"), custom_key("new_doc", "ctrl-n")),
+                    (tr(lang, "menu.open_doc"), custom_key("open_doc", "ctrl-o")),
+                    (
+                        tr(lang, "menu.open_folder"),
+                        custom_key("open_folder", "ctrl-shift-o"),
+                    ),
+                    (
+                        tr(lang, "menu.switch_workspace"),
+                        custom_key("switch_workspace", "ctrl-alt-o"),
+                    ),
+                    (tr(lang, "menu.save_doc"), custom_key("save_doc", "ctrl-s")),
+                    (
+                        tr(lang, "menu.save_as"),
+                        custom_key("save_as", "ctrl-shift-s"),
+                    ),
+                    (tr(lang, "menu.save_all"), "ctrl-alt-s".into()),
+                    (
+                        tr(lang, "menu.close_doc"),
+                        custom_key("close_doc", "ctrl-w"),
+                    ),
+                    (
+                        self.tool_text("重新打开关闭的标签", "Reopen Closed Tab")
+                            .into(),
+                        "ctrl-shift-t".into(),
+                    ),
+                    (
+                        self.tool_text("切换下一 / 上一标签", "Next / Previous Tab")
+                            .into(),
+                        "ctrl-tab".into(),
+                    ),
+                    (
+                        self.tool_text("直达第 1–9 个标签", "Activate Tab 1–9")
+                            .into(),
+                        "alt-1".into(),
+                    ),
+                ],
+            ),
+            (
+                "导航与面板",
+                "Navigation & Panels",
+                vec![
+                    (
+                        tr(lang, "menu.command_palette"),
+                        custom_key("command_palette", "ctrl-p"),
+                    ),
+                    (
+                        tr(lang, "menu.toggle_sidebar"),
+                        custom_key("toggle_sidebar", "ctrl-\\"),
+                    ),
+                    (tr(lang, "menu.toggle_toc"), "ctrl-shift-l".into()),
+                    (
+                        self.tool_text("工作区全文搜索", "Workspace Search").into(),
+                        "ctrl-shift-f".into(),
+                    ),
+                    (
+                        self.tool_text("返回 / 前进位置", "Navigate Back / Forward")
+                            .into(),
+                        "ctrl-alt-left".into(),
+                    ),
+                    (
+                        tr(lang, "find.find_placeholder")
+                            .trim_end_matches("...")
+                            .to_owned(),
+                        custom_key("find_replace", "ctrl-f"),
+                    ),
+                    (
+                        tr(lang, "find.replace"),
+                        custom_key("open_replace", "ctrl-h"),
+                    ),
+                    (
+                        format!("{} / {}", tr(lang, "find.next"), tr(lang, "find.prev")),
+                        "f3".into(),
+                    ),
+                ],
+            ),
+            (
+                "编辑与阅读模式",
+                "Editing & Modes",
+                vec![
+                    (
+                        self.tool_text("切换源码视图", "Toggle Source View").into(),
+                        custom_key("toggle_source", "ctrl-shift-m"),
+                    ),
+                    (
+                        self.tool_text("切换只读模式", "Toggle Reading Mode").into(),
+                        "ctrl-shift-r".into(),
+                    ),
+                    (
+                        self.tool_text("段落聚焦模式", "Paragraph Focus").into(),
+                        custom_key("paragraph_focus", "f8"),
+                    ),
+                    (
+                        self.tool_text("打字机模式", "Typewriter Mode").into(),
+                        custom_key("typewriter", "f9"),
+                    ),
+                    (
+                        self.tool_text("专注模式（隐藏外框）", "Zen Mode").into(),
+                        "f11".into(),
+                    ),
+                    (
+                        self.tool_text("插入 / 编辑链接", "Insert / Edit Link")
+                            .into(),
+                        "ctrl-k".into(),
+                    ),
+                    (
+                        self.tool_text("上移 / 下移当前块", "Move Block Up / Down")
+                            .into(),
+                        "alt-up".into(),
+                    ),
+                ],
+            ),
+            (
+                "工具、导出与系统",
+                "Tools, Export & App",
+                vec![
+                    (
+                        self.tool_text("写作工具箱", "Writing Toolbox").into(),
+                        "ctrl-alt-t".into(),
+                    ),
+                    (
+                        self.tool_text("从模板新建", "New from Template").into(),
+                        "ctrl-shift-n".into(),
+                    ),
+                    (
+                        self.tool_text("文本片段", "Snippets").into(),
+                        "ctrl-alt-j".into(),
+                    ),
+                    (
+                        self.tool_text("本地版本历史", "Local History").into(),
+                        "ctrl-alt-h".into(),
+                    ),
+                    (
+                        self.tool_text("图片管理", "Manage Images").into(),
+                        "ctrl-alt-i".into(),
+                    ),
+                    (
+                        tr(lang, "menu.export_html"),
+                        custom_key("export_html", "ctrl-shift-e"),
+                    ),
+                    (
+                        tr(lang, "menu.export_typst"),
+                        custom_key("export_typst", "ctrl-shift-p"),
+                    ),
+                    (tr(lang, "menu.settings"), custom_key("settings", "ctrl-,")),
+                    (
+                        tr(lang, "menu.shortcuts_help"),
+                        custom_key("shortcuts_help", "ctrl-/"),
+                    ),
+                    (tr(lang, "menu.quit"), custom_key("quit", "ctrl-q")),
+                ],
+            ),
+        ];
+
+        let mut content = div()
+            .id("shortcuts-help-body")
+            .max_h(px(400.0))
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .gap(px(14.0));
+        for (zh, en, items) in groups {
+            let mut grid = div().grid().grid_cols(2).gap(px(8.0));
+            for (lbl, binding) in items {
+                grid = grid.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(Palette::hsla(pal.surface))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .text_color(Palette::hsla(pal.ink))
+                                .child(lbl),
+                        )
+                        .child(UiKbd::new(format_shortcut_display(&binding), pal).keycap()),
+                );
+            }
+            content = content.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(Palette::hsla(pal.surface))
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(13.5))
-                            .text_color(Palette::hsla(pal.ink))
-                            .child(lbl),
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::hsla(pal.accent))
+                            .child(if english { en } else { zh }),
                     )
-                    .child(UiKbd::new(format_shortcut_display(key), pal).keycap()),
+                    .child(grid),
             );
         }
+
         let ent_d = cx.entity();
         UiDialog::new("shortcuts-dlg", tr(lang, "menu.shortcuts_help"), pal)
-            .width(620.0)
+            .width(660.0)
             .on_dismiss(move |_, cx| {
                 ent_d.update(cx, |wb, cx| {
                     wb.overlay = OverlayKind::None;
                     cx.notify();
                 });
             })
-            .child(grid)
+            .child(content)
             .footer_action(
                 UiButton::new(
                     "sc-help-customize",
                     tr(lang, "settings.customize_shortcuts"),
                     pal,
                 )
-                .tone(ButtonTone::Ghost)
-                .icon(IconName::Settings)
-                .on_click(cx.listener(|wb, _, window, cx| {
-                    wb.sync_export_templates();
+                .tone(ButtonTone::Secondary)
+                .on_click(cx.listener(|wb, _, _, cx| {
                     wb.open_font_picker = None;
                     wb.overlay = OverlayKind::Settings(SettingsTab::Shortcuts);
-                    window.focus(&wb.wb_focus, cx);
                     cx.notify();
                 })),
             )
             .footer_action(
-                UiButton::new("sc-help-ok", tr(lang, "dialogs.close"), pal)
+                UiButton::new("sc-help-close", tr(lang, "dialogs.close"), pal)
                     .tone(ButtonTone::Primary)
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.overlay = OverlayKind::None;

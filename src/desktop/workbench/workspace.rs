@@ -103,6 +103,7 @@ impl Workbench {
                 }
                 wb.folder_scan = None;
                 wb.folder_entries = result.entries;
+                wb.sync_wiki_targets_to_tabs(cx);
                 if result.unreadable > 0 {
                     let count = result.unreadable;
                     let msg = if wb.prefs.language.is_english() {
@@ -435,6 +436,7 @@ impl Workbench {
         self.folder_root = None;
         self.folder_scan = None;
         self.folder_entries.clear();
+        self.sync_wiki_targets_to_tabs(cx);
         self.collapsed_folders.clear();
         self.sidebar_filter_input
             .update(cx, |i, cx| i.set_value("", window, cx));

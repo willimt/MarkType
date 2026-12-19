@@ -297,3 +297,34 @@ fn ordinary_rename_preserves_file_identity_and_existing_hard_links() {
     fs::write(&plan.new, "still linked").unwrap();
     assert_eq!(fs::read_to_string(&alias).unwrap(), "still linked");
 }
+
+#[test]
+fn folder_move_rewrites_incoming_and_outgoing_relative_links_and_rejects_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    let old = root.join("old.md");
+    let target = root.join("other.md");
+    let referrer = root.join("sub/ref.md");
+    fs::write(&target, "# Other\n").unwrap();
+    fs::write(&old, "See [Other](other.md) and [[old]]").unwrap();
+    fs::write(&referrer, "Link [Old](../old.md)").unwrap();
+
+    let ws = fixture(root, "old.md");
+    assert!(preview(&ws, "../escape", &|| false).is_err());
+    assert!(preview(&ws, "guides/CON.md", &|| false).is_err());
+
+    let plan = preview(&ws, "guides/moved", &|| false).unwrap();
+    assert_eq!(plan.new, root.join("guides/moved.md"));
+    let saved = plan.commit().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(!old.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("guides/moved.md")).unwrap(),
+        "See [Other](../other.md) and [[moved]]"
+    );
+    assert_eq!(
+        fs::read_to_string(&referrer).unwrap(),
+        "Link [Old](../guides/moved.md)"
+    );
+}

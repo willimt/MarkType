@@ -1,6 +1,8 @@
-use crate::desktop::theme::Palette;
+use crate::desktop::theme::{Palette, RADIUS_MD, RADIUS_XL};
 use crate::desktop::ui::{UiCb, ui_icon};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -51,12 +53,12 @@ impl UiMenu {
     }
 
     pub fn separator(mut self) -> Self {
-        let pal = self.palette;
+        let fp = self.palette.floating();
         self.rows.push(
             div()
                 .h(px(1.0))
                 .my(px(4.0))
-                .bg(Palette::hsla(pal.border))
+                .bg(Palette::hsla(fp.border))
                 .into_any_element(),
         );
         self
@@ -65,17 +67,15 @@ impl UiMenu {
 
 impl RenderOnce for UiMenu {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let pal = self.palette;
+        let fp = self.palette.floating();
         let mut menu = div()
             .id(self.id)
             .occlude()
             .w(px(self.width))
-            .when_some(self.max_height, |d, mh| d.max_h(px(mh)).overflow_y_scroll())
-            .when_some(self.scroll.as_ref(), |d, handle| d.track_scroll(handle))
-            .rounded(px(12.0))
-            .bg(Palette::hsla(pal.paper))
+            .rounded(px(RADIUS_XL))
+            .bg(Palette::hsla(fp.paper))
             .border_1()
-            .border_color(Palette::hsla_alpha(pal.border, 0.85))
+            .border_color(Palette::hsla_alpha(fp.border, 0.85))
             .shadow_lg()
             .p(px(6.0))
             .flex()
@@ -94,7 +94,19 @@ impl RenderOnce for UiMenu {
         for r in self.rows {
             menu = menu.child(r);
         }
-        menu
+        if let Some(mh) = self.max_height {
+            if let Some(handle) = self.scroll.as_ref() {
+                menu.max_h(px(mh))
+                    .overflow_y_scroll()
+                    .track_scroll(handle)
+                    .vertical_scrollbar(handle)
+                    .into_any_element()
+            } else {
+                menu.max_h(px(mh)).overflow_y_scrollbar().into_any_element()
+            }
+        } else {
+            menu.into_any_element()
+        }
     }
 }
 
@@ -104,6 +116,7 @@ pub(crate) struct UiMenuRow {
     label: SharedString,
     shortcut: Option<SharedString>,
     icon: Option<IconName>,
+    editor_icon: Option<SharedString>,
     reserve_icon: bool,
     active: bool,
     palette: Palette,
@@ -117,6 +130,7 @@ impl UiMenuRow {
             label: label.into(),
             shortcut: None,
             icon: None,
+            editor_icon: None,
             reserve_icon: false,
             active: false,
             palette,
@@ -131,6 +145,11 @@ impl UiMenuRow {
 
     pub fn icon(mut self, icon: IconName) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn editor_icon(mut self, name: impl Into<SharedString>) -> Self {
+        self.editor_icon = Some(name.into());
         self
     }
 
@@ -151,22 +170,26 @@ impl UiMenuRow {
 }
 
 impl RenderOnce for UiMenuRow {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let pal = self.palette;
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let fp = self.palette.floating();
         let cb = self.on_click;
+        let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
+        let active_bg = fp.accent_soft_alpha(if fp.dark { 0.18 } else { 0.10 });
+        let pressed_bg = Palette::hsla(fp.pressed());
         let mut row = div()
             .id(self.id)
             .flex_shrink_0()
             .px(px(10.0))
             .py(px(7.0))
-            .rounded(px(7.0))
+            .rounded(px(RADIUS_MD))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .cursor_pointer()
-            .when(self.active, |d| d.bg(Palette::hsla(pal.hover)))
-            .hover(move |s| s.bg(Palette::hsla(pal.hover)));
+            .when(self.active, |d| d.bg(active_bg))
+            .hover(move |s| s.bg(Palette::hsla(fp.hover)))
+            .active(move |s| s.bg(pressed_bg));
 
         if let Some(cb) = cb {
             row = row.on_click(move |_, w, cx| cb(w, cx));
@@ -174,20 +197,30 @@ impl RenderOnce for UiMenuRow {
 
         let mut left = div().min_w_0().flex().items_center().gap(px(8.0));
         if let Some(ic) = self.icon {
-            left = left.child(ui_icon(ic, 14.5, pal.muted));
+            left = left.child(ui_icon(
+                ic,
+                14.5,
+                if self.active { fp.accent } else { fp.muted },
+            ));
+        } else if let Some(name) = self.editor_icon {
+            left = left.child(
+                crate::desktop::assets::icon(name.as_ref())
+                    .with_size(px(14.5))
+                    .text_color(Palette::hsla(fp.accent)),
+            );
         } else if self.reserve_icon {
             left = left.child(div().w(px(14.5)).h(px(14.5)).flex_shrink_0());
         }
         left = left.child(
             div()
                 .truncate()
-                .text_size(px(13.5))
+                .text_size(px(ui_sz))
                 .font_weight(if self.active {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(Palette::hsla(pal.ink))
+                .text_color(Palette::hsla(if self.active { fp.accent } else { fp.ink }))
                 .child(self.label),
         );
 
@@ -195,8 +228,8 @@ impl RenderOnce for UiMenuRow {
         if let Some(sc) = self.shortcut {
             row = row.child(
                 div()
-                    .text_size(px(12.0))
-                    .text_color(Palette::hsla_alpha(pal.muted, 0.85))
+                    .text_size(px((ui_sz - 1.5).max(11.0)))
+                    .text_color(Palette::hsla_alpha(fp.muted, 0.85))
                     .child(sc),
             );
         }

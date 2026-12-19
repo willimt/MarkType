@@ -23,12 +23,53 @@ pub(crate) struct CheckReport {
     pub(crate) formulas: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QuickFix {
+    FixHeadingLevel { target_level: u8 },
+    RemoveEmptyHeading,
+    CreateMissingNote { rel_path: String },
+}
+
 pub(crate) struct Issue {
     pub(crate) start: usize,
     pub(crate) target: Option<std::ops::Range<usize>>,
     pub(crate) line: usize,
     pub(crate) message: String,
     pub(crate) excerpt: String,
+    pub(crate) fix: Option<QuickFix>,
+}
+
+fn can_create_missing_note_rel(doc: &Document, raw_url: &str) -> Option<String> {
+    let raw = raw_url.trim().split(['#', '?']).next()?.trim();
+    if raw.is_empty() || raw.starts_with(['/', '\\']) || raw.contains([':', '\0']) {
+        return None;
+    }
+    let decoded = decode_image_path(raw);
+    if decoded.is_empty() || decoded.contains(':') || decoded.chars().any(char::is_control) {
+        return None;
+    }
+    let base = doc.base.as_deref()?;
+    let root = doc.folder.as_deref().unwrap_or(base);
+    let mut rel = base.strip_prefix(root).ok()?.to_owned();
+    for part in std::path::Path::new(&decoded).components() {
+        match part {
+            std::path::Component::ParentDir if rel.pop() => {}
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) if !seg.is_empty() => rel.push(seg),
+            _ => return None,
+        }
+    }
+    let candidate = root.join(&rel);
+    let ext = candidate.extension().and_then(|s| s.to_str());
+    if ext.is_some() && !is_markdown(&candidate) {
+        return None;
+    }
+    let final_path = if ext.is_none() {
+        candidate.with_added_extension("md")
+    } else {
+        candidate
+    };
+    (!final_path.exists()).then(|| raw.to_owned())
 }
 
 /// Check common structural mistakes without invoking any external program or
@@ -309,12 +350,17 @@ pub(crate) fn preflight(
         web: online.then(|| Web::new(english)),
         checked: HashMap::new(),
     };
-    let mut issues = Vec::new();
+    let mut issues: Vec<(usize, String, Option<QuickFix>)> = Vec::new();
     let mut previous = 0;
     for h in &marks.headings {
         if h.plain.trim().is_empty() {
-            issues.push((h.start, text(english, "标题为空", "Empty heading")));
+            issues.push((
+                h.start,
+                text(english, "标题为空", "Empty heading"),
+                Some(QuickFix::RemoveEmptyHeading),
+            ));
         } else if h.level > previous + 1 {
+            let target_level = (previous + 1).max(1);
             let msg = if previous == 0 {
                 if english {
                     format!("First heading is H{}. Consider H1", h.level)
@@ -326,13 +372,17 @@ pub(crate) fn preflight(
             } else {
                 format!("标题层级跳跃 · H{previous} → H{}", h.level)
             };
-            issues.push((h.start, msg));
+            issues.push((
+                h.start,
+                msg,
+                Some(QuickFix::FixHeadingLevel { target_level }),
+            ));
         }
         previous = h.level;
     }
     for (start, expr) in &marks.formulas {
         if let Some(error) = formula_issue(expr, english) {
-            issues.push((*start, error));
+            issues.push((*start, error, None));
         }
     }
     for pos in marks.broken {
@@ -343,6 +393,7 @@ pub(crate) fn preflight(
                 "未找到链接或图片的引用定义",
                 "Missing link or image reference definition",
             ),
+            None,
         ));
     }
     let mut targets = HashMap::new();
@@ -368,13 +419,22 @@ pub(crate) fn preflight(
             {
                 targets.insert(r.start, span);
             }
-            issues.push((r.start, message));
+            let fix = if !r.image
+                && !web_url(r.url.trim())
+                && doc.local_path(r.url.trim(), false).is_none()
+            {
+                can_create_missing_note_rel(&doc, &r.url)
+                    .map(|rel_path| QuickFix::CreateMissingNote { rel_path })
+            } else {
+                None
+            };
+            issues.push((r.start, message, fix));
         }
     }
-    issues.sort_by_key(|(at, _)| *at);
+    issues.sort_by_key(|(at, _, _)| *at);
     let mut previous = 0;
     let mut line = 1;
-    for (start, message) in issues {
+    for (start, message, fix) in issues {
         line += source[previous..start].matches('\n').count();
         previous = start;
         // The excerpt is for orientation only. Omit URL queries / userinfo.
@@ -389,6 +449,7 @@ pub(crate) fn preflight(
             line,
             message,
             excerpt,
+            fix,
         });
     }
     Ok(report)

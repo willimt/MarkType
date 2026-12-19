@@ -1,6 +1,7 @@
-use crate::desktop::theme::Palette;
+use crate::desktop::theme::{Palette, RADIUS_LG};
 use crate::desktop::ui::ui_icon;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
     App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px,
 };
@@ -16,7 +17,7 @@ pub(crate) enum FeedbackTone {
 impl FeedbackTone {
     fn colors(self, pal: Palette) -> (u32, IconName) {
         match self {
-            Self::Info => (pal.accent, IconName::Info),
+            Self::Info => (pal.info(), IconName::Info),
             Self::Success => (pal.success, IconName::CircleCheck),
             Self::Warning => (pal.warning, IconName::TriangleAlert),
             Self::Error => (pal.danger, IconName::CircleX),
@@ -42,14 +43,15 @@ impl UiInlineNotice {
 }
 
 impl RenderOnce for UiInlineNotice {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pal = self.palette;
         let (color, icon) = self.tone.colors(pal);
+        let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
         div()
             .w_full()
             .px(px(12.0))
             .py(px(9.0))
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_LG))
             .bg(Palette::hsla_alpha(color, 0.12))
             .border_1()
             .border_color(Palette::hsla_alpha(color, 0.35))
@@ -61,7 +63,7 @@ impl RenderOnce for UiInlineNotice {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.5))
+                    .text_size(px(ui_sz))
                     .text_color(Palette::hsla(pal.ink))
                     .child(self.message),
             )
@@ -86,16 +88,17 @@ impl UiToast {
 }
 
 impl RenderOnce for UiToast {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let pal = self.palette;
-        let (color, icon) = self.tone.colors(pal);
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let fp = self.palette.floating();
+        let (color, icon) = self.tone.colors(fp);
+        let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
         div()
             .px(px(14.0))
             .py(px(9.0))
             .rounded(px(999.0))
-            .bg(Palette::hsla(pal.paper))
+            .bg(Palette::hsla(fp.paper))
             .border_1()
-            .border_color(Palette::hsla(pal.border))
+            .border_color(Palette::hsla(fp.border))
             .shadow_md()
             .flex()
             .items_center()
@@ -103,8 +106,8 @@ impl RenderOnce for UiToast {
             .child(ui_icon(icon, 15.5, color))
             .child(
                 div()
-                    .text_size(px(13.5))
-                    .text_color(Palette::hsla(pal.ink))
+                    .text_size(px(ui_sz))
+                    .text_color(Palette::hsla(fp.ink))
                     .child(self.message),
             )
     }

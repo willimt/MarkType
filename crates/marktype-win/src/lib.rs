@@ -7,3 +7,5 @@ pub mod files;
 pub mod installation;
 pub mod jumplist;
 pub mod single_instance;
+#[cfg(windows)]
+pub mod window;

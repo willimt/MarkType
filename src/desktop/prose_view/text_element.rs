@@ -348,7 +348,13 @@ impl Element for TextBlockElement {
             if text.is_empty() {
                 let shown = placeholder.clone().unwrap_or_else(|| " ".into());
                 let mut ph_color: Hsla = rgb(p.muted).into();
-                ph_color.a = if dimmed { 0.18 } else { 0.45 };
+                ph_color.a = if dimmed {
+                    0.22
+                } else if p.dark {
+                    0.58
+                } else {
+                    0.62
+                };
                 let run = TextRun {
                     len: shown.len(),
                     font: base_font,
@@ -417,7 +423,7 @@ impl Element for TextBlockElement {
                             r_font.style = FontStyle::Italic;
                         }
                         let mut color: Hsla = if let Some(rgb_val) = sp.color_override {
-                            rgb(rgb_val).into()
+                            rgb(p.adapt_inline_fg(rgb_val)).into()
                         } else if sp.math_delim {
                             Hsla {
                                 a: if dimmed { 0.14 } else { 0.36 },
@@ -642,13 +648,14 @@ impl Element for TextBlockElement {
         let (sel_from, sel_to) = (sel.from(), sel.to());
         let sel_head = sel.head();
         let focus = writer.focus_handle_clone();
+        let is_focused = focus.is_focused(window);
         let caret_visible = sel.empty()
             && !is_cell_selection
             && writer.caret_placed
             && writer.selected_card_pos().is_none()
             && writer.blink_on
             && !writer.read_only
-            && focus.is_focused(window);
+            && is_focused;
         let caret_downstream = writer.caret_downstream;
         let preedit = writer.prose.preedit().cloned();
 
@@ -671,16 +678,7 @@ impl Element for TextBlockElement {
                     } else {
                         0.09
                     }),
-                    PillKind::BgColor(hex) => Hsla {
-                        a: if self.dimmed {
-                            0.18
-                        } else if p.dark {
-                            0.42
-                        } else {
-                            0.72
-                        },
-                        ..rgb(*hex).into()
-                    },
+                    PillKind::BgColor(hex) => p.adapt_inline_bg(*hex, self.dimmed),
                 };
                 let mut y = a.y;
                 while y <= b.y {
@@ -750,7 +748,7 @@ impl Element for TextBlockElement {
                     b,
                     self.font_size,
                     self.line_height,
-                    p.selection_bg(),
+                    p.selection_bg_focused(is_focused),
                     window,
                 );
             }

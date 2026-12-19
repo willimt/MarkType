@@ -361,6 +361,32 @@ impl Workbench {
             .footer_action(action("lightbox-plus", "+", "+"))
             .footer_action(
                 UiButton::new(
+                    "lightbox-reveal",
+                    tr_image(en, "在文件夹中显示", "Show in folder"),
+                    pal,
+                )
+                .disabled(!current.path.is_file())
+                .on_click({
+                    let reveal = current.path.clone();
+                    cx.listener(move |_, _, _, c| c.reveal_path(&system_open_path(&reveal)))
+                }),
+            )
+            .footer_action(
+                UiButton::new(
+                    "lightbox-crop-edit",
+                    tr_image(en, "裁剪与编辑", "Crop / Edit"),
+                    pal,
+                )
+                .on_click({
+                    let edit_url = current.url.clone();
+                    cx.listener(move |wb, _, w, c| {
+                        wb.close_image_lightbox(w, c);
+                        wb.open_image_tools_for_edit(&edit_url, w, c);
+                    })
+                }),
+            )
+            .footer_action(
+                UiButton::new(
                     "lightbox-copy",
                     tr_image(en, "复制地址", "Copy source"),
                     pal,

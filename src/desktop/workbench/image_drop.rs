@@ -211,6 +211,38 @@ pub(crate) struct DroppedImages {
     pasted: bool,
     error: Option<String>,
     upload_options: UploadOptions,
+    placeholder: Option<(EntityId, String)>,
+}
+
+static UPLOAD_PLACEHOLDER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_placeholder_url() -> String {
+    let n = UPLOAD_PLACEHOLDER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("#marktype-upload-{n}")
+}
+
+fn replace_upload_placeholder(
+    source: &str,
+    token_url: &str,
+    links: &[(String, String)],
+) -> Option<String> {
+    let tail = format!("]({token_url})");
+    let close_alt = source.find(&tail)?;
+    let start = source[..close_alt].rfind("![")?;
+    if source[start..close_alt].contains(['\r', '\n']) {
+        return None;
+    }
+    let end = close_alt + tail.len();
+    let replacement = links
+        .iter()
+        .map(|(alt, url)| format!("![{alt}]({url})"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut out = String::with_capacity(source.len() + replacement.len());
+    out.push_str(&source[..start]);
+    out.push_str(&replacement);
+    out.push_str(&source[end..]);
+    Some(out)
 }
 
 impl DroppedImages {
@@ -224,6 +256,7 @@ impl DroppedImages {
             pasted: false,
             error: None,
             upload_options: UploadOptions::default(),
+            placeholder: None,
         }
     }
 
@@ -234,6 +267,7 @@ impl DroppedImages {
             pasted: true,
             error: None,
             upload_options: UploadOptions::default(),
+            placeholder: None,
         }
     }
 
@@ -296,6 +330,7 @@ impl DroppedImages {
             pasted: self.pasted,
             error: None,
             upload_options: self.upload_options,
+            placeholder: None,
         };
         for item in &self.items {
             match item.resolve_link(false, english, &mut save) {
@@ -455,20 +490,41 @@ impl Workbench {
         if !self.can_open_external_paths() || paths.is_empty() {
             return;
         }
-        if let [path] = paths.as_slice() {
-            match load_image(
-                &ImageFile::capture(path),
-                false,
-                self.prefs.language.is_english(),
-            ) {
-                Ok(payload) => {
-                    self.save_pasted_image_locally(&payload, owner, window, cx);
-                }
-                Err(error) => self.show_toast(FeedbackTone::Error, error, cx),
+        let preferred = self.prefs.image_destination;
+        let en = self.prefs.language.is_english();
+        let destination = paste_destination(preferred, || {
+            s3::validate(&self.prefs.s3, en).is_ok() && self.s3_keys(&self.prefs.s3).is_ok()
+        });
+        if destination == ImageDestination::Local {
+            if preferred == ImageDestination::Remote {
+                self.show_toast(
+                    FeedbackTone::Warning,
+                    label(
+                        en,
+                        "远程存储尚未配置完整，图片将保存到本地。",
+                        "Remote storage is not configured. Saving this image locally.",
+                    ),
+                    cx,
+                );
             }
-        } else {
-            self.save_dropped_images(&DroppedImages::files(target, &paths), None, window, cx);
+            if let [path] = paths.as_slice() {
+                match load_image(&ImageFile::capture(path), false, en) {
+                    Ok(payload) => {
+                        self.save_pasted_image_locally(&payload, owner, window, cx);
+                    }
+                    Err(error) => self.show_toast(FeedbackTone::Error, error, cx),
+                }
+            } else {
+                self.save_dropped_images(&DroppedImages::files(target, &paths), None, window, cx);
+            }
+            return;
         }
+        self.route_images(
+            DroppedImages::files(target, &paths),
+            destination,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn handle_paste_image_payload(
@@ -651,6 +707,24 @@ impl Workbench {
             return;
         }
         request.error = None;
+        if request.placeholder.is_none()
+            && InsertPoint::current(self, cx) == Some(request.target)
+            && let Some(tab) = self.tabs.get(self.active_tab)
+            && tab.writer.entity_id() == request.target.owner
+        {
+            let token_url = next_placeholder_url();
+            let alt = label(en, "正在上传图片…", "Uploading image…");
+            let inserted = tab.writer.update(cx, |w, cx| {
+                w.insert_image_markdown(alt, &token_url, window, cx)
+            });
+            if inserted {
+                request.placeholder = Some((request.target.owner, token_url));
+                if let Some(after) = InsertPoint::current(self, cx) {
+                    self.image_drops.advance_queue(request.target, after);
+                    request.target = after;
+                }
+            }
+        }
         self.image_drops.waiting.push_back((settings, request));
         self.start_next_upload(window, cx);
         cx.notify();
@@ -766,7 +840,7 @@ impl Workbench {
 
     fn finish_image_upload(
         &mut self,
-        result: DroppedImages,
+        mut result: DroppedImages,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -777,6 +851,41 @@ impl Workbench {
             .is_some_and(|job| job.stopped.load(Ordering::Acquire));
         let en = self.prefs.language.is_english();
         let target = result.target;
+        let placeholder = result.placeholder.take();
+        if let Some((owner, token_url)) = placeholder
+            && let Some(tab) = self.tabs.iter().find(|t| t.writer.entity_id() == owner)
+        {
+            let writer = tab.writer.clone();
+            let links = if !stopped && result.failed() == 0 {
+                result.links()
+            } else {
+                Vec::new()
+            };
+            let source = writer.read(cx).markdown_source().to_owned();
+            if let Some(updated) = replace_upload_placeholder(&source, &token_url, &links) {
+                writer.update(cx, |w, cx| {
+                    let scroll = w.scroll_offset_y();
+                    let head = if w.uses_prose_canvas() {
+                        w.prose.selection().head()
+                    } else {
+                        w.editor.document.selection().head
+                    };
+                    w.replace_document_markdown_cx(&updated, cx);
+                    w.restore_viewport_cx(head, scroll.to_bits(), cx);
+                });
+                if !stopped && result.failed() == 0 {
+                    if self.image_drops.waiting.is_empty() {
+                        self.show_toast(
+                            FeedbackTone::Success,
+                            label(en, "图片已上传并插入。", "Images uploaded and inserted."),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let still_editing = !stopped
             && self.overlay == OverlayKind::None
             && !self.save_prompt_open
@@ -1448,6 +1557,7 @@ mod tests {
             webp: true,
             compress: true,
             max_width: 6,
+            quality: 0,
         };
         let image = ImagePayload {
             alt: "图 [2]".to_owned(),
@@ -1654,5 +1764,22 @@ mod tests {
             ["a", "err", "b"]
         );
         assert_eq!(report.failed(), 1);
+    }
+
+    #[test]
+    fn placeholder_replaces_cleanly_even_after_surrounding_edits() {
+        let doc = "Intro paragraph\n\n![Uploading image…](#marktype-upload-7)\n\nMore typing here!";
+        let replaced = replace_upload_placeholder(
+            doc,
+            "#marktype-upload-7",
+            &[("shot".into(), "https://cdn.example.com/1.png".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            replaced,
+            "Intro paragraph\n\n![shot](https://cdn.example.com/1.png)\n\nMore typing here!"
+        );
+        let cleared = replace_upload_placeholder(doc, "#marktype-upload-7", &[]).unwrap();
+        assert_eq!(cleared, "Intro paragraph\n\n\n\nMore typing here!");
     }
 }

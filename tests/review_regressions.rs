@@ -164,6 +164,7 @@ fn html(md: &str, dir: Option<&Path>) -> String {
             title: "Review",
             palette: Default::default(),
             light_print: false,
+            show_toc: true,
             english: false,
             base_dir: dir,
             inline_local_images: true,

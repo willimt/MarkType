@@ -779,4 +779,121 @@ impl ProseEngine {
         }
         self.apply(tr)
     }
+
+    /// Wrap the active block as a GitHub Callout (`[!NOTE]`, `[!TIP]`, `[!WARNING]`).
+    pub fn insert_callout_block(&mut self, marker: &str) -> bool {
+        let sel = self.state.selection();
+        let Ok(rpos) = self.state.doc().resolve(sel.from()) else {
+            return false;
+        };
+        let in_quote = (1..=rpos.depth).any(|d| rpos.node(d).ty().name() == "blockquote");
+        if !in_quote {
+            let _ = self.run_command("setBlockquote", Value::Null);
+        }
+        let sel = self.state.selection();
+        let Ok(rpos) = self.state.doc().resolve(sel.from()) else {
+            return false;
+        };
+        let Some(qd) = (1..=rpos.depth)
+            .rev()
+            .find(|&d| rpos.node(d).ty().name() == "blockquote")
+        else {
+            return false;
+        };
+        let quote_node = rpos.node(qd);
+        if quote_node.child_count() == 0 || quote_node.child(0).ty().name() != "paragraph" {
+            return false;
+        }
+        let para_content_start = rpos.start(qd) + 1;
+        let schema = self.state.schema().clone();
+        let prefix = format!("{marker}\n");
+        let text_node = schema.text(&prefix, Vec::new());
+        let mut tr = self.state.tr();
+        if tr
+            .replace_with(
+                para_content_start,
+                para_content_start,
+                vec![text_node].into(),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let caret = para_content_start + prefix.chars().count();
+        let next_sel = TextSelection::create(tr.doc(), caret, None);
+        tr.set_selection(next_sel);
+        self.apply(tr)
+    }
+
+    /// Insert or focus top-of-document YAML frontmatter metadata block.
+    pub fn insert_frontmatter_block(&mut self) -> bool {
+        let doc = self.state.doc();
+        if doc.child_count() > 0 {
+            let first = doc.child(0);
+            if first.ty().name() == "codeBlock"
+                && first.attrs().get("raw").and_then(Value::as_str) == Some("frontmatter")
+            {
+                return self.focus_block(0);
+            }
+        }
+        let schema = self.state.schema().clone();
+        let mut attrs = Attrs::new();
+        attrs.insert("language".into(), Value::String("yaml".into()));
+        attrs.insert("raw".into(), Value::String("frontmatter".into()));
+        let starter = "title: \ndate: ";
+        let Ok(fm_node) = schema.node(
+            "codeBlock",
+            Some(attrs),
+            Fragment::from(schema.text(starter, Vec::new())),
+            Vec::new(),
+        ) else {
+            return false;
+        };
+        let mut tr = self.state.tr();
+        let first_empty_para = doc.child_count() > 0
+            && doc.child(0).ty().name() == "paragraph"
+            && doc.child(0).text_content().is_empty();
+        if first_empty_para {
+            let end = doc.child(0).node_size();
+            if tr.replace_with(0, end, vec![fm_node].into()).is_err() {
+                return false;
+            }
+        } else if tr.insert(0, Fragment::from(fm_node)).is_err() {
+            return false;
+        }
+        let caret = 1 + "title: ".chars().count();
+        let next_sel = TextSelection::create(tr.doc(), caret, None);
+        tr.set_selection(next_sel);
+        self.apply(tr)
+    }
+}
+
+#[cfg(test)]
+mod slash_block_tests {
+    use super::*;
+
+    #[test]
+    fn callout_and_frontmatter_insert_and_round_trip() {
+        let mut engine = ProseEngine::from_markdown("hello");
+        engine.set_text_selection(1, 1);
+        assert!(engine.insert_callout_block("[!TIP]"));
+        let md = engine.snapshot_markdown();
+        assert!(md.starts_with("> [!TIP]"));
+
+        let mut fm_engine = ProseEngine::from_markdown("body");
+        assert!(fm_engine.insert_frontmatter_block());
+        let fm_md = fm_engine.snapshot_markdown();
+        assert!(fm_md.starts_with("---\ntitle: \ndate: \n---"));
+        let reparsed = ProseEngine::from_markdown(&fm_md);
+        assert_eq!(reparsed.doc().child(0).ty().name(), "codeBlock");
+        assert_eq!(
+            reparsed
+                .doc()
+                .child(0)
+                .attrs()
+                .get("raw")
+                .and_then(Value::as_str),
+            Some("frontmatter")
+        );
+    }
 }

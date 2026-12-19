@@ -6,12 +6,14 @@ use gpui_kit::UniformListScrollHandle;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod dock;
 mod history;
 mod links;
 mod panel;
 mod rename;
 mod search;
 
+pub(super) use dock::SidePanelTab;
 use history::History;
 pub(super) use history::Landing;
 
@@ -23,13 +25,24 @@ fn label<T>(english: bool, en: T, zh: T) -> T {
 pub(super) struct Knowledge {
     history: History,
     panel: Option<Panel>,
+    last_search: Option<(String, bool, bool)>,
+    pub(super) dock_tab: SidePanelTab,
+    dock_links_outgoing: bool,
+    dock_links_key: Option<(usize, u64, bool, usize)>,
+    dock_links_job: Option<Arc<()>>,
+    dock_links_result: Option<Result<search::Results, String>>,
+    dock_search_input: Option<Entity<InputState>>,
+    dock_search_job: Option<Arc<()>>,
+    dock_search_result: Option<Result<search::Results, String>>,
 }
 
 impl Knowledge {
     pub(super) fn input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.panel
-            .as_ref()
-            .is_some_and(|p| !p.committing && p.input.read(cx).focus_handle(cx).is_focused(window))
+        self.panel.as_ref().is_some_and(|p| {
+            !p.committing
+                && !matches!(p.page, Page::Ambiguous { .. })
+                && p.input.read(cx).focus_handle(cx).is_focused(window)
+        })
     }
 
     pub(super) fn composing(&self, cx: &App) -> bool {
@@ -42,11 +55,21 @@ impl Knowledge {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Page {
-    Search { case: bool, regex: bool },
-    Links { outgoing: bool },
+    Search {
+        case: bool,
+        regex: bool,
+    },
+    Links {
+        outgoing: bool,
+    },
     Rename,
+    Ambiguous {
+        target: String,
+        fragment: Option<String>,
+        candidates: Vec<PathBuf>,
+    },
 }
 
 struct Panel {
@@ -57,6 +80,7 @@ struct Panel {
     result: Option<Result<Output, String>>,
     committing: bool,
     selected: usize,
+    expanded_rename: HashSet<usize>,
     scroll: UniformListScrollHandle,
 }
 
@@ -145,14 +169,12 @@ impl Workspace {
 
 impl Workbench {
     pub(super) fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_knowledge(
-            Page::Search {
-                case: false,
-                regex: false,
-            },
-            window,
-            cx,
-        );
+        let (case, regex) = self
+            .knowledge
+            .last_search
+            .as_ref()
+            .map_or((false, false), |&(_, c, r)| (c, r));
+        self.open_knowledge(Page::Search { case, regex }, window, cx);
     }
 
     pub(super) fn open_backlinks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -163,13 +185,35 @@ impl Workbench {
         self.open_knowledge(Page::Rename, window, cx);
     }
 
+    pub(in crate::desktop::workbench) fn open_ambiguous_links(
+        &mut self,
+        target: &str,
+        fragment: Option<String>,
+        candidates: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.knowledge.is_committing() || self.save_prompt_open || self.tabs.is_empty() {
+            return;
+        }
+        self.open_knowledge(
+            Page::Ambiguous {
+                target: target.to_owned(),
+                fragment,
+                candidates,
+            },
+            window,
+            cx,
+        );
+    }
+
     fn open_knowledge(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.knowledge.is_committing() || self.save_prompt_open || self.tabs.is_empty() {
             return;
         }
         let en = self.prefs.language.is_english();
         let tab = &self.tabs[self.active_tab];
-        let (hint, value) = match page {
+        let (hint, value) = match &page {
             Page::Search { .. } => {
                 let writer = tab.writer.read(cx);
                 let len = if writer.uses_prose_canvas() {
@@ -182,6 +226,12 @@ impl Workbench {
                     .contains(&len)
                     .then(|| writer.selected_plain_text())
                     .filter(|s| s.len() <= 512 && !s.contains(['\r', '\n']))
+                    .or_else(|| {
+                        self.knowledge
+                            .last_search
+                            .as_ref()
+                            .map(|(q, _, _)| q.clone())
+                    })
                     .unwrap_or_default();
                 (label(en, "Search document text", "搜索文稿内容"), text)
             }
@@ -229,15 +279,31 @@ impl Workbench {
                         "请先解决冲突，退出只读模式并保存当前文稿，再重命名。"), cx);
                     return;
                 }
-                let stem = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                (label(en, "New filename", "新文件名"), stem)
+                let initial = self
+                    .folder_root
+                    .as_deref()
+                    .and_then(|root| {
+                        path.with_extension("")
+                            .strip_prefix(root)
+                            .ok()
+                            .map(Path::to_path_buf)
+                    })
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| {
+                        path.file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                (
+                    label(en, "Filename or subfolder/name", "新文件名或 目录/文件名"),
+                    initial,
+                )
             }
+            Page::Ambiguous { .. } => ("", String::new()),
         };
         self.pending_open = None;
+        let is_ambiguous = matches!(page, Page::Ambiguous { .. });
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(hint)
@@ -260,9 +326,13 @@ impl Workbench {
         })
         .detach();
         self.overlay = OverlayKind::Knowledge;
-        Self::focus_input(&input, window, cx);
-        if !input.read(cx).value().is_empty() {
-            input.update(cx, |input, cx| input.select_all(window, cx));
+        if is_ambiguous {
+            window.focus(&self.wb_focus, cx);
+        } else {
+            Self::focus_input(&input, window, cx);
+            if !input.read(cx).value().is_empty() {
+                input.update(cx, |input, cx| input.select_all(window, cx));
+            }
         }
         self.knowledge.panel = Some(Panel {
             page,
@@ -272,6 +342,7 @@ impl Workbench {
             result: None,
             committing: false,
             selected: 0,
+            expanded_rename: HashSet::new(),
             scroll: UniformListScrollHandle::new(),
         });
         self.schedule_knowledge(false, cx);
@@ -281,21 +352,37 @@ impl Workbench {
         let Some(panel) = self.knowledge.panel.as_mut().filter(|p| !p.committing) else {
             return;
         };
-        let page = panel.page;
+        let page = panel.page.clone();
         let query = panel.input.read(cx).value().to_string();
+        if let Page::Search { case, regex } = &page {
+            self.knowledge.last_search =
+                (!query.is_empty()).then(|| (query.clone(), *case, *regex));
+        }
         let ws = panel.workspace.clone();
         panel.job = None;
         panel.result = None;
         panel.selected = 0;
+        panel.expanded_rename.clear();
         panel.scroll = UniformListScrollHandle::new();
         cx.notify();
+        if matches!(page, Page::Ambiguous { .. }) {
+            return;
+        }
         if matches!(page, Page::Search { .. }) && query.is_empty() {
             return;
         }
         if page == Page::Rename
             && ws.current().path.as_ref().is_some_and(|path| {
-                path.file_stem().is_some_and(|s| s == query.as_str())
-                    || path.file_name().is_some_and(|s| s == query.as_str())
+                let norm_q = query.trim().replace('\\', "/");
+                let no_ext = path.with_extension("");
+                let rel_no_ext = ws
+                    .root
+                    .as_deref()
+                    .and_then(|r| no_ext.strip_prefix(r).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"));
+                path.file_stem().is_some_and(|s| s == norm_q.as_str())
+                    || path.file_name().is_some_and(|s| s == norm_q.as_str())
+                    || rel_no_ext.as_deref() == Some(norm_q.as_str())
             })
         {
             return;

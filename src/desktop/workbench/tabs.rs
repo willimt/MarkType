@@ -11,10 +11,48 @@ pub(super) struct ClosedTab {
     scroll: f32,
 }
 
+impl ClosedTab {
+    pub(super) fn to_entry(&self) -> crate::session::ClosedTabEntry {
+        crate::session::ClosedTabEntry {
+            path: self.path.clone(),
+            view_mode: match self.mode {
+                ViewMode::Source => "source".into(),
+                ViewMode::Reading => "reading".into(),
+                ViewMode::LivePreview => "live".into(),
+            },
+            cursor: self.cursor,
+            scroll_bits: self.scroll.to_bits(),
+        }
+    }
+
+    pub(super) fn from_entry(entry: crate::session::ClosedTabEntry) -> Self {
+        let mode = match entry.view_mode.as_str() {
+            "source" => ViewMode::Source,
+            "reading" => ViewMode::Reading,
+            _ => ViewMode::LivePreview,
+        };
+        let raw_scroll = f32::from_bits(entry.scroll_bits);
+        Self {
+            path: entry.path,
+            mode,
+            cursor: entry.cursor,
+            scroll: if raw_scroll.is_finite() {
+                raw_scroll.min(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
 pub(super) struct Reference {
     id: usize,
     writer: Entity<Writer>,
+    sync_scroll: bool,
+    last_synced_ratio: Option<f32>,
+    sync_ticket: Option<std::sync::Arc<()>>,
     _subscription: Subscription,
+    _source_subscription: Subscription,
 }
 
 fn keep_closed(stack: &mut Vec<ClosedTab>, item: ClosedTab) {
@@ -293,6 +331,17 @@ impl Workbench {
 
     fn set_reference(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.close_tools(w, cx);
+        self.load_reference(idx, None, false, w, cx);
+    }
+
+    fn load_reference(
+        &mut self,
+        idx: usize,
+        preserve_scroll: Option<f32>,
+        preserve_sync_scroll: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.tabs.len() < 2 || idx >= self.tabs.len() {
             self.open_reference(w, cx);
             return;
@@ -342,6 +391,9 @@ impl Workbench {
                         v.line_height_ratio = main.line_height_ratio;
                         v.set_english(main.english);
                         v.set_view_mode_cx(ViewMode::Reading, c);
+                        if let Some(y) = preserve_scroll {
+                            v.set_scroll_offset_y(y);
+                        }
                         v
                     });
                     let sub =
@@ -379,16 +431,86 @@ impl Workbench {
                                 _ => {}
                             },
                         );
+                    let source_sub = c.subscribe_in(&src, window, |wb, _, ev: &Changed, w, c| {
+                        if matches!(ev, Changed::Text) {
+                            wb.schedule_reference_sync(w, c);
+                        }
+                    });
                     wb.tools.reference = Some(Reference {
                         id,
                         writer,
+                        sync_scroll: preserve_sync_scroll,
+                        last_synced_ratio: None,
+                        sync_ticket: None,
                         _subscription: sub,
+                        _source_subscription: source_sub,
                     });
                     c.notify();
                 });
             });
         })
         .detach();
+    }
+
+    fn schedule_reference_sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(reference) = &mut self.tools.reference else {
+            return;
+        };
+        let id = reference.id;
+        let ticket = std::sync::Arc::new(());
+        reference.sync_ticket = Some(ticket.clone());
+        cx.spawn_in(w, async move |host, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = host.update(cx, |wb, c| {
+                    let Some(r) = &wb.tools.reference else {
+                        return;
+                    };
+                    if r.id != id
+                        || !r
+                            .sync_ticket
+                            .as_ref()
+                            .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &ticket))
+                    {
+                        return;
+                    }
+                    let prev_scroll = r.writer.read(c).scroll_offset_y();
+                    let sync_scroll = r.sync_scroll;
+                    if let Some(i) = wb.tab_index(id) {
+                        wb.load_reference(i, Some(prev_scroll), sync_scroll, window, c);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_reference_scroll(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = &self.tools.reference else {
+            return;
+        };
+        if !r.sync_scroll || self.tab_index(r.id).is_none_or(|i| i == self.active_tab) {
+            return;
+        }
+        let Some(active) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let ratio = active.writer.read(cx).scroll_progress();
+        if r.last_synced_ratio
+            .is_some_and(|prev| (prev - ratio).abs() < 0.002)
+        {
+            return;
+        }
+        let view = r.writer.clone();
+        if let Some(r) = &mut self.tools.reference {
+            r.last_synced_ratio = Some(ratio);
+        }
+        view.update(cx, |v, c| {
+            v.set_scroll_progress(ratio);
+            c.notify();
+        });
     }
 
     pub(super) fn reference_width(&self, available: f32) -> f32 {
@@ -399,7 +521,9 @@ impl Workbench {
                 .as_ref()
                 .is_some_and(|r| self.tab_index(r.id).is_some_and(|i| i != self.active_tab))
         {
-            (available * 0.46).floor()
+            let ratio = self.prefs.reference_ratio.clamp(0.25, 0.70);
+            let max_w = (available - 320.0).max(260.0);
+            (available * ratio).floor().clamp(260.0, max_w)
         } else {
             0.
         }
@@ -432,6 +556,7 @@ impl Workbench {
             self.tool_text("参考", "Reference"),
             self.tabs[i].title
         );
+        let sync_active = r.sync_scroll;
         let header = div()
             .flex()
             .items_center()
@@ -444,12 +569,39 @@ impl Workbench {
             .text_color(rgb(pal.muted))
             .child(div().flex_1().min_w_0().truncate().child(title))
             .child(
+                UiButton::new(
+                    "sync-reference-scroll",
+                    self.tool_text("同步滚动", "Sync scroll"),
+                    pal,
+                )
+                .scale(ButtonScale::Sm)
+                .tone(if sync_active {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Ghost
+                })
+                .on_click(cx.listener(|wb, _, _, cx| {
+                    if let Some(r) = &mut wb.tools.reference {
+                        r.sync_scroll = !r.sync_scroll;
+                        r.last_synced_ratio = None;
+                    }
+                    wb.sync_reference_scroll(cx);
+                    cx.notify();
+                })),
+            )
+            .child(
                 UiButton::new("refresh-reference", self.tool_text("刷新", "Refresh"), pal)
                     .scale(ButtonScale::Sm)
                     .tone(ButtonTone::Ghost)
                     .on_click(cx.listener(move |wb, _, w, c| {
                         if let Some(i) = wb.tab_index(id) {
-                            wb.set_reference(i, w, c)
+                            let prev_scroll = wb
+                                .tools
+                                .reference
+                                .as_ref()
+                                .map(|r| r.writer.read(c).scroll_offset_y());
+                            let sync = wb.tools.reference.as_ref().is_some_and(|r| r.sync_scroll);
+                            wb.load_reference(i, prev_scroll, sync, w, c);
                         }
                     })),
             )
@@ -461,8 +613,6 @@ impl Workbench {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .border_l_1()
-                .border_color(rgb(pal.border))
                 .child(header)
                 .child(div().flex_1().min_h_0().child(view))
                 .into_any_element(),

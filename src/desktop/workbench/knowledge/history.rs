@@ -433,12 +433,25 @@ impl Workbench {
             catalog.add(path);
         }
         let from = self.tabs[index].path.as_deref();
+        let (_, fragment) = local_link_target(target);
         let Some(path) = catalog.resolve(from, target, wiki) else {
+            if wiki {
+                let candidates = catalog.ambiguous_candidates(from, target, true);
+                if candidates.len() > 1 {
+                    self.open_ambiguous_links(
+                        target,
+                        fragment.map(str::to_owned),
+                        candidates,
+                        window,
+                        cx,
+                    );
+                    return true;
+                }
+            }
             // The caller still handles URLs, directories, external files and
             // direct relative paths outside the mounted workspace.
             return false;
         };
-        let (_, fragment) = local_link_target(target);
         self.open_selected_at(
             path.to_owned(),
             Landing::Heading(fragment.map(str::to_owned)),

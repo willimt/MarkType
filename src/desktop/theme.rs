@@ -13,6 +13,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// Canonical UI border-radius scale across MarkType components.
+pub const RADIUS_SM: f32 = 4.0;
+pub const RADIUS_MD: f32 = 6.0;
+pub const RADIUS_LG: f32 = 8.0;
+pub const RADIUS_XL: f32 = 12.0;
+
 #[inline]
 pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
@@ -187,7 +193,12 @@ impl Palette {
     }
 
     pub fn selection_bg(self) -> Hsla {
-        self.accent_soft_alpha(if self.dark { 0.28 } else { 0.18 })
+        self.selection_bg_focused(true)
+    }
+
+    pub fn selection_bg_focused(self, focused: bool) -> Hsla {
+        let base = if self.dark { 0.28 } else { 0.18 };
+        self.accent_soft_alpha(if focused { base } else { base * 0.5 })
     }
 
     pub fn code_bg(self, dimmed: bool) -> Hsla {
@@ -203,20 +214,107 @@ impl Palette {
     }
 
     pub fn highlight_bg_alpha(self, dimmed: bool) -> Hsla {
+        Hsla {
+            a: if dimmed {
+                0.22
+            } else if self.dark {
+                0.72
+            } else {
+                0.74
+            },
+            ..rgb(self.highlight_bg).into()
+        }
+    }
+
+    /// Map inline text-color swatches (or arbitrary hexes) to WCAG-readable shades
+    /// for the active theme polarity.
+    pub fn adapt_inline_fg(self, hex: u32) -> u32 {
+        const PAIRS: [(u32, u32); 14] = [
+            // Legacy light swatches -> dark equivalents
+            (0x64748B, 0x94A3B8),
+            (0xDC2626, 0xF87171),
+            (0xEA580C, 0xFB923C),
+            (0xCA8A04, 0xFACC15),
+            (0x16A34A, 0x4ADE80),
+            (0x2563EB, 0x60A5FA),
+            (0x7C3AED, 0xA78BFA),
+            // Calibrated light swatches -> dark equivalents
+            (0x475569, 0x94A3B8),
+            (0xC81E1E, 0xF87171),
+            (0xB9380C, 0xFB923C),
+            (0x8F5600, 0xFACC15),
+            (0x15803D, 0x4ADE80),
+            (0x1D4ED8, 0x60A5FA),
+            (0x6D28D9, 0xA78BFA),
+        ];
         if self.dark {
-            Hsla {
-                h: 0.12,
-                s: 0.68,
-                l: 0.34,
-                a: if dimmed { 0.18 } else { 0.46 },
+            for (light, dark) in PAIRS {
+                if hex == light {
+                    return dark;
+                }
+            }
+            if relative_luminance(hex) < 0.14 {
+                return mix_rgb(hex, self.ink, 0.58);
             }
         } else {
-            Hsla {
-                h: 0.135,
-                s: 0.88,
-                l: 0.85,
-                a: if dimmed { 0.22 } else { 0.66 },
+            for (light, dark) in PAIRS {
+                if hex == dark {
+                    return light;
+                }
             }
+            if relative_luminance(hex) > 0.45 {
+                return mix_rgb(hex, self.ink, 0.55);
+            }
+        }
+        hex
+    }
+
+    /// Map inline background highlight swatches (or arbitrary hexes) to dark- or
+    /// light-adapted background tints that preserve text contrast.
+    pub fn adapt_inline_bg(self, hex: u32, dimmed: bool) -> Hsla {
+        const BG_PAIRS: [(u32, u32); 7] = [
+            (0xE2E8F0, 0x334155),
+            (0xFEE2E2, 0x5B2326),
+            (0xFFEDD5, 0x5C3419),
+            (0xFEF9C3, 0x52451A),
+            (0xDCFCE7, 0x1E462D),
+            (0xDBEAFE, 0x1E3A5F),
+            (0xEDE9FE, 0x3B2860),
+        ];
+        let resolved = if self.dark {
+            BG_PAIRS
+                .iter()
+                .find(|(light, _)| *light == hex)
+                .map(|(_, dark)| *dark)
+                .unwrap_or_else(|| {
+                    if relative_luminance(hex) > 0.35 {
+                        mix_rgb(self.paper, hex, 0.32)
+                    } else {
+                        hex
+                    }
+                })
+        } else {
+            BG_PAIRS
+                .iter()
+                .find(|(_, dark)| *dark == hex)
+                .map(|(light, _)| *light)
+                .unwrap_or_else(|| {
+                    if relative_luminance(hex) < 0.25 {
+                        mix_rgb(self.paper, hex, 0.22)
+                    } else {
+                        hex
+                    }
+                })
+        };
+        Hsla {
+            a: if dimmed {
+                0.20
+            } else if self.dark {
+                0.78
+            } else {
+                0.76
+            },
+            ..rgb(resolved).into()
         }
     }
 
@@ -410,11 +508,11 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
             hover: 0xECECE7,
             border: 0xE5E4DE,
             ink: 0x1C1E22,
-            muted: 0x6E717A,
-            accent: 0xC85A36,
+            muted: 0x636670,
+            accent: 0xB94D2B,
             accent_soft: 0xFAEDE7,
             success: 0x2F7D4C,
-            warning: 0xB3741E,
+            warning: 0x9A6012,
             danger: 0xC63D35,
             selection: 0xF7D7CC,
             highlight_bg: 0xFEF0A5,
@@ -450,10 +548,10 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
             border: 0xDFD7C8,
             ink: 0x26211B,
             muted: 0x746A5E,
-            accent: 0xB8562F,
+            accent: 0xB04F29,
             accent_soft: 0xF5E6DF,
             success: 0x3A744B,
-            warning: 0xA66E1E,
+            warning: 0x945D12,
             danger: 0xBC3D35,
             selection: 0xF2D5C8,
             highlight_bg: 0xFCE9A4,
@@ -489,10 +587,10 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
             border: 0xE9D4DC,
             ink: 0x2A1F24,
             muted: 0x7A666F,
-            accent: 0xC94E78,
+            accent: 0xB83E69,
             accent_soft: 0xFCE8EF,
             success: 0x3B7D58,
-            warning: 0xB47224,
+            warning: 0x985D15,
             danger: 0xC43B4D,
             selection: 0xF8D5E2,
             highlight_bg: 0xFDEBB0,
@@ -531,7 +629,7 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
             accent: 0x366D6B,
             accent_soft: 0xE4F0EF,
             success: 0x2D7A52,
-            warning: 0xA86E1D,
+            warning: 0x945D12,
             danger: 0xC0423B,
             selection: 0xCBE1E0,
             highlight_bg: 0xFBEC9E,
@@ -570,7 +668,7 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
             accent: 0x2F7449,
             accent_soft: 0xE3F2E8,
             success: 0x287846,
-            warning: 0xAC701B,
+            warning: 0x945D12,
             danger: 0xBF413B,
             selection: 0xCAE4D3,
             highlight_bg: 0xFAECA1,
@@ -609,7 +707,7 @@ pub const THEME_FAMILIES: &[ThemeFamily] = &[
             accent: 0x4466CC,
             accent_soft: 0xE7ECFB,
             success: 0x2F7A4F,
-            warning: 0xAD721E,
+            warning: 0x965E13,
             danger: 0xC43E3E,
             selection: 0xCFD9F7,
             highlight_bg: 0xFCECA4,
@@ -643,6 +741,12 @@ struct CustomPaletteToml {
     ink: Option<String>,
     muted: Option<String>,
     accent: Option<String>,
+    accent_soft: Option<String>,
+    success: Option<String>,
+    warning: Option<String>,
+    danger: Option<String>,
+    selection: Option<String>,
+    highlight_bg: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -662,8 +766,10 @@ fn parse_hex_rgb(raw: &str) -> Option<u32> {
 }
 
 fn apply_toml_overrides(mut base: Palette, ov: &CustomPaletteToml) -> Palette {
+    let mut accent_or_paper_changed = false;
     if let Some(c) = ov.paper.as_deref().and_then(parse_hex_rgb) {
         base.paper = c;
+        accent_or_paper_changed = true;
     }
     if let Some(c) = ov.surface.as_deref().and_then(parse_hex_rgb) {
         base.surface = c;
@@ -682,8 +788,43 @@ fn apply_toml_overrides(mut base: Palette, ov: &CustomPaletteToml) -> Palette {
     }
     if let Some(c) = ov.accent.as_deref().and_then(parse_hex_rgb) {
         base.accent = c;
+        accent_or_paper_changed = true;
+    }
+    if let Some(c) = ov.accent_soft.as_deref().and_then(parse_hex_rgb) {
+        base.accent_soft = c;
+    } else if accent_or_paper_changed {
+        base.accent_soft = mix_rgb(base.paper, base.accent, if base.dark { 0.22 } else { 0.12 });
+    }
+    if let Some(c) = ov.success.as_deref().and_then(parse_hex_rgb) {
+        base.success = c;
+    }
+    if let Some(c) = ov.warning.as_deref().and_then(parse_hex_rgb) {
+        base.warning = c;
+    }
+    if let Some(c) = ov.danger.as_deref().and_then(parse_hex_rgb) {
+        base.danger = c;
+    }
+    if let Some(c) = ov.selection.as_deref().and_then(parse_hex_rgb) {
+        base.selection = c;
+    } else if accent_or_paper_changed {
+        base.selection = mix_rgb(base.paper, base.accent, if base.dark { 0.30 } else { 0.20 });
+    }
+    if let Some(c) = ov.highlight_bg.as_deref().and_then(parse_hex_rgb) {
+        base.highlight_bg = c;
     }
     base
+}
+
+fn relative_luminance(hex: u32) -> f32 {
+    fn channel(v: u32) -> f32 {
+        let c = (v & 0xff) as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(hex >> 16) + 0.7152 * channel(hex >> 8) + 0.0722 * channel(hex)
 }
 
 pub fn custom_themes_dir(base_dir: &Path) -> PathBuf {
@@ -898,7 +1039,13 @@ pub fn resolve_prose_font(preferred: &str, cx: &App) -> SharedString {
         return SharedString::from(trimmed.to_owned());
     }
     first_installed_font(
-        &["Segoe UI", "Inter", "Microsoft YaHei", "Noto Sans CJK SC"],
+        &[
+            "Inter",
+            "Segoe UI Variable",
+            "Segoe UI",
+            "Microsoft YaHei",
+            "Noto Sans CJK SC",
+        ],
         ".SystemUIFont",
         cx,
     )
@@ -1037,9 +1184,11 @@ pub fn prose_font_fallbacks_for(preset: ProseFontPreset, cx: &App) -> Option<Fon
     }
     static SANS_FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
     static SERIF_FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
+    static MONO_FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
     let slot = match preset {
         ProseFontPreset::Serif => &SERIF_FALLBACKS,
-        _ => &SANS_FALLBACKS,
+        ProseFontPreset::Mono => &MONO_FALLBACKS,
+        ProseFontPreset::System => &SANS_FALLBACKS,
     };
     slot.get_or_init(|| {
         let candidates: &[&str] = match (cfg!(target_os = "windows"), preset) {
@@ -1052,7 +1201,14 @@ pub fn prose_font_fallbacks_for(preset: ProseFontPreset, cx: &App) -> Option<Fon
                 "SimSun",
                 "Microsoft YaHei",
             ],
-            (true, _) => &[
+            (true, ProseFontPreset::Mono) => &[
+                "Sarasa Mono SC",
+                "Sarasa Term SC",
+                "Maple Mono NF CN",
+                "Noto Sans Mono CJK SC",
+                "Microsoft YaHei",
+            ],
+            (true, ProseFontPreset::System) => &[
                 "PingFang SC",
                 "HarmonyOS Sans SC",
                 "MiSans",
@@ -1065,7 +1221,12 @@ pub fn prose_font_fallbacks_for(preset: ProseFontPreset, cx: &App) -> Option<Fon
                 "Source Han Serif SC",
                 "Noto Sans CJK SC",
             ],
-            (false, _) => &[
+            (false, ProseFontPreset::Mono) => &[
+                "Noto Sans Mono CJK SC",
+                "Sarasa Mono SC",
+                "Noto Sans CJK SC",
+            ],
+            (false, ProseFontPreset::System) => &[
                 "Noto Sans CJK SC",
                 "Source Han Sans SC",
                 "WenQuanYi Micro Hei",
@@ -1137,6 +1298,11 @@ mod tests {
         let (name, pal) = load_custom_palette(dir.path(), "ocean_1", false).unwrap();
         assert_eq!(name, "Ocean");
         assert_eq!(pal.accent, 0x123456);
+        assert_ne!(
+            pal.accent_soft, THEME_FAMILIES[0].light.accent_soft,
+            "custom accent should recompute accent_soft instead of leaking Paper's tint"
+        );
+        assert_ne!(pal.selection, THEME_FAMILIES[0].light.selection);
 
         // Delete file to verify cached palette serves subsequent frames without disk I/O
         fs::remove_file(themes.join("ocean_1.toml")).unwrap();
@@ -1146,5 +1312,44 @@ mod tests {
 
         invalidate_custom_theme_cache();
         assert!(load_custom_palette(dir.path(), "ocean_1", false).is_none());
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn all_builtin_palettes_meet_wcag_aa_contrast() {
+        for fam in THEME_FAMILIES {
+            for pal in [fam.light, fam.dark] {
+                assert!(
+                    contrast_ratio(pal.ink, pal.paper) >= 4.5,
+                    "{} ink/paper failed AA",
+                    pal.id
+                );
+                assert!(
+                    contrast_ratio(pal.accent, pal.paper) >= 4.5,
+                    "{} accent/paper failed AA",
+                    pal.id
+                );
+                assert!(
+                    contrast_ratio(pal.on_accent(), pal.accent) >= 4.5,
+                    "{} on_accent/accent failed AA",
+                    pal.id
+                );
+                assert!(
+                    contrast_ratio(pal.muted, pal.surface) >= 4.5,
+                    "{} muted/surface failed AA",
+                    pal.id
+                );
+                assert!(
+                    contrast_ratio(pal.warning, pal.paper) >= 4.5,
+                    "{} warning/paper failed AA",
+                    pal.id
+                );
+            }
+        }
     }
 }

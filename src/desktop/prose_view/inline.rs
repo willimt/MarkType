@@ -306,13 +306,19 @@ pub(super) fn render_inline_math_paragraph(
     p: Palette,
     cx: &mut Context<Writer>,
 ) -> AnyElement {
+    let effective_prose_font =
+        if writer.serif && writer.prose_font == crate::desktop::theme::ProseFontPreset::System {
+            crate::desktop::theme::ProseFontPreset::Serif
+        } else {
+            writer.prose_font
+        };
     let prose_font = crate::desktop::theme::resolve_prose_font_preset(
-        writer.prose_font,
+        effective_prose_font,
         &writer.prose_font_family,
         &writer.code_font_family,
         cx,
     );
-    let mono_font = cx.theme().mono_font_family.clone();
+    let mono_font = crate::desktop::theme::resolve_code_font(&writer.code_font_family, cx);
     let fs_f32 = f32::from(font_size);
 
     let selected = writer.prose.is_block_selected(node_pos);
@@ -330,7 +336,7 @@ pub(super) fn render_inline_math_paragraph(
             let raw_math = &text[math_start..off];
             let ink = sp
                 .color_override
-                .map(|c| rgb(c).into())
+                .map(|c| rgb(p.adapt_inline_fg(c)).into())
                 .unwrap_or(text_color);
             if let Some(cur) = lines.last_mut() {
                 let scroll_id = node_pos.wrapping_mul(10007).wrapping_add(math_start);
@@ -364,7 +370,7 @@ pub(super) fn render_inline_math_paragraph(
                 continue;
             }
             let fg: Hsla = if let Some(c) = sp.color_override {
-                rgb(c).into()
+                rgb(p.adapt_inline_fg(c)).into()
             } else if sp.link {
                 rgb(p.accent).into()
             } else {
@@ -406,10 +412,10 @@ pub(super) fn render_inline_math_paragraph(
                         .rounded(px(3.))
                         .bg(p.highlight_bg_alpha(false));
                 } else if let Some(bg) = sp.bg_override {
-                    el = el.px(px(2.)).rounded(px(3.)).bg(Hsla {
-                        a: if p.dark { 0.42 } else { 0.72 },
-                        ..rgb(bg).into()
-                    });
+                    el = el
+                        .px(px(2.))
+                        .rounded(px(3.))
+                        .bg(p.adapt_inline_bg(bg, false));
                 }
                 if let Some(cur) = lines.last_mut() {
                     cur.push(el.child(tok.to_owned()).into_any_element());
@@ -686,7 +692,7 @@ pub(super) fn collect_code_spans(
 }
 
 /// Detect GitHub-style Callout prefix inside a blockquote (`[!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!CAUTION]`, `[!IMPORTANT]`).
-pub(super) fn detect_callout(node: &Node, p: Palette) -> Option<(&'static str, u32, usize)> {
+pub(super) fn detect_callout(node: &Node, p: Palette) -> Option<(&'static str, u32, usize, u8)> {
     let first = node.child_count().gt(&0).then(|| node.child(0))?;
     if first.ty().name() != "paragraph" {
         return None;
@@ -695,16 +701,16 @@ pub(super) fn detect_callout(node: &Node, p: Palette) -> Option<(&'static str, u
     let leading_ws = txt.len() - txt.trim_start().len();
     let trimmed = &txt[leading_ws..];
     let t = crate::desktop::editor_i18n::current();
-    let (marker, label, color) = if trimmed.starts_with("[!NOTE]") {
-        ("[!NOTE]", t.callout_note, p.info())
+    let (marker, label, color, kind) = if trimmed.starts_with("[!NOTE]") {
+        ("[!NOTE]", t.callout_note, p.info(), 0u8)
     } else if trimmed.starts_with("[!TIP]") {
-        ("[!TIP]", t.callout_tip, p.success)
+        ("[!TIP]", t.callout_tip, p.success, 1u8)
     } else if trimmed.starts_with("[!IMPORTANT]") {
-        ("[!IMPORTANT]", t.callout_important, p.important())
+        ("[!IMPORTANT]", t.callout_important, p.important(), 2u8)
     } else if trimmed.starts_with("[!WARNING]") {
-        ("[!WARNING]", t.callout_warning, p.warning)
+        ("[!WARNING]", t.callout_warning, p.warning, 3u8)
     } else if trimmed.starts_with("[!CAUTION]") {
-        ("[!CAUTION]", t.callout_caution, p.danger)
+        ("[!CAUTION]", t.callout_caution, p.danger, 4u8)
     } else {
         return None;
     };
@@ -714,7 +720,7 @@ pub(super) fn detect_callout(node: &Node, p: Palette) -> Option<(&'static str, u
         skip += 1;
     }
     if txt[..skip].is_ascii() {
-        Some((label, color, skip))
+        Some((label, color, skip, kind))
     } else {
         None
     }

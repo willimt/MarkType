@@ -23,6 +23,14 @@ pub(super) struct Hit {
     pub landing: Landing,
 }
 
+#[derive(Clone)]
+pub(super) struct MissingLink {
+    pub raw_url: String,
+    pub label: String,
+    pub line: usize,
+    pub wiki: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Results {
     pub hits: Vec<Hit>,
@@ -30,6 +38,7 @@ pub(super) struct Results {
     pub groups: usize,
     pub skipped: usize,
     pub unresolved: usize,
+    pub missing_links: Vec<MissingLink>,
     pub limited: bool,
 }
 
@@ -182,6 +191,34 @@ impl<C: Fn() -> bool> Search<'_, C> {
                     }
                     let Some(dest) = catalog.resolve(doc.path, link.url, link.wiki) else {
                         missing += usize::from(outgoing);
+                        if outgoing
+                            && result.missing_links.len() < 100
+                            && links::local_target(link.url)
+                            && !link.url.trim().is_empty()
+                            && !link.url.trim().starts_with(['#', '?'])
+                        {
+                            let raw_url = link
+                                .url
+                                .trim()
+                                .split(['#', '?'])
+                                .next()
+                                .unwrap_or_default()
+                                .trim()
+                                .to_owned();
+                            if !raw_url.is_empty() {
+                                let label_range = link_label(text, link.usage.clone(), link.wiki);
+                                let link_line = 1 + text.as_bytes()[..link.usage.start]
+                                    .iter()
+                                    .filter(|&&b| b == b'\n')
+                                    .count();
+                                result.missing_links.push(MissingLink {
+                                    raw_url,
+                                    label: text[label_range].to_owned(),
+                                    line: link_line,
+                                    wiki: link.wiki,
+                                });
+                            }
+                        }
                         return Ok(());
                     };
                     if !outgoing && links::key(dest) != current_key {
@@ -202,7 +239,7 @@ impl<C: Fn() -> bool> Search<'_, C> {
                 })?;
                 result.unresolved += missing;
             }
-            Page::Rename => unreachable!(),
+            Page::Rename | Page::Ambiguous { .. } => unreachable!(),
         }
         Ok(())
     }
@@ -272,7 +309,7 @@ pub(super) fn run(
     }
     let mut search = Search {
         ws,
-        page,
+        page: page.clone(),
         pattern,
         catalog,
         cancelled,
@@ -412,6 +449,8 @@ mod tests {
         assert_eq!(forward.hits.len(), 1);
         assert_eq!(forward.hits[0].path, Some(root.join("a.md")));
         assert_eq!(forward.unresolved, 1);
+        assert_eq!(forward.missing_links.len(), 1);
+        assert_eq!(forward.missing_links[0].raw_url, "Missing");
     }
 
     #[test]

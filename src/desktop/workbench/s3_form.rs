@@ -26,6 +26,7 @@ pub(crate) struct S3Form {
     secret: Entity<InputState>,
     notice: Option<(FeedbackTone, String)>,
     confirm_remove: bool,
+    testing: bool,
 }
 
 // Never carry a bucket, endpoint or CDN from one service to another. Switching
@@ -162,6 +163,7 @@ impl Workbench {
             secret: S3Form::masked_key(window, cx),
             notice: None,
             confirm_remove: false,
+            testing: false,
         };
         for field in [
             &form.endpoint,
@@ -170,23 +172,12 @@ impl Workbench {
             &form.prefix,
             &form.public_base_url,
         ] {
-            cx.subscribe_in(field, window, |wb, field, ev: &InputEvent, window, cx| {
+            cx.subscribe_in(field, window, |wb, field, ev: &InputEvent, _window, cx| {
                 if let OverlayKind::S3Config(form) = &mut wb.overlay
                     && matches!(ev, InputEvent::Change)
                     && form.fields().contains(&field)
                 {
-                    let target_changed = field == &form.endpoint
-                        || field == &form.bucket
-                        || (form.provider != StorageProvider::S3 && field == &form.region);
-                    if target_changed && !form.empty_keys(cx) {
-                        // Drop the old fields and their undo history together.
-                        form.access = S3Form::masked_key(window, cx);
-                        form.secret = S3Form::masked_key(window, cx);
-                        form.notice = Some((
-                            FeedbackTone::Warning,
-                            tr(wb.prefs.language, "settings.s3_keys_cleared"),
-                        ));
-                    } else if !matches!(form.notice, Some((FeedbackTone::Warning, _))) {
+                    if !matches!(form.notice, Some((FeedbackTone::Warning, _))) {
                         form.notice = None;
                     }
                     cx.notify();
@@ -270,6 +261,67 @@ impl Workbench {
             form.notice = Some(notice);
             cx.notify();
         }
+    }
+
+    fn test_s3_connection(&mut self, cx: &mut Context<Self>) {
+        let OverlayKind::S3Config(form) = &self.overlay else {
+            return;
+        };
+        if form.testing || form.confirm_remove {
+            return;
+        }
+        let english = self.prefs.language.is_english();
+        let settings = form.settings(cx);
+        let typed_access = form.access.read(cx).value().trim().to_owned();
+        let typed_secret = form.secret.read(cx).value().trim().to_owned();
+        let keys = if typed_access.is_empty() && typed_secret.is_empty() {
+            self.s3_keys(&settings)
+        } else if typed_access.is_empty() != typed_secret.is_empty() {
+            Err(tr(self.prefs.language, "settings.s3_pair_required"))
+        } else {
+            Ok((typed_access, typed_secret))
+        };
+        let (access, secret) = match keys {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let OverlayKind::S3Config(form) = &mut self.overlay {
+                    form.notice = Some((FeedbackTone::Error, err));
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        if let OverlayKind::S3Config(form) = &mut self.overlay {
+            form.testing = true;
+            form.notice = Some((
+                FeedbackTone::Info,
+                if english {
+                    "Testing connection…".into()
+                } else {
+                    "正在测试连接…".into()
+                },
+            ));
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::desktop::s3::test_connection(&settings, &access, &secret, english)
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if let OverlayKind::S3Config(form) = &mut wb.overlay {
+                    form.testing = false;
+                    form.notice = Some(match outcome {
+                        Ok(ok) => (FeedbackTone::Success, ok),
+                        Err(err) => (FeedbackTone::Error, err),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_s3_config(
@@ -364,6 +416,30 @@ impl Workbench {
             || t("settings.s3_url_hint"),
             |url| tr_name(lang, "settings.s3_url_preview", &url),
         );
+        let english = lang.is_english();
+        let current_settings = form.settings(cx);
+        let saved_keys = self.has_saved_s3_keys(&current_settings);
+        let key_badge = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            .text_color(Palette::hsla(if saved_keys {
+                pal.success
+            } else {
+                pal.muted
+            }))
+            .child(if saved_keys {
+                if english {
+                    "✓ Keys saved for this bucket"
+                } else {
+                    "✓ 此存储桶已保存密钥"
+                }
+            } else if english {
+                "Keys not saved yet for this bucket"
+            } else {
+                "当前存储桶尚未保存密钥"
+            });
         dialog = dialog
             .child(
                 div()
@@ -391,6 +467,7 @@ impl Workbench {
                     .pt(px(12.0))
                     .border_t_1()
                     .border_color(Palette::hsla(pal.border))
+                    .child(key_badge)
                     .child(
                         div()
                             .flex()
@@ -416,6 +493,20 @@ impl Workbench {
             );
         }
         dialog
+            .footer_action(
+                UiButton::new(
+                    "s3-test-conn",
+                    if english {
+                        "Test Connection"
+                    } else {
+                        "测试连接"
+                    },
+                    pal,
+                )
+                .tone(ButtonTone::Secondary)
+                .disabled(form.testing)
+                .on_click(cx.listener(|wb, _, _, cx| wb.test_s3_connection(cx))),
+            )
             .footer_action(
                 UiButton::new("s3-cancel", t("dialogs.cancel"), pal)
                     .on_click(cx.listener(|wb, _, w, cx| wb.close_s3_form(w, cx))),

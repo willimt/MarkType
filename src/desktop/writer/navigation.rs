@@ -65,6 +65,19 @@ impl Writer {
             }
             return;
         }
+        if let Some(selected) = self.wiki_suggest {
+            let count = self.wiki_choices().len();
+            if count > 0 {
+                let next = if down {
+                    (selected + 1) % count
+                } else {
+                    (selected + count - 1) % count
+                };
+                self.wiki_suggest = Some(next);
+                cx.notify();
+                return;
+            }
+        }
         if self.uses_prose_canvas() {
             self.caret_placed = true;
             self.prose.cancel_preedit();

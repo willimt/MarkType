@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::desktop::ui::UiSwitch;
-use gpui_kit::ObjectFit;
+use gpui_kit::{Bounds, MouseMoveEvent, MouseUpEvent, ObjectFit};
 
 const ROWS: usize = 5;
 type RowDetails<'a> = (
@@ -71,7 +71,7 @@ fn options(panel: &Panel, upload: bool, en: bool, pal: Palette, cx: &Context<Wor
     } else {
         Field::Limit
     };
-    line()
+    let mut row = line()
         .gap(px(18.))
         .child(option_switch(
             "img-opt-compress",
@@ -98,7 +98,44 @@ fn options(panel: &Panel, upload: bool, en: bool, pal: Palette, cx: &Context<Wor
                 "Max width in px · blank for no limit",
             ),
             width,
-        ))
+        ));
+    if options.compress {
+        let active_q = options.effective_quality();
+        let mut qbar = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(note(pal, tr_image(en, "JPEG 质量:", "JPEG quality:")));
+        for q in [90u8, 82u8, 70u8] {
+            let entity = cx.entity();
+            qbar = qbar.child(
+                UiButton::new(
+                    ("img-q", (usize::from(upload) << 8) + usize::from(q)),
+                    format!("{q}%"),
+                    pal,
+                )
+                .scale(ButtonScale::Sm)
+                .tone(if active_q == q {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Secondary
+                })
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |wb, cx| {
+                        if let Some(p) = &mut wb.image_tools.panel {
+                            let target = if upload { &mut p.upload } else { &mut p.copy };
+                            target.quality = q;
+                            p.preview = None;
+                            p.notice = None;
+                            cx.notify();
+                        }
+                    });
+                }),
+            );
+        }
+        row = row.child(qbar);
+    }
+    row
 }
 
 impl Panel {
@@ -640,7 +677,207 @@ impl Workbench {
                 } else {
                     self.image_rows(panel, pal, en, cx)
                 };
+                let crop_canvas = if panel.preview.is_none()
+                    && panel.selected.len() == 1
+                    && let Some(&sel_idx) = panel.selected.iter().next()
+                    && let Some(pic) = panel.pictures.get(sel_idx)
+                    && let Some(preview_path) = panel.target.preview(&pic.url, &self.image_cache)
+                    && let Ok((nw, nh)) = image::image_dimensions(&preview_path)
+                    && nw > 0
+                    && nh > 0
+                {
+                    let scale = (440.0 / nw as f32).min(165.0 / nh as f32).min(4.0);
+                    let disp_w = (nw as f32 * scale).max(24.0);
+                    let disp_h = (nh as f32 * scale).max(24.0);
+                    let cur_x = panel
+                        .value(Field::X, cx)
+                        .parse::<u32>()
+                        .unwrap_or(0)
+                        .min(nw);
+                    let cur_y = panel
+                        .value(Field::Y, cx)
+                        .parse::<u32>()
+                        .unwrap_or(0)
+                        .min(nh);
+                    let cur_w = panel
+                        .value(Field::Width, cx)
+                        .parse::<u32>()
+                        .unwrap_or(nw.saturating_sub(cur_x))
+                        .min(nw.saturating_sub(cur_x));
+                    let cur_h = panel
+                        .value(Field::Height, cx)
+                        .parse::<u32>()
+                        .unwrap_or(nh.saturating_sub(cur_y))
+                        .min(nh.saturating_sub(cur_y));
+                    let has_crop = cur_x > 0 || cur_y > 0 || cur_w < nw || cur_h < nh;
+                    let bounds_cell = panel.crop_bounds.clone();
+                    let rel_from_pos = |bounds: Bounds<Pixels>, pos: Point<Pixels>| -> (f32, f32) {
+                        let w = f32::from(bounds.size.width).max(1.0);
+                        let h = f32::from(bounds.size.height).max(1.0);
+                        (
+                            (f32::from(pos.x - bounds.left()) / w).clamp(0.0, 1.0),
+                            (f32::from(pos.y - bounds.top()) / h).clamp(0.0, 1.0),
+                        )
+                    };
+                    let mut frame = div()
+                        .id("img-crop-canvas")
+                        .relative()
+                        .w(px(disp_w))
+                        .h(px(disp_h))
+                        .rounded(px(6.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .cursor_crosshair()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, ev: &MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = &mut wb.image_tools.panel
+                                    && let Some(bounds) = p.crop_bounds.get()
+                                {
+                                    let pt = rel_from_pos(bounds, ev.position);
+                                    p.crop_drag = Some((pt, pt));
+                                    let _ = w;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |wb, ev: &MouseMoveEvent, w, cx| {
+                            let drag_coords = wb.image_tools.panel.as_mut().and_then(|p| {
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    p.crop_drag = None;
+                                    return None;
+                                }
+                                let (start, _) = p.crop_drag?;
+                                let bounds = p.crop_bounds.get()?;
+                                let cur = rel_from_pos(bounds, ev.position);
+                                p.crop_drag = Some((start, cur));
+                                Some((start, cur))
+                            });
+                            if let Some((start, cur)) = drag_coords {
+                                let x0 = (start.0.min(cur.0) * nw as f32).round() as u32;
+                                let y0 = (start.1.min(cur.1) * nh as f32).round() as u32;
+                                let x1 = (start.0.max(cur.0) * nw as f32).round() as u32;
+                                let y1 = (start.1.max(cur.1) * nh as f32).round() as u32;
+                                let cw = x1.saturating_sub(x0).max(1).min(nw.saturating_sub(x0));
+                                let ch = y1.saturating_sub(y0).max(1).min(nh.saturating_sub(y0));
+                                wb.apply_crop_pixels(Some(x0), Some(y0), Some(cw), Some(ch), w, cx);
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|wb, _: &MouseUpEvent, _, cx| {
+                                if let Some(p) = &mut wb.image_tools.panel
+                                    && p.crop_drag.take().is_some()
+                                {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|wb, _: &MouseUpEvent, _, cx| {
+                                if let Some(p) = &mut wb.image_tools.panel
+                                    && p.crop_drag.take().is_some()
+                                {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(disp_w))
+                                .h(px(disp_h))
+                                .on_children_prepainted(move |children, _, _| {
+                                    if let Some(first) = children.first() {
+                                        bounds_cell.set(Some(*first));
+                                    }
+                                })
+                                .child(
+                                    gpui_kit::img(preview_path)
+                                        .w(px(disp_w))
+                                        .h(px(disp_h))
+                                        .object_fit(ObjectFit::Fill),
+                                ),
+                        );
+                    if has_crop {
+                        let rx = (cur_x as f32 / nw as f32) * disp_w;
+                        let ry = (cur_y as f32 / nh as f32) * disp_h;
+                        let rw = (cur_w as f32 / nw as f32) * disp_w;
+                        let rh = (cur_h as f32 / nh as f32) * disp_h;
+                        frame = frame.child(
+                            div()
+                                .absolute()
+                                .left(px(rx))
+                                .top(px(ry))
+                                .w(px(rw.max(2.)))
+                                .h(px(rh.max(2.)))
+                                .border_2()
+                                .border_color(rgb(pal.accent))
+                                .bg(Palette::hsla_alpha(pal.accent, 0.16)),
+                        );
+                    }
+                    let mut presets = div().flex().flex_col().gap(px(5.));
+                    presets = presets.child(note(pal, format!("{nw} × {nh} px"))).child(
+                        UiButton::new("crop-reset", tr_image(en, "重置裁切", "Reset"), pal)
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Ghost)
+                            .on_click(cx.listener(|wb, _, w, c| {
+                                wb.apply_crop_pixels(None, None, None, None, w, c);
+                            })),
+                    );
+                    for (id, label, ar_w, ar_h) in [
+                        ("crop-16-9", "16:9", 16.0_f32, 9.0_f32),
+                        ("crop-4-3", "4:3", 4.0_f32, 3.0_f32),
+                        ("crop-1-1", "1:1", 1.0_f32, 1.0_f32),
+                    ] {
+                        presets = presets.child(
+                            UiButton::new(id, label, pal)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Secondary)
+                                .on_click(cx.listener(move |wb, _, w, c| {
+                                    let target_ar = ar_w / ar_h;
+                                    let (cw, ch) = if (nw as f32 / nh as f32) > target_ar {
+                                        let h = nh;
+                                        let w_val =
+                                            ((h as f32 * target_ar).round() as u32).clamp(1, nw);
+                                        (w_val, h)
+                                    } else {
+                                        let w_val = nw;
+                                        let h = ((w_val as f32 / target_ar).round() as u32)
+                                            .clamp(1, nh);
+                                        (w_val, h)
+                                    };
+                                    let x = nw.saturating_sub(cw) / 2;
+                                    let y = nh.saturating_sub(ch) / 2;
+                                    wb.apply_crop_pixels(
+                                        Some(x),
+                                        Some(y),
+                                        Some(cw),
+                                        Some(ch),
+                                        w,
+                                        c,
+                                    );
+                                })),
+                        );
+                    }
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .p(px(8.))
+                            .rounded(px(8.))
+                            .bg(rgb(pal.surface))
+                            .child(frame)
+                            .child(presets),
+                    )
+                } else {
+                    None
+                };
                 dialog = dialog.child(selection)
+                    .when_some(crop_canvas, |d, canvas| d.child(canvas))
                     .child(note(pal,lang("从左上角按像素裁剪，再旋转和缩放。宽高留空延伸至原图边缘。预览第一张所选图片。","Crop in pixels from top left, then rotate and resize. Blank dimensions extend to the edges. Preview uses the first selection.")))
                     .child(line()
                         .child(field(pal,panel,lang("左起 X","Left X"),Field::X))
@@ -668,7 +905,18 @@ impl Workbench {
                 if let Some(root) = &panel.workspace {
                     dialog = dialog.child(note(pal, display_path(root)).truncate());
                 }
-                if panel.inventory.is_some() {
+                if let Some(inv) = &panel.inventory {
+                    if inv.skipped_links > 0 {
+                        let msg = if en {
+                            format!(
+                                "Safely skipped {} symlink/junction entries during scan.",
+                                inv.skipped_links
+                            )
+                        } else {
+                            format!("扫描时已安全跳过 {} 个符号链接条目。", inv.skipped_links)
+                        };
+                        dialog = dialog.child(UiInlineNotice::new(FeedbackTone::Info, msg, pal));
+                    }
                     dialog = dialog.child(self.image_rows(panel, pal, en, cx));
                 }
                 if let Some(archive) = &self.image_tools.archive {

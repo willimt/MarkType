@@ -9,6 +9,7 @@ use crate::desktop::ui::{
     UiSegmented, UiStepper, UiSwitch, UiTextField, ui_icon,
 };
 use crate::desktop::updater::UpdateState;
+use crate::export::typst::runner::TypstAvailability;
 use crate::export::typst::templates::TemplateConfig;
 use crate::i18n::{UiLanguage, tr, tr_name};
 use crate::preferences::{
@@ -79,6 +80,7 @@ pub(crate) struct SettingsDialogProps<'a> {
     pub viewport_size: Size<Pixels>,
     pub custom_themes: &'a [(String, String, Palette)],
     pub templates: &'a [TemplateConfig],
+    pub typst_status: &'a TypstAvailability,
     pub export_running: bool,
     pub recording_shortcut_id: Option<&'a str>,
     pub shortcut_notice: Option<&'a (FeedbackTone, String)>,
@@ -105,6 +107,9 @@ pub(crate) struct SettingsDialogCallbacks {
     pub on_open_dir: SettingsDirCb,
     pub on_configure_s3: UiCb,
     pub on_template_library: UiCb,
+    pub on_browse_typst: UiCb,
+    pub on_redetect_typst: UiCb,
+    pub on_clear_typst_path: UiCb,
     pub on_check_updates: UiCb,
     pub on_open_update_dialog: UiCb,
     pub on_close: UiCb,
@@ -132,6 +137,7 @@ pub(crate) fn render_settings_dialog(
         viewport_size,
         custom_themes,
         templates,
+        typst_status,
         export_running,
         recording_shortcut_id,
         shortcut_notice,
@@ -158,6 +164,9 @@ pub(crate) fn render_settings_dialog(
         on_open_dir,
         on_configure_s3,
         on_template_library,
+        on_browse_typst,
+        on_redetect_typst,
+        on_clear_typst_path,
         on_check_updates,
         on_open_update_dialog,
         on_close,
@@ -1306,6 +1315,76 @@ pub(crate) fn render_settings_dialog(
             let u_cov = on_update_prefs.clone();
             let u_toc = on_update_prefs.clone();
             let open_tpl_dir = on_open_dir.clone();
+            let browse_typst = on_browse_typst.clone();
+            let redetect_typst = on_redetect_typst.clone();
+            let clear_typst = on_clear_typst_path.clone();
+
+            let typst_summary = match typst_status {
+                TypstAvailability::Checking => tr(lang, "export.typst_checking"),
+                TypstAvailability::Found { version, path } => {
+                    let ready = tr(lang, "export.typst_ready").replace("%{version}", version);
+                    format!("{ready} · {}", path.display())
+                }
+                TypstAvailability::Missing => tr(lang, "export.typst_missing"),
+            };
+            let typst_ctrl = div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .max_w(px(290.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(match typst_status {
+                            TypstAvailability::Found { .. } => fp.success,
+                            TypstAvailability::Missing => fp.warning,
+                            TypstAvailability::Checking => fp.muted,
+                        }))
+                        .truncate()
+                        .child(typst_summary),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            UiButton::new(
+                                "settings-typst-browse",
+                                tr(lang, "export.typst_browse"),
+                                fp,
+                            )
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Secondary)
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, w, cx| browse_typst(w, cx)),
+                        )
+                        .child(
+                            UiButton::new(
+                                "settings-typst-redetect",
+                                tr(lang, "export.typst_redetect"),
+                                fp,
+                            )
+                            .scale(ButtonScale::Sm)
+                            .tone(ButtonTone::Ghost)
+                            .editor_icon("refresh")
+                            .on_click(move |_, w, cx| redetect_typst(w, cx)),
+                        )
+                        .when(!prefs.typst_bin_path.trim().is_empty(), |d| {
+                            d.child(
+                                UiButton::new(
+                                    "settings-typst-clear",
+                                    tr(lang, "settings.typst_cli_clear"),
+                                    fp,
+                                )
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .on_click(move |_, w, cx| clear_typst(w, cx)),
+                            )
+                        }),
+                );
 
             let selected = templates
                 .iter()
@@ -1370,6 +1449,21 @@ pub(crate) fn render_settings_dialog(
                                     u_toc(Box::new(move |p| p.default_show_toc = v), w, cx);
                                 },
                             ),
+                        )
+                        .border_b_0(),
+                    ),
+                )
+                .child(
+                    setting_group(
+                        "set-grp-export-typst-cli",
+                        Some(tr(lang, "settings.typst_cli").into()),
+                    )
+                    .child(
+                        setting_row(
+                            tr(lang, "settings.typst_cli"),
+                            tr(lang, "settings.typst_cli_desc"),
+                            fp,
+                            typst_ctrl,
                         )
                         .border_b_0(),
                     ),

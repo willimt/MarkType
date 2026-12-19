@@ -9,7 +9,10 @@
 //! Empty or syntactically invalid Mermaid blocks return `None` so
 //! `prose_view.rs` cleanly keeps the standard syntax-highlighted code card.
 
-use super::{theme::Palette, writer::Writer};
+use super::{
+    theme::{Palette, RADIUS_MD, mix_rgb},
+    writer::Writer,
+};
 use gpui_kit::{
     component::{Sizable, scroll::ScrollableElement},
     prelude::*,
@@ -100,21 +103,6 @@ impl From<Palette> for PaletteKey {
 
 fn rgb_hex(color: u32) -> String {
     format!("#{:06X}", color & 0x00FF_FFFF)
-}
-
-/// Linearly blend two 24-bit RGB colors (`t = 0.0` -> `a`, `t = 1.0` -> `b`).
-fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let ar = ((a >> 16) & 0xFF) as f32;
-    let ag = ((a >> 8) & 0xFF) as f32;
-    let ab = (a & 0xFF) as f32;
-    let br = ((b >> 16) & 0xFF) as f32;
-    let bg = ((b >> 8) & 0xFF) as f32;
-    let bb = (b & 0xFF) as f32;
-    let r = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
-    let g = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
-    let bl = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
-    (r << 16) | (g << 8) | bl
 }
 
 fn card_surface_rgb(p: Palette) -> u32 {
@@ -1790,20 +1778,21 @@ pub(super) fn render_mermaid_preview(
                     })
                     .child(inner),
             )
-            .child(
+            .child({
+                let fp = p.floating();
                 div()
                     .absolute()
                     .top(px(8.))
                     .right(px(8.))
                     .p(px(2.))
-                    .rounded(px(7.))
-                    .bg(rgb(p.paper))
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgb(fp.paper))
                     .border_1()
                     .border_color(Hsla {
                         a: 0.72,
-                        ..rgb(p.edge()).into()
+                        ..rgb(fp.edge()).into()
                     })
-                    .shadow_xs()
+                    .shadow_md()
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -1818,8 +1807,8 @@ pub(super) fn render_mermaid_preview(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(p.muted))
-                            .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
+                            .text_color(rgb(fp.muted))
+                            .hover(move |s| s.bg(rgb(fp.hover)).text_color(rgb(fp.ink)))
                             .tooltip(|w, c| {
                                 gpui_kit::component::tooltip::Tooltip::new(
                                     crate::desktop::editor_i18n::current().img_zoom_tip,
@@ -1838,35 +1827,38 @@ pub(super) fn render_mermaid_preview(
                             .child(super::assets::icon("eye").with_size(px(13.5))),
                     )
                     .when(!read_only, |d| {
-                        d.child(div().w(px(1.)).h(px(12.)).bg(rgb(p.edge()))).child(
-                            div()
-                                .id(("mermaid-edit-btn", node_pos))
-                                .size(px(24.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(rgb(p.muted))
-                                .hover(move |s| s.bg(rgb(p.hover)).text_color(rgb(p.accent)))
-                                .tooltip(|w, c| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        crate::desktop::editor_i18n::current().edit_source,
-                                    )
-                                    .build(w, c)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, c| c.stop_propagation())
-                                .on_click(cx.listener(move |s, _, w, c| {
-                                    if !s.read_only && s.prose.focus_block(node_pos) {
-                                        s.caret_placed = true;
-                                        s.changed(w, c);
-                                        s.focus(w, c);
-                                    }
-                                }))
-                                .child(super::assets::icon("edit").with_size(px(13.))),
-                        )
-                    }),
-            )
+                        d.child(div().w(px(1.)).h(px(12.)).bg(rgb(fp.edge())))
+                            .child(
+                                div()
+                                    .id(("mermaid-edit-btn", node_pos))
+                                    .size(px(24.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(fp.muted))
+                                    .hover(move |s| s.bg(rgb(fp.hover)).text_color(rgb(fp.accent)))
+                                    .tooltip(|w, c| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            crate::desktop::editor_i18n::current().edit_source,
+                                        )
+                                        .build(w, c)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, c| {
+                                        c.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |s, _, w, c| {
+                                        if !s.read_only && s.prose.focus_block(node_pos) {
+                                            s.caret_placed = true;
+                                            s.changed(w, c);
+                                            s.focus(w, c);
+                                        }
+                                    }))
+                                    .child(super::assets::icon("edit").with_size(px(13.))),
+                            )
+                    })
+            })
             .into_any_element(),
     )
 }

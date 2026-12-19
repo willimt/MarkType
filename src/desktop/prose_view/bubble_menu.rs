@@ -4,6 +4,7 @@ use super::inline::parse_hex_rgb;
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
 use crate::desktop::theme::Palette;
+use crate::desktop::theme::{RADIUS_LG, RADIUS_MD, RADIUS_SM};
 use crate::desktop::writer::{Changed, Writer};
 use gpui_kit::{
     assets::IconName,
@@ -56,7 +57,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
     let first = rects.first()?;
     let p = writer.palette;
     let bp = floating_palette(p);
-    let bubble_w = if writer.read_only { px(144.) } else { px(334.) };
+    let bubble_w = if writer.read_only { px(144.) } else { px(372.) };
     let bubble_h = px(34.);
     let center_x = first.left() + first.size.width / 2. - viewport.left();
     let left = (center_x - bubble_w / 2.)
@@ -96,11 +97,11 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                 .opacity(presence.progress)
                 .h(bubble_h)
                 .px(px(5.))
-                .rounded(px(9.))
+                .rounded(px(RADIUS_LG))
                 .bg(rgb(bp.paper))
                 .border_1()
                 .border_color(rgb(bp.edge()))
-                .shadow_lg()
+                .shadow_md()
                 .flex()
                 .items_center()
                 .gap(px(2.))
@@ -167,18 +168,28 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
     let active_bg_hex = writer.prose.active_text_style_attr("backgroundColor");
     let active_fg_rgb = active_fg_hex.as_deref().and_then(parse_hex_rgb);
     let active_bg_rgb = active_bg_hex.as_deref().and_then(parse_hex_rgb);
+    let flip_color_up = base_top + bubble_h + px(152.) > viewport.size.height;
     let color_open = writer.bubble_color_open;
     let color_popover = color_open.then(|| {
-        const TEXT_SWATCHES: [(&str, u32); 7] = [
-            ("#64748B", 0x64748B),
-            ("#DC2626", 0xDC2626),
-            ("#EA580C", 0xEA580C),
-            ("#CA8A04", 0xCA8A04),
-            ("#16A34A", 0x16A34A),
-            ("#2563EB", 0x2563EB),
-            ("#7C3AED", 0x7C3AED),
+        const LIGHT_TEXT_SWATCHES: [(&str, u32); 7] = [
+            ("#475569", 0x475569),
+            ("#C81E1E", 0xC81E1E),
+            ("#B9380C", 0xB9380C),
+            ("#8F5600", 0x8F5600),
+            ("#15803D", 0x15803D),
+            ("#1D4ED8", 0x1D4ED8),
+            ("#6D28D9", 0x6D28D9),
         ];
-        const BG_SWATCHES: [(&str, u32); 7] = [
+        const DARK_TEXT_SWATCHES: [(&str, u32); 7] = [
+            ("#94A3B8", 0x94A3B8),
+            ("#F87171", 0xF87171),
+            ("#FB923C", 0xFB923C),
+            ("#FACC15", 0xFACC15),
+            ("#4ADE80", 0x4ADE80),
+            ("#60A5FA", 0x60A5FA),
+            ("#A78BFA", 0xA78BFA),
+        ];
+        const LIGHT_BG_SWATCHES: [(&str, u32); 7] = [
             ("#E2E8F0", 0xE2E8F0),
             ("#FEE2E2", 0xFEE2E2),
             ("#FFEDD5", 0xFFEDD5),
@@ -187,6 +198,25 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
             ("#DBEAFE", 0xDBEAFE),
             ("#EDE9FE", 0xEDE9FE),
         ];
+        const DARK_BG_SWATCHES: [(&str, u32); 7] = [
+            ("#334155", 0x334155),
+            ("#5B2326", 0x5B2326),
+            ("#5C3419", 0x5C3419),
+            ("#52451A", 0x52451A),
+            ("#1E462D", 0x1E462D),
+            ("#1E3A5F", 0x1E3A5F),
+            ("#3B2860", 0x3B2860),
+        ];
+        let text_swatches = if bp.dark {
+            &DARK_TEXT_SWATCHES
+        } else {
+            &LIGHT_TEXT_SWATCHES
+        };
+        let bg_swatches = if bp.dark {
+            &DARK_BG_SWATCHES
+        } else {
+            &LIGHT_BG_SWATCHES
+        };
         let t = crate::desktop::editor_i18n::current();
         let make_row = |prefix: &'static str,
                         attr: &'static str,
@@ -199,7 +229,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     .ghost()
                     .size(px(24.))
                     .p(px(0.))
-                    .rounded(px(5.5))
+                    .rounded(px(RADIUS_MD))
                     .bg(rgb(bp.paper))
                     .border_1()
                     .border_color(if current_rgb.is_none() {
@@ -225,20 +255,20 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     })),
             );
             for (i, (hex_str, hex_u32)) in swatches.iter().enumerate() {
-                let selected = current_rgb == Some(*hex_u32);
-                let hex_val = *hex_str;
-                let swatch_bg: Hsla = if is_bg {
-                    rgb(*hex_u32).into()
+                let adapted = if is_bg {
+                    current_rgb
                 } else {
-                    rgb(bp.paper).into()
+                    current_rgb.map(|c| bp.adapt_inline_fg(c))
                 };
+                let selected = adapted == Some(*hex_u32);
+                let hex_val = *hex_str;
                 row = row.child(
                     Button::new((prefix, i + 1))
                         .ghost()
                         .size(px(24.))
                         .p(px(0.))
-                        .rounded(px(5.5))
-                        .bg(swatch_bg)
+                        .rounded(px(RADIUS_MD))
+                        .bg(rgb(bp.paper))
                         .border_1()
                         .border_color(if selected {
                             rgb(bp.accent)
@@ -248,8 +278,13 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                         .child(if is_bg {
                             div()
                                 .size(px(14.))
-                                .rounded(px(3.))
+                                .rounded(px(RADIUS_SM))
                                 .bg(rgb(*hex_u32))
+                                .border_1()
+                                .border_color(Hsla {
+                                    a: 0.45,
+                                    ..rgb(bp.edge()).into()
+                                })
                                 .into_any_element()
                         } else {
                             div()
@@ -272,9 +307,10 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .mt(px(6.))
+            .when(flip_color_up, |d| d.mb(px(6.)))
+            .when(!flip_color_up, |d| d.mt(px(6.)))
             .p(px(10.))
-            .rounded(px(10.))
+            .rounded(px(RADIUS_LG))
             .bg(rgb(bp.paper))
             .border_1()
             .border_color(rgb(bp.edge()))
@@ -309,7 +345,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     .child(make_row(
                         "fg-sw",
                         "color",
-                        &TEXT_SWATCHES,
+                        text_swatches,
                         active_fg_rgb,
                         false,
                     )),
@@ -341,7 +377,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     .child(make_row(
                         "bg-sw",
                         "backgroundColor",
-                        &BG_SWATCHES,
+                        bg_swatches,
                         active_bg_rgb,
                         true,
                     )),
@@ -351,7 +387,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     .outline()
                     .w_full()
                     .h(px(28.))
-                    .rounded(px(6.5))
+                    .rounded(px(RADIUS_MD))
                     .text_size(px(12.))
                     .label(t.reset)
                     .on_click(cx.listener(|s, _, w, c| {
@@ -360,15 +396,25 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
             )
     });
 
+    let pop_top = if flip_color_up {
+        (top - px(146.)).max(px(8.))
+    } else {
+        top
+    };
     Some(
         div()
             .id("bubble-menu-wrap")
             .absolute()
             .left(left)
-            .top(top)
+            .top(if color_open && flip_color_up {
+                pop_top
+            } else {
+                top
+            })
             .opacity(presence.progress)
             .flex()
-            .flex_col()
+            .when(flip_color_up, |d| d.flex_col_reverse())
+            .when(!flip_color_up, |d| d.flex_col())
             .items_start()
             .child(
                 div()
@@ -386,7 +432,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                     .bg(rgb(bp.paper))
                     .border_1()
                     .border_color(rgb(bp.edge()))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_LG))
                     .shadow_md()
                     .child(
                         IconButton::new(
@@ -502,9 +548,9 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                             .selected(
                                 color_open || active_fg_rgb.is_some() || active_bg_rgb.is_some(),
                             )
-                            .size(px(26.))
+                            .size(px(28.))
                             .p(px(0.))
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_MD))
                             .flex_shrink_0()
                             .accessibility_label(
                                 crate::desktop::editor_i18n::current().fmt_text_color,
@@ -514,12 +560,7 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                                 crate::desktop::editor_i18n::current().fmt_text_color,
                                 crate::desktop::editor_i18n::current().fmt_bg_color
                             ))
-                            .when_some(active_bg_rgb, |b, bg| {
-                                b.bg(Hsla {
-                                    a: if bp.dark { 0.40 } else { 0.65 },
-                                    ..rgb(bg).into()
-                                })
-                            })
+                            .when_some(active_bg_rgb, |b, bg| b.bg(bp.adapt_inline_bg(bg, false)))
                             .child(
                                 div()
                                     .flex()
@@ -531,15 +572,17 @@ pub(in crate::desktop) fn render_prose_bubble_menu(
                                             .text_size(px(12.5))
                                             .line_height(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(active_fg_rgb.unwrap_or(bp.ink)))
+                                            .text_color(rgb(active_fg_rgb
+                                                .map(|c| bp.adapt_inline_fg(c))
+                                                .unwrap_or(bp.ink)))
                                             .child("A"),
                                     )
                                     .child(
-                                        div()
-                                            .w(px(12.))
-                                            .h(px(2.))
-                                            .rounded_full()
-                                            .bg(rgb(active_fg_rgb.unwrap_or(bp.accent))),
+                                        div().w(px(12.)).h(px(2.)).rounded_full().bg(rgb(
+                                            active_fg_rgb
+                                                .map(|c| bp.adapt_inline_fg(c))
+                                                .unwrap_or(bp.accent),
+                                        )),
                                     ),
                             )
                             .on_click(cx.listener(|s, _, w, c| {
@@ -696,7 +739,7 @@ pub(in crate::desktop) fn render_prose_link_popover(
             .h(pop_h)
             .max_w(pop_max_w)
             .px(px(6.))
-            .rounded(px(9.))
+            .rounded(px(RADIUS_LG))
             .bg(rgb(bp.paper))
             .border_1()
             .border_color(rgb(bp.edge()))
@@ -707,9 +750,9 @@ pub(in crate::desktop) fn render_prose_link_popover(
             .child(
                 Button::new("link-pop-url")
                     .ghost()
-                    .h(px(26.))
+                    .h(px(28.))
                     .px(px(7.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS_MD))
                     .cursor_pointer()
                     .text_color(rgb(bp.accent))
                     .tooltip(url_tip)
@@ -720,7 +763,7 @@ pub(in crate::desktop) fn render_prose_link_popover(
                             .items_center()
                             .gap(px(5.))
                             .text_size(px(12.))
-                            .child(icon("link").with_size(px(13.)))
+                            .child(icon("link").with_size(px(14.)))
                             .child(div().truncate().child(url_display)),
                     )
                     .on_click(cx.listener(move |_, _, _, c| {
@@ -733,7 +776,7 @@ pub(in crate::desktop) fn render_prose_link_popover(
                     .ghost()
                     .size(px(28.))
                     .p(px(0.))
-                    .rounded(px(7.))
+                    .rounded(px(RADIUS_MD))
                     .flex_shrink_0()
                     .cursor_pointer()
                     .text_color(rgb(bp.ink))
@@ -742,7 +785,7 @@ pub(in crate::desktop) fn render_prose_link_popover(
                     .child(
                         Icon::default()
                             .path(IconName::ExternalLink.path())
-                            .with_size(px(14.)),
+                            .with_size(px(14.5)),
                     )
                     .on_click(cx.listener(move |_, _, _, c| {
                         c.emit(Changed::OpenTarget(href_open.clone()));

@@ -1,12 +1,12 @@
 //! Unified Publishing Export dialog (Typst PDF & Standalone HTML5).
 
-use crate::desktop::theme::Palette;
+use crate::desktop::theme::{Palette, THEME_FAMILIES};
 use crate::desktop::ui::{
     BoolCb, ButtonScale, ButtonTone, FeedbackTone, PathCb, UiButton, UiCb, UiDialog,
     UiInlineNotice, UiSegmented, UiSwitch, UiTextField,
 };
 use crate::export::typst::frontmatter::{DocumentMetadata, FrontmatterData};
-use crate::export::typst::runner::{TypstAvailability, detect_typst};
+use crate::export::typst::runner::TypstAvailability;
 use crate::export::typst::templates::TemplateConfig;
 use crate::i18n::{UiLanguage, tr};
 use gpui_kit::assets::IconName;
@@ -25,6 +25,16 @@ use layout::{LayoutCb, layout_controls};
 use pdf_preview::{PreviewAction, PreviewCb, PreviewState};
 
 pub(crate) type ExportFormatCb = Rc<dyn Fn(ExportFormat, &mut Window, &mut App)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HtmlExportAction {
+    ToggleToc(bool),
+    SetTheme(Option<String>),
+    PreviewBrowser,
+    CopyHtml,
+}
+
+pub(crate) type HtmlActionCb = Rc<dyn Fn(HtmlExportAction, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ExportFormat {
@@ -66,6 +76,8 @@ pub(crate) struct ExportDialogState {
     pub metadata: DocumentMetadata,
     pub choices: TemplateChoices,
     pub inline_html_images: bool,
+    pub html_show_toc: bool,
+    pub html_theme_id: Option<String>,
     pub light_print: bool,
     pub html_light_print: bool,
     pub expanded: bool,
@@ -95,6 +107,8 @@ impl Default for ExportDialogState {
             metadata: DocumentMetadata::default(),
             choices: TemplateChoices::default(),
             inline_html_images: true,
+            html_show_toc: true,
+            html_theme_id: None,
             light_print: false,
             html_light_print: false,
             expanded: false,
@@ -105,7 +119,7 @@ impl Default for ExportDialogState {
             warning: None,
             error: None,
             last_output: None,
-            typst_status: detect_typst(),
+            typst_status: TypstAvailability::Checking,
             preview: None,
         }
     }
@@ -189,11 +203,14 @@ pub(crate) fn render_export_dialog(
     on_toggle_shift: BoolCb,
     on_toggle_inline_imgs: BoolCb,
     on_toggle_light_print: BoolCb,
+    on_html_action: HtmlActionCb,
     on_layout: LayoutCb,
     on_export: BoolCb,
     on_preview: PreviewCb,
     on_open_output: PathCb,
     on_reveal_output: PathCb,
+    on_browse_typst: UiCb,
+    on_redetect_typst: UiCb,
     on_close: UiCb,
 ) -> impl IntoElement {
     if let Some(preview) = &state.preview {
@@ -284,16 +301,66 @@ pub(crate) fn render_export_dialog(
     if state.format == ExportFormat::TypstPdf {
         // Typst availability notice
         match &state.typst_status {
+            TypstAvailability::Checking => {
+                dlg = dlg.child(UiInlineNotice::new(
+                    FeedbackTone::Info,
+                    tr(lang, "export.typst_checking"),
+                    palette,
+                ));
+            }
             TypstAvailability::Found { version, .. } => {
                 let msg = tr(lang, "export.typst_ready").replace("%{version}", version);
                 dlg = dlg.child(UiInlineNotice::new(FeedbackTone::Info, msg, palette));
             }
             TypstAvailability::Missing => {
-                dlg = dlg.child(UiInlineNotice::new(
-                    FeedbackTone::Warning,
-                    tr(lang, "export.typst_missing"),
-                    palette,
-                ));
+                let browse_cb = on_browse_typst.clone();
+                let redetect_cb = on_redetect_typst.clone();
+                dlg = dlg
+                    .child(UiInlineNotice::new(
+                        FeedbackTone::Warning,
+                        tr(lang, "export.typst_missing"),
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                UiButton::new(
+                                    "exp-typst-browse",
+                                    tr(lang, "export.typst_browse"),
+                                    palette,
+                                )
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Secondary)
+                                .icon(IconName::FolderOpen)
+                                .on_click(move |_, w, cx| browse_cb(w, cx)),
+                            )
+                            .child(
+                                UiButton::new(
+                                    "exp-typst-redetect",
+                                    tr(lang, "export.typst_redetect"),
+                                    palette,
+                                )
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .editor_icon("refresh")
+                                .on_click(move |_, w, cx| redetect_cb(w, cx)),
+                            )
+                            .child(
+                                UiButton::new(
+                                    "exp-typst-download",
+                                    tr(lang, "export.typst_download"),
+                                    palette,
+                                )
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .icon(IconName::ExternalLink)
+                                .on_click(move |_, _, cx| cx.open_url("https://typst.app/")),
+                            ),
+                    );
             }
         }
 
@@ -413,6 +480,49 @@ pub(crate) fn render_export_dialog(
                 on_layout,
             ));
     } else {
+        let on_toc = on_html_action.clone();
+        let on_theme_follow = on_html_action.clone();
+        let follow_tone = if state.html_theme_id.is_none() {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Secondary
+        };
+        let mut theme_pills = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            UiButton::new(
+                "exp-html-theme-follow",
+                if english {
+                    "Follow Editor"
+                } else {
+                    "跟随编辑器"
+                },
+                palette,
+            )
+            .scale(ButtonScale::Sm)
+            .tone(follow_tone)
+            .on_click(move |_, w, cx| on_theme_follow(HtmlExportAction::SetTheme(None), w, cx)),
+        );
+        for (idx, family) in THEME_FAMILIES.iter().enumerate() {
+            let selected = state.html_theme_id.as_deref() == Some(family.id);
+            let on_pick = on_html_action.clone();
+            let id = family.id;
+            let name = if english {
+                family.name_en
+            } else {
+                family.name_zh
+            };
+            theme_pills = theme_pills.child(
+                UiButton::new(("exp-html-theme", idx), name, palette)
+                    .scale(ButtonScale::Sm)
+                    .tone(if selected {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Secondary
+                    })
+                    .on_click(move |_, w, cx| {
+                        on_pick(HtmlExportAction::SetTheme(Some(id.to_owned())), w, cx);
+                    }),
+            );
+        }
         dlg = dlg
             .child(labeled_field(
                 tr(lang, "export.doc_title"),
@@ -422,6 +532,7 @@ pub(crate) fn render_export_dialog(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(16.0))
                     .child(
@@ -433,7 +544,36 @@ pub(crate) fn render_export_dialog(
                         UiSwitch::new("exp-html-light", state.html_light_print)
                             .label(tr(lang, "export.light_print"))
                             .on_toggle(move |v, w, cx| on_toggle_light_print(v, w, cx)),
+                    )
+                    .child(
+                        UiSwitch::new("exp-html-toc", state.html_show_toc)
+                            .label(if english {
+                                "Include Table of Contents"
+                            } else {
+                                "包含目录"
+                            })
+                            .on_toggle(move |v, w, cx| {
+                                on_toc(HtmlExportAction::ToggleToc(v), w, cx)
+                            }),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::hsla(palette.muted))
+                            .child(if english {
+                                "HTML Theme"
+                            } else {
+                                "HTML 主题配色"
+                            }),
+                    )
+                    .child(theme_pills),
             );
     }
 
@@ -526,26 +666,59 @@ pub(crate) fn render_export_dialog(
         );
     }
 
+    let typst_unavailable = !matches!(state.typst_status, TypstAvailability::Found { .. });
     let pdf_disabled = state.format == ExportFormat::TypstPdf
-        && (state.selected_template().is_none()
-            || matches!(state.typst_status, TypstAvailability::Missing));
+        && (state.selected_template().is_none() || typst_unavailable);
 
     if state.format == ExportFormat::TypstPdf {
-        dlg = dlg.footer_action(
+        let mut preview_btn =
             UiButton::new("exp-preview", tr(lang, "export.preview_open"), palette)
                 .tone(ButtonTone::Secondary)
                 .disabled(pdf_disabled)
-                .on_click(move |_, w, cx| on_preview(PreviewAction::Open, w, cx)),
-        );
+                .on_click(move |_, w, cx| on_preview(PreviewAction::Open, w, cx));
+        if pdf_disabled && typst_unavailable {
+            preview_btn = preview_btn.tooltip(tr(lang, "export.typst_required_tip"));
+        }
+        dlg = dlg.footer_action(preview_btn);
+    } else {
+        let on_copy = on_html_action.clone();
+        let on_browser = on_html_action;
+        dlg = dlg
+            .footer_action(
+                UiButton::new(
+                    "exp-html-copy",
+                    if english { "Copy HTML" } else { "复制 HTML" },
+                    palette,
+                )
+                .tone(ButtonTone::Secondary)
+                .disabled(state.running)
+                .on_click(move |_, w, cx| on_copy(HtmlExportAction::CopyHtml, w, cx)),
+            )
+            .footer_action(
+                UiButton::new(
+                    "exp-html-browser",
+                    if english {
+                        "Preview in Browser"
+                    } else {
+                        "浏览器预览"
+                    },
+                    palette,
+                )
+                .tone(ButtonTone::Secondary)
+                .disabled(state.running)
+                .on_click(move |_, w, cx| on_browser(HtmlExportAction::PreviewBrowser, w, cx)),
+            );
     }
 
-    dlg.footer_action(
-        UiButton::new("exp-run", tr(lang, "export.export_btn"), palette)
-            .tone(ButtonTone::Primary)
-            .icon(IconName::FileDown)
-            .disabled(pdf_disabled)
-            .on_click(move |_, w, cx| exp_primary(false, w, cx)),
-    )
+    let mut export_btn = UiButton::new("exp-run", tr(lang, "export.export_btn"), palette)
+        .tone(ButtonTone::Primary)
+        .icon(IconName::FileDown)
+        .disabled(pdf_disabled)
+        .on_click(move |_, w, cx| exp_primary(false, w, cx));
+    if pdf_disabled && typst_unavailable {
+        export_btn = export_btn.tooltip(tr(lang, "export.typst_required_tip"));
+    }
+    dlg.footer_action(export_btn)
 }
 
 fn labeled_field(label: String, input: &Entity<InputState>, palette: Palette) -> impl IntoElement {

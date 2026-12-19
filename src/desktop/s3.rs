@@ -287,6 +287,22 @@ fn authorization(
     timestamp: &str,
     digest: &str,
 ) -> String {
+    authorization_method(
+        "PUT", access, secret, settings, path, headers, timestamp, digest,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorization_method(
+    method: &str,
+    access: &str,
+    secret: &str,
+    settings: &S3Settings,
+    path: &str,
+    headers: &[(&str, &str)],
+    timestamp: &str,
+    digest: &str,
+) -> String {
     // OSS V4 includes the bucket in the canonical resource even though it
     // appears only in the hostname on the wire. Its mandatory headers are
     // canonicalized but only optional headers go in AdditionalHeaders.
@@ -298,9 +314,9 @@ fn authorization(
         ("AWS4-HMAC-SHA256", "AWS4", "s3", "aws4_request")
     };
     let mut canonical = if oss {
-        format!("PUT\n/{}{path}\n\n", settings.bucket)
+        format!("{method}\n/{}{path}\n\n", settings.bucket)
     } else {
-        format!("PUT\n{path}\n\n")
+        format!("{method}\n{path}\n\n")
     };
     let mut names = String::new();
     for &(name, value) in headers {
@@ -543,6 +559,93 @@ fn upload_with(
         return Err(status_error(status.as_u16(), english));
     }
     Ok(dest.public_url(&key))
+}
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+pub(crate) fn test_connection(
+    settings: &S3Settings,
+    access_key: &str,
+    secret_key: &str,
+    english: bool,
+) -> Result<String, String> {
+    test_connection_with(settings, access_key, secret_key, english, |request| {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .max_response_header_size(32 * 1024)
+            .build()
+            .into();
+        agent.run(request).map(|response| response.status())
+    })
+}
+
+fn test_connection_with(
+    settings: &S3Settings,
+    access_key: &str,
+    secret_key: &str,
+    english: bool,
+    send: impl FnOnce(Request<()>) -> Result<StatusCode, ureq::Error>,
+) -> Result<String, String> {
+    let dest = Destination::parse(settings, english)?;
+    validate_credentials(access_key, secret_key, english)?;
+    let now = chrono::Utc::now();
+    let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let host = dest.endpoint.authority.as_str();
+    let path = match settings.provider {
+        StorageProvider::S3 => format!("{}/{}/", dest.endpoint.path, settings.bucket),
+        StorageProvider::TencentCos | StorageProvider::AliyunOss => "/".to_owned(),
+    };
+    let digest = if settings.provider == StorageProvider::AliyunOss {
+        "UNSIGNED-PAYLOAD"
+    } else {
+        EMPTY_SHA256
+    };
+    let date = timestamp.as_str();
+    let headers = match settings.provider {
+        StorageProvider::S3 | StorageProvider::TencentCos => [
+            ("host", host),
+            ("x-amz-content-sha256", digest),
+            ("x-amz-date", date),
+        ],
+        StorageProvider::AliyunOss => [
+            ("host", host),
+            ("x-oss-content-sha256", digest),
+            ("x-oss-date", date),
+        ],
+    };
+    let auth = authorization_method(
+        "HEAD", access_key, secret_key, settings, &path, &headers, date, digest,
+    );
+    let bad_request = || {
+        message(
+            english,
+            "Check the storage endpoint and bucket settings.",
+            "请检查存储端点和存储桶配置。",
+        )
+    };
+    let mut auth = HeaderValue::from_str(&auth).map_err(|_| bad_request())?;
+    auth.set_sensitive(true);
+    let mut request = Request::head(format!("https://{host}{path}"));
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let request = request
+        .header("authorization", auth)
+        .body(())
+        .map_err(|_| bad_request())?;
+    let status = send(request).map_err(|err| transport_error(&err, english))?;
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), english));
+    }
+    Ok(message(
+        english,
+        "Connection succeeded. Storage bucket and credentials are valid.",
+        "连接测试成功：存储桶与密钥可正常访问。",
+    ))
 }
 
 #[cfg(test)]
@@ -1035,5 +1138,21 @@ mod tests {
             assert!(!hint.contains("secret"));
             assert!(hint.contains("请"));
         }
+    }
+
+    #[test]
+    fn test_connection_signs_head_request() {
+        let mut seen_method = String::new();
+        let ok = test_connection_with(&settings(), "access", "secret", true, |req| {
+            seen_method = req.method().to_string();
+            assert!(req.uri().to_string().ends_with("/photos/"));
+            Ok(StatusCode::OK)
+        });
+        assert!(ok.is_ok());
+        assert_eq!(seen_method, "HEAD");
+        let denied = test_connection_with(&settings(), "access", "secret", true, |_| {
+            Ok(StatusCode::FORBIDDEN)
+        });
+        assert!(denied.unwrap_err().contains("HTTP 403"));
     }
 }

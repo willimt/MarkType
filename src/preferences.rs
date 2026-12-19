@@ -297,6 +297,7 @@ pub struct Preferences {
     pub upload_webp: bool,
     pub upload_max_width: u32,
     pub snippets: BTreeMap<String, String>,
+    pub daily_word_goal: u32,
     pub smart_paste: bool,
     pub local_history: bool,
     pub s3: S3Settings,
@@ -305,6 +306,7 @@ pub struct Preferences {
     pub default_typst_template: String,
     pub default_show_cover: bool,
     pub default_show_toc: bool,
+    pub typst_bin_path: String,
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
     pub last_update_attempt_epoch: u64,
@@ -313,6 +315,12 @@ pub struct Preferences {
     pub shortcuts: BTreeMap<String, String>,
     pub window_width: f32,
     pub window_height: f32,
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    pub window_maximized: bool,
+    pub sidebar_open: bool,
+    pub toc_pinned: Option<bool>,
+    pub reference_ratio: f32,
 }
 
 impl Default for Preferences {
@@ -346,6 +354,7 @@ impl Default for Preferences {
             upload_webp: false,
             upload_max_width: 0,
             snippets: BTreeMap::new(),
+            daily_word_goal: 0,
             smart_paste: true,
             local_history: true,
             s3: S3Settings::default(),
@@ -354,6 +363,7 @@ impl Default for Preferences {
             default_typst_template: "tech-doc".into(),
             default_show_cover: true,
             default_show_toc: true,
+            typst_bin_path: String::new(),
             auto_check_updates: true,
             skipped_update_version: None,
             last_update_attempt_epoch: 0,
@@ -362,6 +372,12 @@ impl Default for Preferences {
             shortcuts: BTreeMap::new(),
             window_width: 1220.0,
             window_height: 800.0,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
+            sidebar_open: true,
+            toc_pinned: None,
+            reference_ratio: 0.46,
         }
     }
 }
@@ -386,9 +402,22 @@ impl Preferences {
         };
         self.window_width = self.window_width.clamp(800.0, 3840.0);
         self.window_height = self.window_height.clamp(560.0, 2160.0);
+        self.window_x = self
+            .window_x
+            .filter(|x| x.is_finite() && (-8000.0..=16000.0).contains(x));
+        self.window_y = self
+            .window_y
+            .filter(|y| y.is_finite() && (-8000.0..=16000.0).contains(y));
+        self.reference_ratio = if self.reference_ratio.is_finite() {
+            self.reference_ratio.clamp(0.25, 0.70)
+        } else {
+            0.46
+        };
         if self.assets_subdir.trim().is_empty() {
             self.assets_subdir = "assets".into();
         }
+        self.typst_bin_path = self.typst_bin_path.trim().to_owned();
+        self.daily_word_goal = self.daily_word_goal.min(100_000);
         self.skipped_update_version = self
             .skipped_update_version
             .take()
@@ -1326,5 +1355,27 @@ mod tests {
             match_workspace_query("MarkType", r"D:\GitProject\MarkType", "zzz"),
             None
         );
+    }
+
+    #[test]
+    fn session_layout_fields_default_for_legacy_json_and_clamp_cleanly() {
+        let legacy: Preferences = serde_json::from_str(r#"{"font_size":18}"#).unwrap();
+        assert_eq!(legacy.window_x, None);
+        assert_eq!(legacy.window_y, None);
+        assert!(!legacy.window_maximized);
+        assert!(legacy.sidebar_open);
+        assert_eq!(legacy.toc_pinned, None);
+        assert!((legacy.reference_ratio - 0.46).abs() < 1e-6);
+
+        let crazy = Preferences {
+            window_x: Some(f32::NAN),
+            window_y: Some(99999.0),
+            reference_ratio: 0.95,
+            ..Preferences::default()
+        }
+        .clamped();
+        assert_eq!(crazy.window_x, None);
+        assert_eq!(crazy.window_y, None);
+        assert!((crazy.reference_ratio - 0.70).abs() < 1e-6);
     }
 }

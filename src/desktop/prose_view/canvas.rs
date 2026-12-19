@@ -101,6 +101,7 @@ pub(in crate::desktop) fn render_prose_canvas(
                      pad_y: Pixels,
                      handle_top: Pixels,
                      handle_h: Pixels,
+                     dimmed: bool,
                      content_el: AnyElement,
                      cx: &mut Context<Writer>|
      -> AnyElement {
@@ -366,7 +367,54 @@ pub(in crate::desktop) fn render_prose_canvas(
                     })
                     .when(show_drop_before, |d| d.child(drop_line(false)))
                     .when(show_drop_after_last, |d| d.child(drop_line(true)))
-                    .child(div().w_full().child(content_el)),
+                    .child(
+                        div()
+                            .w_full()
+                            .when(dimmed, |d| d.opacity(0.32))
+                            .child(content_el),
+                    )
+                    .when(fold == Some(true), |d| {
+                        let hidden_count = writer.folds.hidden_block_count(block_index);
+                        if hidden_count == 0 {
+                            return d;
+                        }
+                        let pill_text = if writer.english {
+                            format!("··· {hidden_count} blocks")
+                        } else {
+                            format!("··· {hidden_count} 块")
+                        };
+                        d.child(
+                            div()
+                                .id(("section-fold-pill", block_index))
+                                .occlude()
+                                .absolute()
+                                .right(px(4.))
+                                .top_0()
+                                .bottom_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded(px(999.))
+                                        .bg(rgb(p.accent_soft))
+                                        .text_color(rgb(p.accent))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(p.accent_soft_alpha(0.24)))
+                                        .child(pill_text)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |s, _, w, c| {
+                                                c.stop_propagation();
+                                                s.toggle_heading_fold(block_index, w, c);
+                                            }),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .into_any_element()
     };
@@ -408,7 +456,9 @@ pub(in crate::desktop) fn render_prose_canvas(
                     1 => 1.85,
                     2 => 1.44,
                     3 => 1.22,
-                    _ => 1.08,
+                    4 => 1.08,
+                    5 => 1.02,
+                    _ => 0.96,
                 };
                 mt + text_lines(&estimate_text(node)) * prose_size * scale * 1.32 + 6.0
             }
@@ -517,7 +567,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             let item_count = child.child_count();
             let mut item_pos = node_pos + 1;
             let item_ctx = BlockCtx {
-                dimmed,
+                dimmed: false,
                 task_done: false,
                 in_quote: false,
                 in_table: false,
@@ -572,13 +622,7 @@ pub(in crate::desktop) fn render_prose_canvas(
                                 prose_size * 1.05
                             }))
                             .text_color(Hsla {
-                                a: if dimmed {
-                                    0.25
-                                } else if ordered {
-                                    0.72
-                                } else {
-                                    0.84
-                                },
+                                a: if ordered { 0.72 } else { 0.84 },
                                 ..rgb(if ordered { p.muted } else { p.ink }).into()
                             })
                             .child(marker),
@@ -596,7 +640,8 @@ pub(in crate::desktop) fn render_prose_canvas(
                     mb,
                     px(1.5),
                     px(0.),
-                    px((prose_size * 1.68 + 2.).max(28.)),
+                    px((prose_size * lh_ratio + 2.).max(28.)),
+                    dimmed,
                     item_el,
                     cx,
                 );
@@ -623,7 +668,7 @@ pub(in crate::desktop) fn render_prose_canvas(
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let item_ctx = BlockCtx {
-                    dimmed,
+                    dimmed: false,
                     task_done: checked,
                     in_quote: false,
                     in_table: false,
@@ -716,7 +761,8 @@ pub(in crate::desktop) fn render_prose_canvas(
                     mb,
                     px(1.5),
                     px(0.),
-                    px((prose_size * 1.68 + 2.).max(28.)),
+                    px((prose_size * lh_ratio + 2.).max(28.)),
+                    dimmed,
                     item_el,
                     cx,
                 );
@@ -768,7 +814,8 @@ pub(in crate::desktop) fn render_prose_canvas(
                     2 => 1.44,
                     3 => 1.22,
                     4 => 1.08,
-                    _ => 0.98,
+                    5 => 1.02,
+                    _ => 0.96,
                 };
                 let lh_mult = match level {
                     1 => 1.28,
@@ -795,7 +842,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             &child,
             node_pos,
             BlockCtx {
-                dimmed,
+                dimmed: false,
                 task_done: false,
                 in_quote: false,
                 in_table: false,
@@ -811,6 +858,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             cx,
         );
 
+        let para_pad_y = (prose_size * 0.42).clamp(5.5, 10.5);
         let row = wrap_unit(
             unit_idx,
             child_index,
@@ -818,9 +866,10 @@ pub(in crate::desktop) fn render_prose_canvas(
             node_pos,
             outer_mt,
             px(0.),
-            px(if name == "paragraph" { 6.5 } else { 2.5 }),
+            px(if name == "paragraph" { para_pad_y } else { 2.5 }),
             handle_top,
             handle_h,
+            dimmed,
             block_el,
             cx,
         );

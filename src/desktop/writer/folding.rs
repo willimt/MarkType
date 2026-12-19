@@ -3,7 +3,11 @@
 use super::{Changed, Writer};
 use crate::rich_editor::model::Node;
 use gpui_kit::{Context, Window};
-use std::{borrow::Cow, collections::HashSet, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 struct Section {
     heading: Node,
@@ -47,16 +51,27 @@ impl SectionFolds {
         self.sections.is_empty()
     }
 
-    fn refresh(&mut self, doc: &Node, revision: u64) {
+    pub(super) fn refresh(&mut self, doc: &Node, revision: u64) {
         if !self.sections.is_empty() && self.revision != revision {
             self.rebuild(doc, revision, None);
         }
     }
 
     fn rebuild(&mut self, doc: &Node, revision: u64, add: Option<usize>) {
-        self.revision = revision;
         let mut keep: HashSet<_> = self.sections.iter().map(|s| s.heading.as_ptr()).collect();
-        let mut closed: Vec<Section> = Vec::with_capacity(keep.len() + 1);
+        self.build_where(doc, revision, |i, child, _| {
+            Some(i) == add || keep.remove(&child.as_ptr())
+        });
+    }
+
+    fn build_where(
+        &mut self,
+        doc: &Node,
+        revision: u64,
+        mut should_fold: impl FnMut(usize, &Node, u8) -> bool,
+    ) {
+        self.revision = revision;
+        let mut closed: Vec<Section> = Vec::new();
         let mut pending: Vec<usize> = Vec::new();
         let mut pos = 0;
         for i in 0..doc.child_count() {
@@ -70,7 +85,7 @@ impl SectionFolds {
                     closed[p].positions.end = pos;
                     pending.pop();
                 }
-                if (Some(i) == add || keep.remove(&child.as_ptr())) && foldable(doc, i) {
+                if should_fold(i, child, h) && foldable(doc, i) {
                     pending.push(closed.len());
                     closed.push(Section {
                         heading: child.clone(),
@@ -84,6 +99,59 @@ impl SectionFolds {
         }
         self.sections = closed;
         self.update_hidden();
+    }
+
+    pub(in crate::desktop) fn hidden_block_count(&self, heading_block_index: usize) -> usize {
+        self.sections
+            .iter()
+            .find(|s| s.blocks.start == heading_block_index + 1)
+            .map_or(0, |s| s.blocks.len())
+    }
+
+    pub(super) fn fold_all(&mut self, doc: &Node, revision: u64) {
+        self.build_where(doc, revision, |_, _, _| true);
+    }
+
+    pub(super) fn unfold_all(&mut self) {
+        self.sections.clear();
+        self.hidden.clear();
+    }
+
+    pub(super) fn snapshot_keys(&self, doc: &Node) -> Vec<(u8, String, usize)> {
+        if self.sections.is_empty() {
+            return Vec::new();
+        }
+        let folded_ptrs: HashSet<_> = self.sections.iter().map(|s| s.heading.as_ptr()).collect();
+        let mut seen: HashMap<(u8, String), usize> = HashMap::new();
+        let mut keys = Vec::with_capacity(self.sections.len());
+        for i in 0..doc.child_count() {
+            let child = doc.child(i);
+            if let Some(h) = level(child) {
+                let text = child.text_content();
+                let occ = seen.entry((h, text.clone())).or_default();
+                let idx = *occ;
+                *occ += 1;
+                if folded_ptrs.contains(&child.as_ptr()) {
+                    keys.push((h, text, idx));
+                }
+            }
+        }
+        keys
+    }
+
+    pub(super) fn restore_keys(&mut self, doc: &Node, revision: u64, keys: &[(u8, String, usize)]) {
+        if keys.is_empty() {
+            return;
+        }
+        let wanted: HashSet<(u8, String, usize)> = keys.iter().cloned().collect();
+        let mut seen: HashMap<(u8, String), usize> = HashMap::new();
+        self.build_where(doc, revision, |_, child, h| {
+            let text = child.text_content();
+            let occ = seen.entry((h, text.clone())).or_default();
+            let idx = *occ;
+            *occ += 1;
+            wanted.contains(&(h, text, idx))
+        });
     }
 
     fn update_hidden(&mut self) {
@@ -194,6 +262,47 @@ impl Writer {
         self.reveal = false;
         self.jump_to_top = false;
         self.slash = None;
+        self.prose_overlay_dirty = true;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn fold_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.uses_prose_canvas() || self.prose.preedit().is_some() || self.block_drag.is_some()
+        {
+            return;
+        }
+        self.folds.fold_all(self.prose.doc(), self.prose.revision());
+        let selection = self.prose.selection();
+        if let Some(fold) = self
+            .folds
+            .sections
+            .iter()
+            .find(|s| s.intersects(selection.from(), selection.to()))
+        {
+            let caret = fold.positions.start.saturating_sub(1);
+            self.prose.set_text_selection(caret, caret);
+            cx.emit(Changed::Selection);
+        }
+        self.hovered_block = None;
+        self.selected_card = None;
+        self.block_select_all_armed = false;
+        self.scroll_anim = None;
+        self.reveal = false;
+        self.jump_to_top = false;
+        self.slash = None;
+        self.prose_overlay_dirty = true;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn unfold_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.uses_prose_canvas() || self.folds.is_empty() {
+            return;
+        }
+        self.folds.unfold_all();
+        self.hovered_block = None;
+        self.scroll_anim = None;
         self.prose_overlay_dirty = true;
         self.focus(window, cx);
         cx.notify();
@@ -314,5 +423,29 @@ mod tests {
         assert_eq!(folds.hidden, vec![3..6]);
         let c = engine.headings()[2].0;
         assert!(folds.reveal(c, c));
+    }
+
+    #[test]
+    fn fold_all_unfold_all_count_and_key_round_trip() {
+        let engine = ProseEngine::from_markdown(SAMPLE);
+        let mut folds = SectionFolds::default();
+        folds.fold_all(engine.doc(), engine.revision());
+        assert_eq!(folds.hidden_block_count(0), 5);
+        assert_eq!(folds.hidden_block_count(2), 3);
+        assert_eq!(folds.hidden_block_count(4), 1);
+        assert_eq!(folds.hidden_block_count(6), 1);
+        assert_eq!(folds.hidden, vec![1..6, 7..8]);
+
+        let keys = folds.snapshot_keys(engine.doc());
+        assert_eq!(keys.len(), 4);
+
+        folds.unfold_all();
+        assert!(folds.is_empty());
+        assert_eq!(folds.hidden_block_count(0), 0);
+
+        let re_parsed = ProseEngine::from_markdown(SAMPLE);
+        folds.restore_keys(re_parsed.doc(), re_parsed.revision(), &keys);
+        assert_eq!(folds.hidden, vec![1..6, 7..8]);
+        assert_eq!(folds.hidden_block_count(0), 5);
     }
 }

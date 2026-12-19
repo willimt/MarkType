@@ -103,6 +103,10 @@ impl Workbench {
         })
     }
 
+    pub(super) fn has_saved_s3_keys(&self, settings: &S3Settings) -> bool {
+        self.s3_keys(settings).is_ok()
+    }
+
     pub(super) fn save_s3_config(
         &mut self,
         settings: S3Settings,

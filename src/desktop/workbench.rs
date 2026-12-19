@@ -224,6 +224,10 @@ pub(crate) fn step_escape_overlay(
         *open_font_picker = None;
         return true;
     }
+    if matches!(overlay, OverlayKind::ResetDefaultsConfirm) {
+        *overlay = OverlayKind::Settings(SettingsTab::General);
+        return true;
+    }
     if *overlay != OverlayKind::None {
         *overlay = OverlayKind::None;
         *recording_shortcut = None;
@@ -435,6 +439,7 @@ pub(crate) enum OverlayKind {
         tab_id: usize,
         pending: SaveQueue,
     },
+    ResetDefaultsConfirm,
     UpdateDialog,
 }
 
@@ -443,6 +448,13 @@ struct TocResizeDrag {
     start_x: f32,
     start_width: f32,
     on_right: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReferenceResizeDrag {
+    start_x: f32,
+    start_width: f32,
+    available: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -478,6 +490,8 @@ pub struct Workbench {
     toc_hover: bool,
     toc_resizing: Option<TocResizeDrag>,
     toc_resize_hover: bool,
+    reference_resizing: Option<ReferenceResizeDrag>,
+    reference_resize_hover: bool,
     toc_collapsed: HashSet<usize>,
     folder_root: Option<PathBuf>,
     workspace_drafts: Vec<workspace::DraftLayout>,
@@ -502,6 +516,7 @@ pub struct Workbench {
     cmd_palette_scroll: ScrollHandle,
     ws_switcher_selected: usize,
     ws_switcher_scroll: ScrollHandle,
+    zen_mode: bool,
     toast: Option<(FeedbackTone, String, u64)>,
     toast_seq: u64,
     find: FindState,
@@ -675,6 +690,8 @@ impl Workbench {
         ];
 
         let toc_auto_open = prefs.toc_auto_open;
+        let sidebar_open = prefs.sidebar_open;
+        let toc_pinned = prefs.toc_pinned.unwrap_or(toc_auto_open);
         let wb_focus = cx.focus_handle();
         let initial_theme_key = (
             prefs.theme_family.clone(),
@@ -699,17 +716,19 @@ impl Workbench {
             active_tab: 0,
             next_tab_id: 1,
             hovered_tab: None,
-            sidebar_open: true,
+            sidebar_open,
             sidebar_open_docs_expanded: false,
             sidebar_folder_expanded: true,
             sidebar_recent_expanded: false,
             sidebar_resizing: None,
             sidebar_resize_hover: false,
-            toc_pinned: toc_auto_open,
+            toc_pinned,
             toc_narrow_open: false,
             toc_hover: false,
             toc_resizing: None,
             toc_resize_hover: false,
+            reference_resizing: None,
+            reference_resize_hover: false,
             toc_collapsed: HashSet::new(),
             folder_root: None,
             workspace_drafts: Vec::new(),
@@ -734,6 +753,7 @@ impl Workbench {
             cmd_palette_scroll: ScrollHandle::new(),
             ws_switcher_selected: 0,
             ws_switcher_scroll: ScrollHandle::new(),
+            zen_mode: false,
             toast: None,
             toast_seq: 0,
             find: FindState::default(),
@@ -775,12 +795,21 @@ impl Workbench {
             _subs: subs,
         };
         wb.localized_subs = wb.subscribe_localized_inputs(cx);
+        crate::export::typst::runner::set_custom_typst_bin_path(Some(&wb.prefs.typst_bin_path));
+        wb.refresh_typst_status(cx);
 
         // Restore recovery journal if not in preview mode
         let mut restored_dirty = false;
         let mut missing_clean_files = 0usize;
         if let Some(journal) = previous_session {
             wb.recent_paths = journal.recent_paths;
+            wb.tools.closed = journal
+                .closed_tabs
+                .into_iter()
+                .filter(|entry| entry.path.is_file())
+                .take(24)
+                .map(tabs::ClosedTab::from_entry)
+                .collect();
             if let Some(folder) = journal.folder_root
                 && folder.is_dir()
             {
@@ -1003,6 +1032,8 @@ impl Workbench {
                 |this, inp, ev: &InputEvent, cx| {
                     if matches!(ev, InputEvent::Change) {
                         this.find.replacement = inp.read(cx).value().to_string();
+                    } else if matches!(ev, InputEvent::PressEnter { .. }) {
+                        this.replace_current_match(cx);
                     }
                 },
             ),
@@ -1197,6 +1228,7 @@ impl Workbench {
                     active: idx == self.active_tab,
                     dirty: tab.is_dirty(cx),
                     read_only: tab.writer.read(cx).read_only,
+                    pinned: self.tools.pinned.contains(&tab.id),
                 }
             })
             .collect()
@@ -1280,6 +1312,27 @@ impl Workbench {
         self.prefs.typewriter = !self.prefs.typewriter;
         self.persist_prefs();
         self.apply_prefs_to_tabs(cx);
+    }
+
+    pub(super) fn toggle_zen_mode(&mut self, cx: &mut Context<Self>) {
+        self.zen_mode = !self.zen_mode;
+        self.toc_hover = false;
+        self.toc_narrow_open = false;
+        self.sidebar_resizing = None;
+        self.toc_resizing = None;
+        cx.notify();
+    }
+
+    pub(super) fn fold_all_sections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            tab.writer.update(cx, |v, cx| v.fold_all(window, cx));
+        }
+    }
+
+    pub(super) fn unfold_all_sections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            tab.writer.update(cx, |v, cx| v.unfold_all(window, cx));
+        }
     }
 
     fn apply_prefs_to_tabs(&self, cx: &mut App) {
@@ -1402,6 +1455,7 @@ impl Workbench {
                     cx.notify();
                 }
                 Changed::Selection | Changed::Code(_) => {
+                    this.sync_reference_scroll(cx);
                     cx.notify();
                 }
                 Changed::Link => {
@@ -1480,6 +1534,87 @@ impl Workbench {
         self.active_tab = self.tabs.len() - 1;
         self.tab_scroll.scroll_to_item(self.active_tab);
         self.on_active_tab_changed(cx);
+        self.sync_wiki_targets_to_tabs(cx);
+    }
+
+    pub(super) fn sync_wiki_targets_to_tabs(&self, cx: &mut App) {
+        use std::collections::{HashMap, HashSet};
+        let is_md = |p: &Path| {
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "md" | "mdx" | "markdown" | "txt"
+                )
+            })
+        };
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for entry in &self.folder_entries {
+            if !entry.is_dir && is_md(&entry.path) {
+                let k = crate::preferences::workspace_path_key(&entry.path);
+                if seen.insert(k) {
+                    paths.push(entry.path.clone());
+                }
+            }
+        }
+        for tab in &self.tabs {
+            if let Some(p) = &tab.path
+                && is_md(p)
+            {
+                let k = crate::preferences::workspace_path_key(p);
+                if seen.insert(k) {
+                    paths.push(p.clone());
+                }
+            }
+        }
+        let mut stem_counts: HashMap<String, usize> = HashMap::new();
+        for p in &paths {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                *stem_counts.entry(stem.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+        let mut targets: Vec<(String, String)> = paths
+            .into_iter()
+            .filter_map(|p| {
+                let stem = p.file_stem().and_then(|s| s.to_str())?.to_owned();
+                let rel_hint = self
+                    .folder_root
+                    .as_deref()
+                    .and_then(|root| p.strip_prefix(root).ok())
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&stem)
+                            .to_owned()
+                    });
+                let unique = stem_counts
+                    .get(&stem.to_ascii_lowercase())
+                    .is_some_and(|&c| c == 1);
+                let target = if unique {
+                    stem
+                } else {
+                    let p_no_ext = p.with_extension("");
+                    self.folder_root
+                        .as_deref()
+                        .and_then(|root| p_no_ext.strip_prefix(root).ok())
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or(rel_hint.clone())
+                };
+                Some((target, rel_hint))
+            })
+            .collect();
+        targets.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let targets = std::sync::Arc::new(targets);
+        for tab in &self.tabs {
+            tab.writer.update(cx, |w, _| {
+                w.wiki_targets = targets.clone();
+            });
+        }
     }
 
     fn draft_images_dir(&self) -> PathBuf {
@@ -1703,6 +1838,39 @@ impl Workbench {
         if !self.preview {
             super::sync_windows_jumplist(&self.recent_paths, cx);
         }
+    }
+
+    fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sidebar_open = open;
+        self.sidebar_resizing = None;
+        self.sidebar_resize_hover = false;
+        self.prefs.sidebar_open = open;
+        self.persist_prefs();
+        cx.notify();
+    }
+
+    fn remove_recent_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let before = self.recent_paths.len();
+        self.recent_paths.retain(|p| !Self::same_file_path(p, path));
+        if self.recent_paths.len() != before {
+            if !self.preview {
+                super::sync_windows_jumplist(&self.recent_paths, cx);
+            }
+            self.dirty_since = Some(Instant::now());
+            cx.notify();
+        }
+    }
+
+    fn clear_recent_paths(&mut self, cx: &mut Context<Self>) {
+        if self.recent_paths.is_empty() {
+            return;
+        }
+        self.recent_paths.clear();
+        if !self.preview {
+            super::sync_windows_jumplist(&self.recent_paths, cx);
+        }
+        self.dirty_since = Some(Instant::now());
+        cx.notify();
     }
 
     pub(super) fn can_open_external_paths(&self) -> bool {
@@ -2092,8 +2260,8 @@ impl Workbench {
             }
             seq += 1;
         };
-        let initial = "# 新笔记\n\n";
-        if let Err(err) = crate::storage::save_as_new_file(&path, initial, false) {
+        let initial = tr(self.prefs.language, "sidebar.new_note_heading");
+        if let Err(err) = crate::storage::save_as_new_file(&path, &initial, false) {
             self.show_toast(FeedbackTone::Error, err.to_string(), cx);
             return;
         }
@@ -2137,12 +2305,20 @@ impl Workbench {
             })
             .collect();
 
+        let closed_tabs = self
+            .tools
+            .closed
+            .iter()
+            .map(tabs::ClosedTab::to_entry)
+            .collect();
+
         RecoveryJournal {
             version: crate::session::SESSION_VERSION,
             generation: 0,
             active_tab: self.active_tab,
             folder_root: self.folder_root.clone(),
             recent_paths: self.recent_paths.clone(),
+            closed_tabs,
             docs,
         }
     }
@@ -2260,9 +2436,15 @@ impl Workbench {
         if self.knowledge.is_committing() {
             return false;
         }
-        let b = window.bounds();
+        let wb_bounds = window.window_bounds();
+        let b = wb_bounds.get_bounds();
+        self.prefs.window_maximized = window.is_maximized();
+        self.prefs.window_x = Some(f32::from(b.origin.x));
+        self.prefs.window_y = Some(f32::from(b.origin.y));
         self.prefs.window_width = f32::from(b.size.width).clamp(800.0, 2400.0);
         self.prefs.window_height = f32::from(b.size.height).clamp(560.0, 1600.0);
+        self.prefs.sidebar_open = self.sidebar_open;
+        self.prefs.toc_pinned = Some(self.toc_pinned);
         self.snapshot_current_workspace_tabs();
         let already_warned = self.prefs_error.is_some();
         self.persist_prefs();
@@ -2501,9 +2683,15 @@ impl Workbench {
             return;
         }
 
-        let b = window.bounds();
+        let wb_bounds = window.window_bounds();
+        let b = wb_bounds.get_bounds();
+        self.prefs.window_maximized = window.is_maximized();
+        self.prefs.window_x = Some(f32::from(b.origin.x));
+        self.prefs.window_y = Some(f32::from(b.origin.y));
         self.prefs.window_width = f32::from(b.size.width).clamp(800.0, 2400.0);
         self.prefs.window_height = f32::from(b.size.height).clamp(560.0, 1600.0);
+        self.prefs.sidebar_open = self.sidebar_open;
+        self.prefs.toc_pinned = Some(self.toc_pinned);
         self.snapshot_current_workspace_tabs();
         self.persist_prefs();
         if !self.checkpoint_before_exit(cx) {
@@ -3105,6 +3293,92 @@ impl Workbench {
 
     // ---- Export ----
 
+    pub(super) fn refresh_typst_status(&mut self, cx: &mut Context<Self>) {
+        let custom_path = self.prefs.typst_bin_path.trim().to_owned();
+        crate::export::typst::runner::set_custom_typst_bin_path(Some(&custom_path));
+        self.export.typst_status = crate::export::typst::runner::TypstAvailability::Checking;
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::export::typst::runner::detect_typst_with_override(
+                        (!custom_path.is_empty()).then_some(custom_path.as_str()),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.export.typst_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn browse_typst_binary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = tr(self.prefs.language, "export.typst_browse");
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        let ent = cx.entity();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(path) = paths.pop()
+                && path.is_file()
+            {
+                let _ = cx.update(|_, cx| {
+                    ent.update(cx, |wb, cx| {
+                        wb.prefs.typst_bin_path = path.to_string_lossy().into_owned();
+                        wb.persist_prefs();
+                        wb.refresh_typst_status(cx);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn restore_default_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_lang = self.prefs.language;
+        let prev_workspaces = self.prefs.recent_workspaces.clone();
+        let prev_s3 = self.prefs.s3.clone();
+        let prev_snippets = self.prefs.snippets.clone();
+        let prev_typst_bin = self.prefs.typst_bin_path.clone();
+        self.prefs = Preferences::default();
+        self.prefs.recent_workspaces = prev_workspaces;
+        self.prefs.s3 = prev_s3;
+        self.prefs.snippets = prev_snippets;
+        self.prefs.typst_bin_path = prev_typst_bin;
+        crate::i18n::set_language(self.prefs.language);
+        if self.prefs.language != prev_lang {
+            self.rebuild_localized_inputs(window, cx);
+        }
+        let assets_dir = self.prefs.assets_subdir.clone();
+        self.set_assets_input
+            .update(cx, |i, cx| i.set_value(assets_dir, window, cx));
+        super::apply_custom_shortcuts(&self.prefs.shortcuts, cx);
+        self.apply_prefs_to_tabs(cx);
+        self.toc_pinned = self.prefs.toc_auto_open;
+        self.toc_resizing = None;
+        self.toc_resize_hover = false;
+        self.sidebar_resizing = None;
+        self.sidebar_resize_hover = false;
+        self.persist_prefs();
+        self.sync_theme(window, cx);
+        self.sync_export_templates();
+        self.overlay = OverlayKind::Settings(SettingsTab::General);
+        let msg = if self.prefs.language.is_english() {
+            "Settings restored to defaults"
+        } else {
+            "已恢复默认设置"
+        };
+        self.show_toast(FeedbackTone::Success, msg, cx);
+        cx.notify();
+    }
+
     fn open_export_dialog(&mut self, fmt: ExportFormat, cx: &mut Context<Self>) {
         self.prepare_export(fmt, None, cx);
     }
@@ -3159,6 +3433,163 @@ impl Workbench {
         true
     }
 
+    fn resolve_html_export_palette(&self, window: &Window) -> Palette {
+        let editor_palette = self.current_palette(window);
+        if let Some(id) = self.export.html_theme_id.as_deref()
+            && let Some(family) = THEME_FAMILIES.iter().find(|f| f.id == id)
+        {
+            if self.export.html_light_print || !editor_palette.dark {
+                family.light
+            } else {
+                family.dark
+            }
+        } else {
+            editor_palette
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn build_html_export_options<'a>(
+        title: &'a str,
+        palette: Palette,
+        light_print: bool,
+        show_toc: bool,
+        english: bool,
+        base_dir: Option<&'a Path>,
+        inline_local_images: bool,
+        highlight_code: Option<&'a dyn Fn(&str, &str) -> String>,
+        render_mermaid: Option<&'a dyn Fn(&str) -> Option<String>>,
+    ) -> HtmlExportOptions<'a> {
+        HtmlExportOptions {
+            title,
+            palette: palette.to_export(),
+            light_print,
+            show_toc,
+            english,
+            base_dir,
+            inline_local_images,
+            highlight_code,
+            render_mermaid,
+        }
+    }
+
+    fn handle_html_export_action(
+        &mut self,
+        action: crate::desktop::export_dialog::HtmlExportAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::desktop::export_dialog::HtmlExportAction;
+        match action {
+            HtmlExportAction::ToggleToc(v) => {
+                self.export.html_show_toc = v;
+                cx.notify();
+                return;
+            }
+            HtmlExportAction::SetTheme(id) => {
+                self.export.html_theme_id = id;
+                cx.notify();
+                return;
+            }
+            HtmlExportAction::PreviewBrowser | HtmlExportAction::CopyHtml => {}
+        }
+        if self.export.running || !self.read_export_inputs(cx) {
+            return;
+        }
+        let Some(source) = self.export_document(cx) else {
+            self.export
+                .set_form_error(tr(self.prefs.language, "export.source_closed"));
+            cx.notify();
+            return;
+        };
+        let is_browser = matches!(action, HtmlExportAction::PreviewBrowser);
+        let palette = self.resolve_html_export_palette(window);
+        let light_print = self.export.html_light_print;
+        let show_toc = self.export.html_show_toc;
+        let inline_imgs = self.export.inline_html_images;
+        let has_theme_override = self.export.html_theme_id.is_some();
+        let english = self.prefs.language.is_english();
+        let title = self.export.metadata.title.clone();
+        self.export.running = true;
+        self.export.error = None;
+        cx.notify();
+        let ent = cx.entity();
+        cx.spawn_in(window, async move |_, cx| {
+            let preview_path = std::env::temp_dir().join("marktype-preview.html");
+            let dest_for_bg = is_browser.then(|| preview_path.clone());
+            let result: Result<Option<String>, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mermaid_pal = if light_print && !has_theme_override {
+                        THEME_FAMILIES[0].light
+                    } else {
+                        palette
+                    };
+                    let mermaid_cb = |code: &str| -> Option<String> {
+                        render_mermaid_svg(code, mermaid_pal).map(|(svg, _, _)| svg)
+                    };
+                    let hl_cb = |lang: &str, code: &str| {
+                        highlight::highlight_html(
+                            lang,
+                            code,
+                            if light_print { false } else { palette.dark },
+                        )
+                    };
+                    let opts = Self::build_html_export_options(
+                        &title,
+                        palette,
+                        light_print,
+                        show_toc,
+                        english,
+                        source.base_dir(),
+                        inline_imgs,
+                        Some(&hl_cb),
+                        Some(&mermaid_cb),
+                    );
+                    if let Some(dest) = dest_for_bg {
+                        let report = export_to_html_with_report(source.markdown(), opts, &dest);
+                        write_atomic_file(&dest, report.html.as_bytes())
+                            .map_err(|e| e.to_string())?;
+                        Ok(None)
+                    } else {
+                        Ok(Some(crate::export::html::export_to_html(
+                            source.markdown(),
+                            opts,
+                        )))
+                    }
+                })
+                .await;
+            let _ = cx.update(|_, cx| {
+                ent.update(cx, |wb, cx| {
+                    wb.export.running = false;
+                    match result {
+                        Ok(Some(html)) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(html));
+                            wb.show_toast(
+                                FeedbackTone::Success,
+                                if english {
+                                    "Copied HTML to clipboard."
+                                } else {
+                                    "已复制 HTML 到剪贴板。"
+                                },
+                                cx,
+                            );
+                        }
+                        Ok(None) => {
+                            cx.open_with_system(&preview_path);
+                        }
+                        Err(err) => {
+                            wb.export.error = Some(err.clone());
+                            wb.show_toast(FeedbackTone::Error, err, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     fn run_export(&mut self, typ_only: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.export.running {
             return;
@@ -3206,9 +3637,15 @@ impl Workbench {
         let template_id = self.export.template_id.clone();
         let template_path = self.export.template_path.clone();
         let custom_dir = (!self.preview).then(|| user_templates_dir(&self.app_data_dir));
-        let palette = self.current_palette(window);
+        let palette = if self.export.format == ExportFormat::Html {
+            self.resolve_html_export_palette(window)
+        } else {
+            self.current_palette(window)
+        };
         let inline_imgs = self.export.inline_html_images;
         let light_print = self.export.html_light_print;
+        let show_toc = self.export.html_show_toc;
+        let has_theme_override = self.export.html_theme_id.is_some();
         let english_export = self.prefs.language.is_english();
         let ent = cx.entity();
 
@@ -3255,7 +3692,7 @@ impl Workbench {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mermaid_pal = if fmt == ExportFormat::TypstPdf || light_print {
+                    let mermaid_pal = if fmt == ExportFormat::TypstPdf || (light_print && !has_theme_override) {
                         THEME_FAMILIES[0].light
                     } else {
                         palette
@@ -3274,16 +3711,17 @@ impl Workbench {
                             };
                             let report = export_to_html_with_report(
                                 source.markdown(),
-                                HtmlExportOptions {
-                                    title: &meta.title,
-                                    palette: palette.to_export(),
+                                Self::build_html_export_options(
+                                    &meta.title,
+                                    palette,
                                     light_print,
-                                    english: english_export,
-                                    base_dir: source.base_dir(),
-                                    inline_local_images: inline_imgs,
-                                    highlight_code: Some(&hl_cb),
-                                    render_mermaid: Some(&mermaid_cb),
-                                },
+                                    show_toc,
+                                    english_export,
+                                    source.base_dir(),
+                                    inline_imgs,
+                                    Some(&hl_cb),
+                                    Some(&mermaid_cb),
+                                ),
                                 &dest_bg,
                             );
                             write_atomic_file(&dest_bg, report.html.as_bytes()).map_err(|e| e.to_string())?;
@@ -3385,15 +3823,24 @@ impl Workbench {
         }
     }
 
+    fn finish_reference_resize(&mut self, cx: &mut Context<Self>) {
+        if self.reference_resizing.take().is_some() {
+            self.prefs.reference_ratio = self.prefs.reference_ratio.clamp(0.25, 0.70);
+            self.persist_prefs();
+            cx.notify();
+        }
+    }
+
     fn tool_is_composing(&self, cx: &App) -> bool {
-        match self.overlay {
+        let modal = match self.overlay {
             OverlayKind::ImageTools => self.image_tools.composing(cx),
             OverlayKind::Writing => self.writing.composing(cx),
             OverlayKind::CommandPalette => self.cmd_palette_input.read(cx).is_composing(),
             OverlayKind::WorkspaceSwitcher => self.ws_switcher_input.read(cx).is_composing(),
             OverlayKind::Knowledge => self.knowledge.composing(cx),
             _ => false,
-        }
+        };
+        modal || self.knowledge.dock_composing(cx)
     }
 
     fn capture_modal_key_down(
@@ -3438,6 +3885,7 @@ impl Workbench {
                         && self.prefs.effective_shortcut(s.id) == Some(binding.as_str())
                 });
                 let canvas_conflict = super::reserved_shortcut(&binding);
+                let display_binding = format_shortcut_display(&binding);
                 if let Some(other) = app_conflict {
                     let lbl = if english {
                         other.label_en
@@ -3445,16 +3893,16 @@ impl Workbench {
                         other.label_zh
                     };
                     let msg = if english {
-                        format!("Shortcut `{binding}` is already used by \"{lbl}\"")
+                        format!("Shortcut `{display_binding}` is already used by \"{lbl}\"")
                     } else {
-                        format!("快捷键 `{binding}` 已被「{lbl}」占用")
+                        format!("快捷键 `{display_binding}` 已被「{lbl}」占用")
                     };
                     self.shortcut_notice = Some((FeedbackTone::Warning, msg));
                 } else if let Some(action) = canvas_conflict {
                     let msg = if english {
-                        format!("Shortcut `{binding}` is reserved by {action}")
+                        format!("Shortcut `{display_binding}` is reserved by {action}")
                     } else {
-                        format!("快捷键 `{binding}` 已绑定到 {action}")
+                        format!("快捷键 `{display_binding}` 已绑定到 {action}")
                     };
                     self.shortcut_notice = Some((FeedbackTone::Warning, msg));
                 } else {
@@ -3462,9 +3910,9 @@ impl Workbench {
                     self.persist_prefs();
                     super::apply_custom_shortcuts(&self.prefs.shortcuts, cx);
                     let msg = if english {
-                        format!("Updated shortcut to `{binding}`")
+                        format!("Updated shortcut to `{display_binding}`")
                     } else {
-                        format!("已更新快捷键为 `{binding}`")
+                        format!("已更新快捷键为 `{display_binding}`")
                     };
                     self.shortcut_notice = Some((FeedbackTone::Success, msg));
                     self.recording_shortcut_id = None;
@@ -3741,6 +4189,7 @@ impl Workbench {
                 | OverlayKind::CloseConfirm { .. }
                 | OverlayKind::ExitConfirm
                 | OverlayKind::ConflictDialog { .. }
+                | OverlayKind::ResetDefaultsConfirm
                 | OverlayKind::UpdateDialog
         )
     }
@@ -3775,9 +4224,13 @@ impl Workbench {
             &self.set_assets_input,
             &self.link_input,
         ];
-        inputs
+        if inputs
             .iter()
             .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return true;
+        }
+        self.knowledge.dock_input_focused(window, cx)
     }
 }
 
@@ -3849,12 +4302,19 @@ impl Render for Workbench {
             active_heading,
             read_only,
             doc_stats,
+            sel_words,
         ) = if let Some(tab) = active_tab_ref {
             let c = tab.writer.read(cx);
             let lc = c.source_position();
             let headings = c.cached_headings();
             let active_heading = resolve_active_toc_heading(&headings, c.active_outline_pos());
             let (stats, _) = c.document_stats_and_crlf();
+            let sel = c.selected_plain_text();
+            let sel_words = if sel.trim().is_empty() {
+                0
+            } else {
+                crate::mv_core::document::count_document_stats(&sel).words
+            };
             (
                 c.view_mode(),
                 lc,
@@ -3864,6 +4324,7 @@ impl Render for Workbench {
                 active_heading,
                 c.read_only,
                 stats,
+                sel_words,
             )
         } else {
             (
@@ -3875,15 +4336,18 @@ impl Render for Workbench {
                 None,
                 false,
                 DocumentStats::default(),
+                0,
             )
         };
 
+        let zen = self.zen_mode;
+        let sidebar_shown = self.sidebar_open && !zen;
         let vp_size = window.viewport_size();
         let vp_w = f32::from(vp_size.width);
         let vp_h = f32::from(vp_size.height);
         let ui_sz = f32::from(self.prefs.ui_scale) + 0.5;
         let sidebar_w = clamp_sidebar_width(self.prefs.sidebar_width, vp_w);
-        let sidebar_inset = if self.sidebar_open {
+        let sidebar_inset = if sidebar_shown {
             sidebar_w + PANEL_DIVIDER_WIDTH
         } else {
             0.0
@@ -3891,6 +4355,8 @@ impl Render for Workbench {
         let right_w = vp_w - sidebar_inset;
         let bar_w = if cfg!(target_os = "macos") {
             right_w.max(240.0)
+        } else if cfg!(target_os = "windows") {
+            (right_w - 138.0).max(240.0)
         } else {
             (right_w - 108.0).max(240.0)
         };
@@ -3901,11 +4367,20 @@ impl Render for Workbench {
         }
         self.last_tab_bar_width = bar_w;
         let reference_w = self.reference_width(right_w);
-        let canvas_w = right_w - reference_w;
+        let ref_divider = if reference_w > 0. {
+            PANEL_DIVIDER_WIDTH
+        } else {
+            0.
+        };
+        let canvas_w = right_w - reference_w - ref_divider;
         let wide_canvas = canvas_w >= DOCKED_TOC_MIN_WIDTH;
         let has_headings = !toc_headings.is_empty();
-        let wide_toc_open = has_headings && wide_canvas && self.toc_pinned;
-        let toc_open = wide_toc_open || (has_headings && !wide_canvas && self.toc_narrow_open);
+        let wide_toc_open = !zen
+            && wide_canvas
+            && self.toc_pinned
+            && (has_headings || self.knowledge.dock_tab != knowledge::SidePanelTab::Outline);
+        let toc_open =
+            wide_toc_open || (!zen && has_headings && !wide_canvas && self.toc_narrow_open);
 
         let menu_open = self.overlay == OverlayKind::FileMenu;
         let open_tabs =
@@ -4109,23 +4584,43 @@ impl Render for Workbench {
                         .child(div().size(px(6.0)).rounded_full().bg(rgb(pal.accent)))
                         .into_any_element()
                 } else if active || hovered {
-                    Button::new(("tab-x", tab_id))
-                        .ghost()
-                        .size(px(18.0))
-                        .p(px(0.0))
-                        .rounded(px(4.0))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .text_color(Palette::hsla_alpha(pal.muted, 0.72))
-                        .tooltip(tr(lang, "tabs.close_tab"))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |wb, _, window, cx| {
-                            if let Some(i) = wb.tab_index(tab_id) {
-                                wb.close_tab_request(i, window, cx);
-                            }
-                        }))
-                        .child(icon("close").with_size(px(11.0)))
-                        .into_any_element()
+                    if pinned {
+                        Button::new(("tab-unpin", tab_id))
+                            .ghost()
+                            .size(px(18.0))
+                            .p(px(0.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(Palette::hsla(pal.accent))
+                            .tooltip(tr(lang, "tabs.unpin_tab"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                if let Some(i) = wb.tab_index(tab_id) {
+                                    wb.toggle_pinned(i, window, cx);
+                                }
+                            }))
+                            .child(icon("pin").with_size(px(11.0)))
+                            .into_any_element()
+                    } else {
+                        Button::new(("tab-x", tab_id))
+                            .ghost()
+                            .size(px(18.0))
+                            .p(px(0.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(Palette::hsla_alpha(pal.muted, 0.72))
+                            .tooltip(tr(lang, "tabs.close_tab"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                if let Some(i) = wb.tab_index(tab_id) {
+                                    wb.close_tab_request(i, window, cx);
+                                }
+                            }))
+                            .child(icon("close").with_size(px(11.0)))
+                            .into_any_element()
+                    }
                 } else {
                     div()
                         .w(px(18.0))
@@ -4153,12 +4648,48 @@ impl Render for Workbench {
                 strip = strip.child(item);
             }
 
+            let tab_overflows = f32::from(self.tab_scroll.max_offset().x) > 1.0;
+            let cur_tab_scroll_x = f32::from(self.tab_scroll.offset().x);
+            let max_tab_scroll_x = f32::from(self.tab_scroll.max_offset().x).max(0.0);
+            let can_scroll_left = tab_overflows && cur_tab_scroll_x < -1.0;
+            let can_scroll_right = tab_overflows && cur_tab_scroll_x > -(max_tab_scroll_x - 1.0);
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .flex()
                 .items_center()
+                .when(tab_overflows, |d| {
+                    d.child(
+                        div()
+                            .occlude()
+                            .flex_shrink_0()
+                            .pl(px(4.0))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                IconButton::new(
+                                    "tab-scroll-left",
+                                    "previous",
+                                    tr(lang, "tabs.scroll_left"),
+                                    pal,
+                                )
+                                .compact()
+                                .quiet()
+                                .disabled(!can_scroll_left)
+                                .on_click(cx.listener(
+                                    |wb, _, _, cx| {
+                                        let cur = wb.tab_scroll.offset();
+                                        let next_x = (f32::from(cur.x) + 180.0).min(0.0);
+                                        wb.tab_scroll.set_offset(point(px(next_x), cur.y));
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                })
                 .child(
                     strip
                         .id("tabs-scroll")
@@ -4189,6 +4720,39 @@ impl Render for Workbench {
                             }
                         })),
                 )
+                .when(tab_overflows, |d| {
+                    d.child(
+                        div()
+                            .occlude()
+                            .flex_shrink_0()
+                            .pl(px(2.0))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                IconButton::new(
+                                    "tab-scroll-right",
+                                    "next",
+                                    tr(lang, "tabs.scroll_right"),
+                                    pal,
+                                )
+                                .compact()
+                                .quiet()
+                                .disabled(!can_scroll_right)
+                                .on_click(cx.listener(
+                                    |wb, _, _, cx| {
+                                        let cur = wb.tab_scroll.offset();
+                                        let max_x =
+                                            f32::from(wb.tab_scroll.max_offset().x).max(0.0);
+                                        let next_x = (f32::from(cur.x) - 180.0).max(-max_x);
+                                        wb.tab_scroll.set_offset(point(px(next_x), cur.y));
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .occlude()
@@ -4217,10 +4781,10 @@ impl Render for Workbench {
                 .child(div().flex_1().min_w(px(16.0)).h_full())
                 .into_any_element()
         } else {
+            let tab_ref = self.tabs.get(self.active_tab);
             let tab_id = self.tabs[self.active_tab].id;
-            let active_title =
-                active_tab_ref.map_or_else(|| "MarkType".into(), |t| t.title.clone());
-            let active_path_disp = active_tab_ref
+            let active_title = tab_ref.map_or_else(|| "MarkType".into(), |t| t.title.clone());
+            let active_path_disp = tab_ref
                 .and_then(|t| t.path.as_deref())
                 .map(display_path)
                 .unwrap_or_else(|| active_title.clone());
@@ -4292,10 +4856,10 @@ impl Render for Workbench {
                 .into_any_element()
         };
 
-        // Right-pane 40px TitleBar: folder tabs + `+` + drag region + subtle `| v` switcher
+        // Right-pane 42px TitleBar: folder tabs + `+` + drag region + `⌄ |` + window controls
         let mut bar_row = div()
-            .w(px(bar_w))
-            .max_w(px(bar_w))
+            .flex_1()
+            .min_w_0()
             .h_full()
             .overflow_hidden()
             .flex()
@@ -4348,8 +4912,7 @@ impl Render for Workbench {
                         .compact()
                         .quiet()
                         .on_click(cx.listener(|wb, _, _, cx| {
-                            wb.sidebar_open = true;
-                            cx.notify();
+                            wb.set_sidebar_open(true, cx);
                         })),
                     ),
             );
@@ -4357,7 +4920,11 @@ impl Render for Workbench {
             bar_row = bar_row.pl(px(4.0));
         }
 
-        let mut title_bar = TitleBar::new().h(px(42.0)).pl_0().bg(rgb(pal.paper));
+        let mut title_bar = TitleBar::new()
+            .window_controls(cfg!(target_os = "linux"))
+            .h(px(42.0))
+            .pl_0()
+            .bg(rgb(pal.paper));
         if show_inline_tabs {
             title_bar = title_bar
                 .border_b_1()
@@ -4365,50 +4932,135 @@ impl Render for Workbench {
         } else {
             title_bar = title_bar.border_b_0();
         }
-        let title_bar = title_bar.child(
-            bar_row.child(title_center).child(
+        let mut right_controls = div()
+            .occlude()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .pl(px(4.0))
+            .pr(if cfg!(target_os = "macos") {
+                px(8.0)
+            } else {
+                px(4.0)
+            })
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(
+                IconButton::new("tab-list-btn", "chevron", tr(lang, "tabs.tab_list"), pal)
+                    .compact()
+                    .quiet()
+                    .active(self.overlay == OverlayKind::TabListMenu)
+                    .on_click(cx.listener(|wb, _, _, cx| {
+                        wb.overlay = if wb.overlay == OverlayKind::TabListMenu {
+                            OverlayKind::None
+                        } else {
+                            wb.tab_menu_scroll.scroll_to_item(wb.active_tab);
+                            OverlayKind::TabListMenu
+                        };
+                        cx.notify();
+                    })),
+            );
+        #[cfg(not(target_os = "macos"))]
+        {
+            right_controls = right_controls.child(
                 div()
-                    .occlude()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .pl(px(4.0))
-                    .pr(px(6.0))
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h(px(14.0))
-                            .bg(Palette::hsla_alpha(pal.border, 0.7)),
-                    )
-                    .child(
-                        IconButton::new("tab-list-btn", "chevron", tr(lang, "tabs.tab_list"), pal)
-                            .compact()
-                            .quiet()
-                            .active(self.overlay == OverlayKind::TabListMenu)
-                            .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.overlay = if wb.overlay == OverlayKind::TabListMenu {
-                                    OverlayKind::None
-                                } else {
-                                    wb.tab_menu_scroll.scroll_to_item(wb.active_tab);
-                                    OverlayKind::TabListMenu
-                                };
-                                cx.notify();
-                            })),
+                    .ml(px(2.0))
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .bg(Palette::hsla_alpha(pal.border, 0.72)),
+            );
+        }
+        #[allow(unused_mut)]
+        let mut title_bar = title_bar.child(bar_row.child(title_center).child(right_controls));
+        #[cfg(target_os = "windows")]
+        {
+            let win_hover_bg = Palette::hsla_alpha(pal.ink, if pal.dark { 0.09 } else { 0.06 });
+            let win_active_bg = Palette::hsla_alpha(pal.ink, if pal.dark { 0.14 } else { 0.10 });
+            let maximized = window.is_maximized();
+            let min_tip = if english { "Minimize" } else { "最小化" };
+            let max_tip = if maximized {
+                if english { "Restore" } else { "还原" }
+            } else if english {
+                "Maximize"
+            } else {
+                "最大化"
+            };
+            let close_tip = if english { "Close" } else { "关闭" };
+            let max_icon = if maximized {
+                IconName::WindowRestore
+            } else {
+                IconName::WindowMaximize
+            };
+            let win_btn =
+                |id: &'static str, icon_name: IconName, tip: &'static str, is_close: bool| {
+                    div()
+                        .id(id)
+                        .w(px(46.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(pal.ink))
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if is_close {
+                                s.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF))
+                            } else {
+                                s.bg(win_hover_bg)
+                            }
+                        })
+                        .active(move |s| {
+                            if is_close {
+                                s.bg(rgb(0xB32719)).text_color(rgb(0xFFFFFF))
+                            } else {
+                                s.bg(win_active_bg)
+                            }
+                        })
+                        .tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx)
+                        })
+                        .child(gpui_kit::component::Icon::new(icon_name).small())
+                };
+            let win_controls = div()
+                .occlude()
+                .flex_shrink_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(
+                    win_btn("win-btn-min", IconName::WindowMinimize, min_tip, false)
+                        .on_click(|_, window, _| window.minimize_window()),
+                )
+                .child(
+                    win_btn("win-btn-max", max_icon, max_tip, false)
+                        .on_click(|_, _, _| marktype_win::window::toggle_active_window_maximize()),
+                )
+                .child(
+                    win_btn("win-btn-close", IconName::WindowClose, close_tip, true).on_click(
+                        cx.listener(|wb, _, window, cx| {
+                            if wb.handle_window_should_close(window, cx) {
+                                window.remove_window();
+                            }
+                        }),
                     ),
-            ),
-        );
+                );
+            title_bar = title_bar.child(win_controls);
+        }
 
         // Full-height Sidebar + Center Canvas + Docked/Floating TOC
         let active_writer = self.tabs.get(self.active_tab).map(|t| t.writer.clone());
         let active_file_path = self.tabs.get(self.active_tab).and_then(|t| t.path.clone());
         let filter_text = self.sidebar_filter_input.read(cx).value().to_string();
 
-        let sidebar_el = if self.sidebar_open {
+        let sidebar_el = if sidebar_shown {
             let ent_menu = cx.entity();
             let ent_sb = cx.entity();
             let ent_ws_sb = cx.entity();
@@ -4422,6 +5074,8 @@ impl Render for Workbench {
             let ent_new_file = cx.entity();
             let ent_entry = cx.entity();
             let ent_subdir = cx.entity();
+            let ent_rm_recent = cx.entity();
+            let ent_clr_recent = cx.entity();
             let ent_sw = cx.entity();
             let ent_cl = cx.entity();
             Some(render_sidebar(
@@ -4463,10 +5117,8 @@ impl Render for Workbench {
                     }),
                     on_toggle_sidebar: Rc::new(move |_, cx| {
                         ent_sb.update(cx, |wb, cx| {
-                            wb.sidebar_open = !wb.sidebar_open;
-                            wb.sidebar_resizing = None;
-                            wb.sidebar_resize_hover = false;
-                            cx.notify();
+                            let next = !wb.sidebar_open;
+                            wb.set_sidebar_open(next, cx);
                         });
                     }),
                     on_switch_workspace: Rc::new(move |w, cx| {
@@ -4527,6 +5179,12 @@ impl Render for Workbench {
                     on_toggle_subdir: Rc::new(move |dir, _, cx| {
                         ent_subdir.update(cx, |wb, cx| wb.toggle_collapsed_folder(dir, cx));
                     }),
+                    on_remove_recent: Rc::new(move |p, _, cx| {
+                        ent_rm_recent.update(cx, |wb, cx| wb.remove_recent_path(&p, cx));
+                    }),
+                    on_clear_recent: Rc::new(move |_, cx| {
+                        ent_clr_recent.update(cx, |wb, cx| wb.clear_recent_paths(cx));
+                    }),
                 },
             ))
         } else {
@@ -4554,6 +5212,9 @@ impl Render for Workbench {
                 "toc.move_right"
             },
         );
+        if wide_toc_open && self.knowledge.dock_tab == knowledge::SidePanelTab::Links {
+            self.ensure_dock_links_fresh(cx);
+        }
         let mut toc_inline_panel = if wide_toc_open {
             let collapse_btn = IconButton::new(
                 "toc-collapse",
@@ -4585,17 +5246,94 @@ impl Render for Workbench {
             .on_click(cx.listener(move |wb, _, _, cx| {
                 wb.set_toc_position(next_toc_pos, cx);
             }));
+            let dock_tab = self.knowledge.dock_tab;
+            let dock_tab_btn =
+                |id: &'static str, label_str: &'static str, tab: knowledge::SidePanelTab| {
+                    let active = dock_tab == tab;
+                    let active_bg = if pal.dark { pal.hover } else { pal.paper };
+                    let active_border = Palette::hsla_alpha(pal.border, 0.7);
+                    div()
+                        .id(id)
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(5.5))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .when(active, |d| {
+                            d.bg(rgb(active_bg))
+                                .border_1()
+                                .border_color(active_border)
+                                .text_color(rgb(pal.ink))
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!active, |d| {
+                            d.text_color(rgb(pal.muted))
+                                .hover(move |s| s.text_color(rgb(pal.ink)))
+                        })
+                        .on_click(cx.listener(move |wb, _, w, cx| {
+                            wb.set_side_panel_tab(tab, w, cx);
+                        }))
+                        .child(label_str)
+                };
+            let tabs_strip = div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(px(7.0))
+                .bg(Palette::hsla_alpha(
+                    pal.ink,
+                    if pal.dark { 0.07 } else { 0.04 },
+                ))
+                .child(dock_tab_btn(
+                    "dock-tab-outline",
+                    if english { "Outline" } else { "目录" },
+                    knowledge::SidePanelTab::Outline,
+                ))
+                .child(dock_tab_btn(
+                    "dock-tab-links",
+                    if english { "Links" } else { "链接" },
+                    knowledge::SidePanelTab::Links,
+                ))
+                .child(dock_tab_btn(
+                    "dock-tab-search",
+                    if english { "Search" } else { "搜索" },
+                    knowledge::SidePanelTab::Search,
+                ));
+            let controls = if toc_on_right {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(switch_btn)
+                    .child(collapse_btn)
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(collapse_btn)
+                    .child(switch_btn)
+            };
             let header = div()
-                .pt(px(10.0))
-                .px(px(12.0))
+                .pt(px(8.0))
+                .px(px(10.0))
                 .pb(px(4.0))
                 .flex()
                 .items_center()
-                .justify_between();
-            let header = if toc_on_right {
-                header.child(switch_btn).child(collapse_btn)
-            } else {
-                header.child(collapse_btn).child(switch_btn)
+                .justify_between()
+                .gap(px(4.0))
+                .child(tabs_strip)
+                .child(controls);
+            let panel_body: AnyElement = match self.knowledge.dock_tab {
+                knowledge::SidePanelTab::Outline => self
+                    .render_toc_tree(&toc_headings, active_heading, pal, false, cx)
+                    .into_any_element(),
+                knowledge::SidePanelTab::Links => self.render_dock_links(pal, cx),
+                knowledge::SidePanelTab::Search => self.render_dock_search(pal, cx),
             };
             Some(
                 div()
@@ -4607,7 +5345,7 @@ impl Render for Workbench {
                     .flex()
                     .flex_col()
                     .child(header)
-                    .child(self.render_toc_tree(&toc_headings, active_heading, pal, false, cx)),
+                    .child(panel_body),
             )
         } else {
             None
@@ -4674,7 +5412,14 @@ impl Render for Workbench {
             center_row = center_row.child(toc_panel).child(handle);
         }
 
-        let mut editor_pane = div().relative().flex_1().min_w_0().h_full();
+        let mut editor_pane = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .on_scroll(cx.listener(|wb, _, _, cx| {
+                wb.sync_reference_scroll(cx);
+            }));
         if let Some(writer) = active_writer {
             // Supply the new dock geometry before the child renders, including on the
             // very first frame after a toggle. A floating outline takes no space.
@@ -4703,7 +5448,39 @@ impl Render for Workbench {
                 }))
                 .child(writer);
         }
-        if has_headings && !wide_toc_open {
+        if zen {
+            let fp = pal.floating();
+            let zen_lbl = format!(
+                "{} ({})",
+                tr(lang, "chrome.zen_exit"),
+                self.format_shortcut_hint("toggle_zen_mode")
+            );
+            editor_pane = editor_pane.child(
+                div()
+                    .id("zen-exit-zone")
+                    .occlude()
+                    .absolute()
+                    .top(px(12.0))
+                    .right(px(16.0))
+                    .child(
+                        Button::new("zen-exit-btn")
+                            .ghost()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(999.0))
+                            .bg(Palette::hsla_alpha(fp.paper, 0.90))
+                            .border_1()
+                            .border_color(Palette::hsla_alpha(fp.border, 0.7))
+                            .shadow_sm()
+                            .text_color(Palette::hsla(fp.muted))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.toggle_zen_mode(cx);
+                            }))
+                            .child(div().text_size(px(ui_sz - 0.5)).child(zen_lbl)),
+                    ),
+            );
+        }
+        if !zen && has_headings && !wide_toc_open {
             if self.toc_narrow_open {
                 editor_pane = editor_pane.child(
                     div()
@@ -4949,10 +5726,62 @@ impl Render for Workbench {
             center_row = center_row.child(toc_panel);
         }
 
+        if reference_w > 0. {
+            self.sync_reference_scroll(cx);
+        }
         if reference_w > 0.
             && let Some(reference) = self.render_reference(reference_w, pal, cx)
         {
-            center_row = center_row.child(reference);
+            let active_resize = self.reference_resizing.is_some();
+            let line_w = if active_resize || self.reference_resize_hover {
+                2.0
+            } else {
+                1.0
+            };
+            let line_color = if active_resize {
+                Palette::hsla(pal.accent)
+            } else if self.reference_resize_hover {
+                Palette::hsla_alpha(pal.accent, 0.72)
+            } else {
+                Palette::hsla_alpha(pal.border, 0.45)
+            };
+            let ref_handle = div()
+                .id("reference-resize-handle")
+                .w(px(PANEL_DIVIDER_WIDTH))
+                .flex_shrink_0()
+                .h_full()
+                .cursor_col_resize()
+                .bg(rgb(pal.paper))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                    if wb.reference_resize_hover != *hovered {
+                        wb.reference_resize_hover = *hovered;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            wb.prefs.reference_ratio = 0.46;
+                            wb.reference_resizing = None;
+                            wb.persist_prefs();
+                            cx.notify();
+                        } else {
+                            wb.reference_resizing = Some(ReferenceResizeDrag {
+                                start_x: f32::from(ev.position.x),
+                                start_width: reference_w,
+                                available: right_w.max(600.0),
+                            });
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(div().w(px(line_w)).h_full().bg(line_color));
+            center_row = center_row.child(ref_handle).child(reference);
         }
         // Right-pane 34px bottom bar
         let source_active = active_mode == ViewMode::Source;
@@ -4971,12 +5800,22 @@ impl Render for Workbench {
             }
             .to_owned()
         } else {
-            format!(
+            let base = format!(
                 "{} {}  ·  {}",
                 doc_stats.words,
                 tr(lang, "chrome.words_unit"),
                 tr_count(lang, "chrome.read_time_min", doc_stats.read_minutes)
-            )
+            );
+            if sel_words > 0 {
+                format!(
+                    "{} {} / {}",
+                    sel_words,
+                    if english { "sel" } else { "已选" },
+                    base
+                )
+            } else {
+                base
+            }
         };
         let word_tooltip = if english {
             format!(
@@ -4997,17 +5836,18 @@ impl Render for Workbench {
                 doc_stats.read_minutes
             )
         };
+        let cur_tab = self.tabs.get(self.active_tab);
         let retry_backup = active_dirty
-            && !active_tab_ref.is_some_and(|t| t.conflict)
+            && !cur_tab.is_some_and(|t| t.conflict)
             && self.recovery.as_ref().is_some_and(|r| r.failed);
-        let status_notice: Option<(String, u32)> = if active_tab_ref.is_some_and(|t| t.conflict) {
+        let status_notice: Option<(String, u32)> = if cur_tab.is_some_and(|t| t.conflict) {
             Some((tr(lang, "status.conflict"), pal.danger))
         } else if retry_backup {
             Some((tr(lang, "status.backup_failed"), pal.danger))
         } else if read_only {
             Some((tr(lang, "status.readonly"), pal.muted))
         } else if active_dirty {
-            let lbl = if active_tab_ref.is_some_and(|t| {
+            let lbl = if cur_tab.is_some_and(|t| {
                 self.recovery.as_ref().is_some_and(|r| {
                     r.backed_up(t.id, t.writer.read(cx).editor.document.revision())
                 })
@@ -5021,24 +5861,22 @@ impl Render for Workbench {
             None
         };
 
+        let toc_clickable = has_headings || wide_canvas;
         let mut footer_left = div().flex().items_center().gap(px(4.0)).child(
             Button::new("ft-toc-btn")
                 .ghost()
                 .h(px(24.0))
                 .px(px(9.0))
                 .rounded(px(6.0))
-                .cursor_pointer()
+                .when(toc_clickable, |b| b.cursor_pointer())
+                .when(!toc_clickable, |b| b.opacity(0.45))
                 .bg(if toc_open {
                     neutral_active_bg
                 } else {
                     transparent_black()
                 })
-                .text_color(Palette::hsla(if toc_open && has_headings {
-                    pal.ink
-                } else {
-                    pal.muted
-                }))
-                .tooltip(if has_headings {
+                .text_color(Palette::hsla(if toc_open { pal.ink } else { pal.muted }))
+                .tooltip(if toc_clickable {
                     format!(
                         "{} ({})",
                         tr(lang, "toc.title"),
@@ -5047,9 +5885,17 @@ impl Render for Workbench {
                 } else {
                     tr(lang, "toc.needs_heading")
                 })
-                .when(has_headings, |b| {
-                    b.on_click(cx.listener(move |wb, _, _, cx| {
-                        wb.toggle_toc(wide_canvas, cx);
+                .when(toc_clickable, |b| {
+                    b.on_click(cx.listener(move |wb, _, w, cx| {
+                        if !has_headings
+                            && wide_canvas
+                            && !wb.toc_pinned
+                            && wb.knowledge.dock_tab == knowledge::SidePanelTab::Outline
+                        {
+                            wb.set_side_panel_tab(knowledge::SidePanelTab::Links, w, cx);
+                        } else {
+                            wb.toggle_toc(wide_canvas, cx);
+                        }
                     }))
                 })
                 .child(
@@ -5058,7 +5904,7 @@ impl Render for Workbench {
                         .items_center()
                         .gap(px(6.0))
                         .text_size(px(ft_sz))
-                        .font_weight(if toc_open && has_headings {
+                        .font_weight(if toc_open {
                             FontWeight::MEDIUM
                         } else {
                             FontWeight::NORMAL
@@ -5114,46 +5960,81 @@ impl Render for Workbench {
                     ),
             );
         }
-        if para_focus {
-            footer_left = footer_left.child(
+        footer_left = footer_left
+            .child(
                 Button::new("ft-focus-chip")
                     .ghost()
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .bg(Palette::hsla(pal.surface))
-                    .text_color(Palette::hsla(pal.muted))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(if para_focus {
+                        neutral_active_bg
+                    } else {
+                        transparent_black()
+                    })
+                    .text_color(Palette::hsla(if para_focus { pal.ink } else { pal.muted }))
+                    .tooltip(format!(
+                        "{} ({})",
+                        if english {
+                            "Focus Mode"
+                        } else {
+                            "段落聚焦"
+                        },
+                        self.format_shortcut_hint("toggle_paragraph_focus")
+                    ))
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.toggle_paragraph_focus_pref(cx);
                         cx.notify();
                     }))
-                    .child(div().text_size(px(ft_sz - 0.5)).child(if english {
-                        "Focus"
-                    } else {
-                        "段落聚焦"
-                    })),
-            );
-        }
-        if typewriter {
-            footer_left = footer_left.child(
+                    .child(
+                        div()
+                            .text_size(px(ft_sz))
+                            .font_weight(if para_focus {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(if english { "Focus" } else { "聚焦" }),
+                    ),
+            )
+            .child(
                 Button::new("ft-typewriter-chip")
                     .ghost()
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .bg(Palette::hsla(pal.surface))
-                    .text_color(Palette::hsla(pal.muted))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(if typewriter {
+                        neutral_active_bg
+                    } else {
+                        transparent_black()
+                    })
+                    .text_color(Palette::hsla(if typewriter { pal.ink } else { pal.muted }))
+                    .tooltip(format!(
+                        "{} ({})",
+                        if english {
+                            "Typewriter Scrolling"
+                        } else {
+                            "打字机滚动"
+                        },
+                        self.format_shortcut_hint("toggle_typewriter")
+                    ))
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.toggle_typewriter_pref(cx);
                         cx.notify();
                     }))
-                    .child(div().text_size(px(ft_sz - 0.5)).child(if english {
-                        "Typewriter"
-                    } else {
-                        "打字机"
-                    })),
+                    .child(
+                        div()
+                            .text_size(px(ft_sz))
+                            .font_weight(if typewriter {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(if english { "Typewriter" } else { "打字机" }),
+                    ),
             );
-        }
 
         let mut footer_right = div().flex().items_center().gap(px(6.0));
         let update_pill: Option<(String, u32, IconName)> = match &self.update_state {
@@ -5295,6 +6176,41 @@ impl Render for Workbench {
                         )),
                 ),
         );
+        if self.prefs.daily_word_goal > 0 {
+            self.writing
+                .counts
+                .ensure_history_loaded(&self.app_data_dir, self.preview);
+            let goal = self.prefs.daily_word_goal;
+            let today_pos = self.writing.counts.today_words().max(0);
+            let met = today_pos >= i64::from(goal);
+            let goal_color = if met { pal.success } else { pal.muted };
+            let goal_tip = if english {
+                format!("Daily goal: {today_pos} / {goal} words")
+            } else {
+                format!("今日目标：{today_pos} / {goal} 字")
+            };
+            footer_right = footer_right.child(
+                Button::new("ft-goal-pill")
+                    .ghost()
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(999.0))
+                    .cursor_pointer()
+                    .bg(Palette::hsla_alpha(
+                        if met { pal.success } else { pal.accent },
+                        if met { 0.14 } else { 0.08 },
+                    ))
+                    .text_color(Palette::hsla(goal_color))
+                    .tooltip(goal_tip)
+                    .on_click(cx.listener(|wb, _, w, c| wb.run_tool(Tool::Stats, w, c)))
+                    .child(
+                        div()
+                            .text_size(px(ft_sz - 0.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{today_pos}/{goal}")),
+                    ),
+            );
+        }
         footer_right = footer_right
             .child(
                 div()
@@ -5382,7 +6298,7 @@ impl Render for Workbench {
         self.modal_was_palette = is_palette;
         self.modal_was_settings = is_settings;
 
-        let sidebar_resize_handle = if self.sidebar_open {
+        let sidebar_resize_handle = if sidebar_shown {
             let active_resize = self.sidebar_resizing.is_some();
             let line_w = if active_resize || self.sidebar_resize_hover {
                 2.0
@@ -5558,10 +6474,8 @@ impl Render for Workbench {
                 }
             }))
             .on_action(cx.listener(|wb, _: &super::ToggleSidebar, _, cx| {
-                wb.sidebar_open = !wb.sidebar_open;
-                wb.sidebar_resizing = None;
-                wb.sidebar_resize_hover = false;
-                cx.notify();
+                let next = !wb.sidebar_open;
+                wb.set_sidebar_open(next, cx);
             }))
             .on_action(cx.listener(move |wb, _: &super::ToggleToc, _, cx| {
                 wb.toggle_toc(wide_canvas, cx);
@@ -5574,6 +6488,16 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|wb, _: &super::OpenReplace, window, cx| {
                 wb.open_find(true, window, cx);
+            }))
+            .on_action(cx.listener(|wb, _: &super::FindNext, _, cx| {
+                if wb.find.open && !wb.find.query.is_empty() {
+                    wb.step_find_match(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|wb, _: &super::FindPrev, _, cx| {
+                if wb.find.open && !wb.find.query.is_empty() {
+                    wb.step_find_match(false, cx);
+                }
             }))
             .on_action(cx.listener(move |wb, _: &super::ToggleSource, _, cx| {
                 let next = if active_mode == ViewMode::Source {
@@ -5590,6 +6514,9 @@ impl Render for Workbench {
             .on_action(cx.listener(|wb, _: &super::ToggleTypewriter, _, cx| {
                 wb.toggle_typewriter_pref(cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|wb, _: &super::ToggleZenMode, _, cx| {
+                wb.toggle_zen_mode(cx);
             }))
             .on_action(cx.listener(|wb, _: &super::CommandPalette, window, cx| {
                 wb.overlay = OverlayKind::CommandPalette;
@@ -5647,6 +6574,8 @@ impl Render for Workbench {
                     wb.finish_sidebar_resize(cx);
                 } else if wb.toc_resizing.is_some() {
                     wb.finish_toc_resize(cx);
+                } else if wb.reference_resizing.is_some() {
+                    wb.finish_reference_resize(cx);
                 } else if step_escape_overlay(
                     &mut wb.overlay,
                     &mut wb.recording_shortcut_id,
@@ -5669,6 +6598,8 @@ impl Render for Workbench {
                 } else if wb.toc_narrow_open {
                     wb.toc_narrow_open = false;
                     cx.notify();
+                } else if wb.zen_mode {
+                    wb.toggle_zen_mode(cx);
                 }
             }))
             .on_action(cx.listener(|wb, _: &super::Quit, _, cx| {
@@ -5686,9 +6617,9 @@ impl Render for Workbench {
                     .flex()
                     .flex_col()
                     .bg(rgb(pal.paper))
-                    .child(title_bar)
+                    .when(!zen, |d| d.child(title_bar))
                     .child(center_row)
-                    .child(status_bar),
+                    .when(!zen, |d| d.child(status_bar)),
             );
 
         if self.sidebar_resizing.is_some() {
@@ -5760,6 +6691,43 @@ impl Render for Workbench {
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|wb, _, _, cx| wb.finish_toc_resize(cx)),
+                    ),
+            );
+        }
+
+        if self.reference_resizing.is_some() {
+            root = root.child(
+                div()
+                    .id("reference-resize-capture")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .cursor_col_resize()
+                    .on_mouse_move(cx.listener(move |wb, ev: &MouseMoveEvent, _, cx| {
+                        let Some(drag) = wb.reference_resizing else {
+                            return;
+                        };
+                        if reference_w <= 0. || ev.pressed_button != Some(MouseButton::Left) {
+                            wb.finish_reference_resize(cx);
+                            return;
+                        }
+                        let cur_x = f32::from(ev.position.x);
+                        let max_w = (drag.available - 320.0).max(260.0);
+                        let next_w =
+                            (drag.start_width + (drag.start_x - cur_x)).clamp(260.0, max_w);
+                        let next_ratio = (next_w / drag.available).clamp(0.25, 0.70);
+                        if (wb.prefs.reference_ratio - next_ratio).abs() >= 0.001 {
+                            wb.prefs.reference_ratio = next_ratio;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|wb, _, _, cx| wb.finish_reference_resize(cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|wb, _, _, cx| wb.finish_reference_resize(cx)),
                     ),
             );
         }
@@ -6087,6 +7055,8 @@ impl Render for Workbench {
                                     move |w, cx| {
                                         ent.update(cx, |wb, cx| {
                                             wb.overlay = OverlayKind::CommandPalette;
+                                            wb.cmd_palette_selected = 0;
+                                            wb.cmd_palette_scroll.scroll_to_item(0);
                                             wb.cmd_palette_input
                                                 .update(cx, |i, cx| i.set_value("", w, cx));
                                             Self::focus_input(&wb.cmd_palette_input, w, cx);
@@ -6196,18 +7166,22 @@ impl Render for Workbench {
                     } else {
                         summary.label.clone()
                     };
-                    menu = menu.item(
-                        UiMenuRow::new(("tlm-item", summary.id), label, pal)
-                            .active(summary.active)
-                            .on_click(move |w, cx| {
-                                ent.update(cx, |wb, cx| {
-                                    wb.overlay = OverlayKind::None;
-                                    if let Some(idx) = wb.tab_index(tab_id) {
-                                        wb.switch_to_tab(idx, w, cx);
-                                    }
-                                });
-                            }),
-                    );
+                    let mut row = UiMenuRow::new(("tlm-item", summary.id), label, pal)
+                        .active(summary.active)
+                        .on_click(move |w, cx| {
+                            ent.update(cx, |wb, cx| {
+                                wb.overlay = OverlayKind::None;
+                                if let Some(idx) = wb.tab_index(tab_id) {
+                                    wb.switch_to_tab(idx, w, cx);
+                                }
+                            });
+                        });
+                    if summary.pinned {
+                        row = row.editor_icon("pin");
+                    } else {
+                        row = row.icon_spacer();
+                    }
+                    menu = menu.item(row);
                 }
                 let ent_clean = cx.entity();
                 menu = menu.separator().item(
@@ -6267,6 +7241,9 @@ impl Render for Workbench {
                 let ent11 = cx.entity();
                 let ent_library = cx.entity();
                 let ent_s3 = cx.entity();
+                let ent_tb = cx.entity();
+                let ent_tr = cx.entity();
+                let ent_tc = cx.entity();
                 if self.preview {
                     self.cached_custom_themes.clear();
                     self.cached_custom_themes_dark = Some(pal.dark);
@@ -6304,6 +7281,7 @@ impl Render for Workbench {
                         viewport_size,
                         custom_themes: &custom_themes,
                         templates: &self.export.templates,
+                        typst_status: &self.export.typst_status,
                         export_running: self.export.running,
                         recording_shortcut_id: self.recording_shortcut_id.as_deref(),
                         shortcut_notice: self.shortcut_notice.as_ref(),
@@ -6408,35 +7386,9 @@ impl Render for Workbench {
                                 cx.notify();
                             });
                         }),
-                        on_reset_defaults: Rc::new(move |w, cx| {
+                        on_reset_defaults: Rc::new(move |_, cx| {
                             ent8.update(cx, |wb, cx| {
-                                let prev_lang = wb.prefs.language;
-                                let prev_workspaces = wb.prefs.recent_workspaces.clone();
-                                wb.prefs = Preferences::default();
-                                wb.prefs.recent_workspaces = prev_workspaces;
-                                crate::i18n::set_language(wb.prefs.language);
-                                if wb.prefs.language != prev_lang {
-                                    wb.rebuild_localized_inputs(w, cx);
-                                }
-                                let assets_dir = wb.prefs.assets_subdir.clone();
-                                wb.set_assets_input
-                                    .update(cx, |i, cx| i.set_value(assets_dir, w, cx));
-                                super::apply_custom_shortcuts(&wb.prefs.shortcuts, cx);
-                                wb.apply_prefs_to_tabs(cx);
-                                wb.toc_pinned = wb.prefs.toc_auto_open;
-                                wb.toc_resizing = None;
-                                wb.toc_resize_hover = false;
-                                wb.sidebar_resizing = None;
-                                wb.sidebar_resize_hover = false;
-                                wb.persist_prefs();
-                                wb.sync_theme(w, cx);
-                                wb.sync_export_templates();
-                                let msg = if wb.prefs.language.is_english() {
-                                    "All settings restored to defaults"
-                                } else {
-                                    "已恢复全部默认设置"
-                                };
-                                wb.show_toast(FeedbackTone::Success, msg, cx);
+                                wb.overlay = OverlayKind::ResetDefaultsConfirm;
                                 cx.notify();
                             });
                         }),
@@ -6476,6 +7428,23 @@ impl Render for Workbench {
                         on_template_library: Rc::new(move |w, cx| {
                             ent_library
                                 .update(cx, |wb, cx| wb.gallery_action(GalleryAction::Open, w, cx));
+                        }),
+                        on_browse_typst: Rc::new(move |w, cx| {
+                            ent_tb.update(cx, |wb, cx| wb.browse_typst_binary(w, cx));
+                        }),
+                        on_redetect_typst: Rc::new(move |_, cx| {
+                            ent_tr.update(cx, |wb, cx| {
+                                wb.refresh_typst_status(cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_clear_typst_path: Rc::new(move |_, cx| {
+                            ent_tc.update(cx, |wb, cx| {
+                                wb.prefs.typst_bin_path.clear();
+                                wb.persist_prefs();
+                                wb.refresh_typst_status(cx);
+                                cx.notify();
+                            });
                         }),
                         on_open_dir: Rc::new(move |target, _, cx| {
                             ent9.update(cx, |wb, cx| {
@@ -6541,6 +7510,8 @@ impl Render for Workbench {
                 let ent_preview = ent.clone();
                 let ent_open = ent.clone();
                 let ent_rev = ent.clone();
+                let ent_tb = ent.clone();
+                let ent_tr = ent.clone();
                 let ent_cl = ent.clone();
                 root.child(render_export_dialog(
                     &self.export,
@@ -6602,6 +7573,14 @@ impl Render for Workbench {
                             cx.notify();
                         });
                     }),
+                    Rc::new({
+                        let ent_html = cx.entity();
+                        move |action, w, cx| {
+                            ent_html.update(cx, |wb, cx| {
+                                wb.handle_html_export_action(action, w, cx);
+                            });
+                        }
+                    }),
                     Rc::new(move |action, cx| {
                         ent_layout.update(cx, |wb, cx| {
                             wb.export.update_layout(action);
@@ -6631,6 +7610,15 @@ impl Render for Workbench {
                     }),
                     Rc::new(move |path, _, cx| {
                         ent_rev.update(cx, |_, cx| cx.reveal_path(&system_open_path(&path)));
+                    }),
+                    Rc::new(move |w, cx| {
+                        ent_tb.update(cx, |wb, cx| wb.browse_typst_binary(w, cx));
+                    }),
+                    Rc::new(move |_, cx| {
+                        ent_tr.update(cx, |wb, cx| {
+                            wb.refresh_typst_status(cx);
+                            cx.notify();
+                        });
                     }),
                     Rc::new(move |w, cx| {
                         ent_cl.update(cx, |wb, cx| {
@@ -7065,6 +8053,48 @@ impl Render for Workbench {
                                     wb.prompt_save_as(tab_id, pending.clone(), window, cx);
                                 })),
                         ),
+                )
+            }
+            OverlayKind::ResetDefaultsConfirm => {
+                let ent_d = cx.entity();
+                root.child(
+                    UiDialog::new(
+                        "reset-defaults-confirm",
+                        tr(lang, "dialogs.reset_defaults_title"),
+                        pal,
+                    )
+                    .width(440.0)
+                    .on_dismiss(move |_, cx| {
+                        ent_d.update(cx, |wb, cx| {
+                            wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(Palette::hsla(pal.muted))
+                            .child(tr(lang, "dialogs.reset_defaults_message")),
+                    )
+                    .footer_action(
+                        UiButton::new("rd-cancel", tr(lang, "dialogs.cancel"), pal)
+                            .tone(ButtonTone::Ghost)
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                                cx.notify();
+                            })),
+                    )
+                    .footer_action(
+                        UiButton::new(
+                            "rd-confirm",
+                            tr(lang, "dialogs.reset_defaults_confirm"),
+                            pal,
+                        )
+                        .tone(ButtonTone::Danger)
+                        .on_click(cx.listener(|wb, _, window, cx| {
+                            wb.restore_default_preferences(window, cx);
+                        })),
+                    ),
                 )
             }
             OverlayKind::UpdateDialog => root.child(self.render_update_dialog(pal, vp_h, cx)),

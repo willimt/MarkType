@@ -62,12 +62,31 @@ impl Writer {
         self.focus(window, cx);
     }
     pub fn move_active_block(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only || !self.is_prose_mode() {
+        if self.read_only {
             return;
         }
-        let idx = self.prose.active_top_block_index();
-        if self.prose.move_top_block(idx, up) {
-            self.after_prose_edit(window, cx);
+        if self.is_prose_mode() {
+            let idx = self.prose.active_top_block_index();
+            if self.prose.move_top_block(idx, up) {
+                self.after_prose_edit(window, cx);
+            }
+            self.focus(window, cx);
+            return;
+        }
+        // Source mode: swap the active/selected line(s) with the line above or below in one undoable edit.
+        self.editor.cancel_composition();
+        let sel = self.editor.selection();
+        let source = self.editor.committed_text();
+        if let Some((range, replacement, next_sel)) = swap_source_lines(source, sel, up)
+            && self
+                .editor
+                .document
+                .replace_and_select(range, &replacement, next_sel)
+                .is_ok()
+        {
+            self.editor.reproject();
+            self.caret_placed = true;
+            self.changed(window, cx);
         }
         self.focus(window, cx);
     }
@@ -212,7 +231,7 @@ impl Writer {
             if self.is_prose_mode() {
                 if self.slash.is_some() || (index == 10 && self.table_picker) {
                     self.prose.delete_slash_prefix();
-                    if matches!(index, 0 | 1 | 2 | 3 | 6 | 7 | 9 | 10 | 13 | 14) {
+                    if matches!(index, 0 | 1 | 2 | 3 | 6 | 7 | 9 | 10 | 13 | 14..=18) {
                         self.prose.lift_out_of_list();
                     }
                 }
@@ -266,6 +285,13 @@ impl Writer {
                     }
                     12 => self.prose.insert_math_block(),
                     13 => self.prose.insert_mermaid_block(),
+                    14 => self
+                        .prose
+                        .run_command("toggleHeading", serde_json::json!({ "level": 4 })),
+                    15 => self.prose.insert_callout_block("[!NOTE]"),
+                    16 => self.prose.insert_callout_block("[!TIP]"),
+                    17 => self.prose.insert_callout_block("[!WARNING]"),
+                    18 => self.prose.insert_frontmatter_block(),
                     op if op >= BLOCKS.len() => match op - BLOCKS.len() {
                         0 => self
                             .prose
@@ -452,9 +478,131 @@ impl Writer {
             .filter(|&index| {
                 let b = &BLOCKS[index];
                 b.keywords.to_lowercase().contains(&query)
-                    || (1..=3).contains(&index) && query == format!("h{index}")
+                    || (1..=4).contains(&index) && query == format!("h{index}")
+                    || (index == 14 && query == "h4")
             })
             .collect()
+    }
+    pub(super) fn sync_wiki_suggest(&mut self) {
+        if self.read_only
+            || self.slash.is_some()
+            || self.wiki_targets.is_empty()
+            || self.editor.marked_range().is_some()
+            || self.prose.preedit().is_some()
+        {
+            self.wiki_suggest = None;
+            return;
+        }
+        if self.wiki_query().is_some() {
+            let count = self.wiki_choices().len();
+            self.wiki_suggest = (count > 0).then(|| self.wiki_suggest.unwrap_or(0).min(count - 1));
+        } else {
+            self.wiki_suggest = None;
+        }
+    }
+    pub(super) fn wiki_query(&self) -> Option<String> {
+        if self.read_only || self.slash.is_some() {
+            return None;
+        }
+        if self.is_prose_mode() {
+            let sel = self.prose.selection();
+            if !sel.empty() || self.prose.in_code_block() || self.prose.is_mark_active("code") {
+                return None;
+            }
+            let pos = self.prose.doc().resolve(sel.head()).ok()?;
+            let prefix = pos
+                .parent()
+                .text_between(0, pos.parent_offset, None, Some("\u{fffc}"));
+            return extract_wiki_query(&prefix);
+        }
+        let sel = self.editor.document.selection();
+        if sel.head != sel.anchor
+            || self
+                .editor
+                .projection()
+                .syntax
+                .codes
+                .iter()
+                .any(|b| b.full.contains(&sel.head))
+        {
+            return None;
+        }
+        let text = self.markdown_source();
+        let line_start = text[..sel.head].rfind('\n').map_or(0, |i| i + 1);
+        extract_wiki_query(&text[line_start..sel.head])
+    }
+    pub(super) fn wiki_choices(&self) -> Vec<usize> {
+        let Some(query) = self.wiki_query() else {
+            return Vec::new();
+        };
+        let q = query.trim().to_lowercase();
+        let mut ranked: Vec<(u8, usize)> = Vec::new();
+        for (idx, (target, hint)) in self.wiki_targets.iter().enumerate() {
+            if q.is_empty() {
+                ranked.push((0, idx));
+                continue;
+            }
+            let tl = target.to_lowercase();
+            let hl = hint.to_lowercase();
+            if tl.starts_with(&q) {
+                ranked.push((0, idx));
+            } else if tl.contains(&q) {
+                ranked.push((1, idx));
+            } else if hl.contains(&q) {
+                ranked.push((2, idx));
+            }
+        }
+        ranked.sort_by_key(|&(rank, idx)| (rank, idx));
+        ranked.into_iter().take(12).map(|(_, idx)| idx).collect()
+    }
+    pub(in crate::desktop) fn accept_wiki_choice(
+        &mut self,
+        target_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((target, _)) = self.wiki_targets.get(target_idx).cloned() else {
+            return false;
+        };
+        let Some(query) = self.wiki_query() else {
+            return false;
+        };
+        let remove = format!("[[{query}");
+        let replacement = format!("[[{target}]]");
+        self.wiki_suggest = None;
+        if self.is_prose_mode() {
+            let head = self.prose.selection().head();
+            let Some(start) = head.checked_sub(remove.encode_utf16().count()) else {
+                return false;
+            };
+            if self.prose.doc().text_between(start, head, None, None) != remove {
+                return false;
+            }
+            self.prose.set_text_selection(start, head);
+            if self.prose.paste_plain_text(&replacement) {
+                self.after_prose_edit(window, cx);
+                return true;
+            }
+            self.prose.set_text_selection(head, head);
+            return false;
+        }
+        let mut selection = self.editor.document.selection();
+        let Some(start) = selection.head.checked_sub(remove.len()) else {
+            return false;
+        };
+        if self.markdown_source().get(start..selection.head) != Some(remove.as_str()) {
+            return false;
+        }
+        selection.anchor = start;
+        let changed = self
+            .editor
+            .replace(selection, &replacement)
+            .unwrap_or_default();
+        if changed {
+            self.caret_placed = true;
+            self.changed(window, cx);
+        }
+        changed
     }
     pub(in crate::desktop) fn has_selection(&self) -> bool {
         if self.uses_prose_canvas() {
@@ -734,6 +882,13 @@ impl Writer {
             }
             return;
         }
+        if let Some(selected) = self.wiki_suggest {
+            let choices = self.wiki_choices();
+            if let Some(&target_idx) = choices.get(selected).or_else(|| choices.first()) {
+                self.accept_wiki_choice(target_idx, window, cx);
+                return;
+            }
+        }
         if self.is_prose_mode() {
             let handled = self.prose.handle_key("Enter")
                 || (self.prose.in_code_block() && self.prose.insert_text("\n"));
@@ -935,5 +1090,195 @@ mod paste_tests {
             clipboard_image(&[bitmap]),
             Some(Changed::PasteImage(_))
         ));
+    }
+}
+
+fn extract_wiki_query(prefix: &str) -> Option<String> {
+    let (_, after) = prefix.rsplit_once("[[")?;
+    if after.contains("]]") || after.contains(['\n', '\r']) || after.chars().count() >= 64 {
+        return None;
+    }
+    Some(after.to_owned())
+}
+
+struct SourceSpanLine<'a> {
+    start: usize,
+    end: usize,
+    content: &'a str,
+    ending: &'a str,
+}
+
+fn swap_source_lines(
+    text: &str,
+    sel: Selection,
+    up: bool,
+) -> Option<(std::ops::Range<usize>, String, Selection)> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let end = offset + chunk.len();
+        let (content, ending) = if let Some(s) = chunk.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = chunk.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (chunk, "")
+        };
+        lines.push(SourceSpanLine {
+            start: offset,
+            end,
+            content,
+            ending,
+        });
+        offset = end;
+    }
+    if text.is_empty() || text.ends_with('\n') {
+        lines.push(SourceSpanLine {
+            start: text.len(),
+            end: text.len(),
+            content: "",
+            ending: "",
+        });
+    }
+    if lines.len() < 2 {
+        return None;
+    }
+
+    let sel_from = sel.anchor.min(sel.head).min(text.len());
+    let sel_to = sel.anchor.max(sel.head).min(text.len());
+    let effective_to = if sel_to > sel_from && text[..sel_to].ends_with('\n') {
+        sel_to - 1
+    } else {
+        sel_to
+    };
+
+    let first_idx = lines
+        .partition_point(|l| l.end <= sel_from)
+        .min(lines.len() - 1);
+    let last_idx = lines
+        .partition_point(|l| l.end <= effective_to)
+        .min(lines.len() - 1)
+        .max(first_idx);
+
+    let (span_start, span_end, out, next_anchor, next_head) = if up {
+        if first_idx == 0 {
+            return None;
+        }
+        let neighbor = &lines[first_idx - 1];
+        let block = &lines[first_idx..=last_idx];
+        let sep_ending = neighbor.ending;
+        let tail_ending = block.last()?.ending;
+        let mut out = String::with_capacity(block.last()?.end - neighbor.start);
+        for (idx, line) in block.iter().enumerate() {
+            out.push_str(line.content);
+            out.push_str(if idx + 1 == block.len() {
+                sep_ending
+            } else {
+                line.ending
+            });
+        }
+        out.push_str(neighbor.content);
+        out.push_str(tail_ending);
+
+        let delta = neighbor.content.len() + sep_ending.len();
+        let span_start = neighbor.start;
+        let span_end = block.last()?.end;
+        let limit = span_start + out.len();
+        (
+            span_start,
+            span_end,
+            out,
+            sel.anchor.saturating_sub(delta).clamp(span_start, limit),
+            sel.head.saturating_sub(delta).clamp(span_start, limit),
+        )
+    } else {
+        if last_idx + 1 >= lines.len() {
+            return None;
+        }
+        let block = &lines[first_idx..=last_idx];
+        let neighbor = &lines[last_idx + 1];
+        let sep_ending = block.last()?.ending;
+        let tail_ending = neighbor.ending;
+        let mut out = String::with_capacity(neighbor.end - block[0].start);
+        out.push_str(neighbor.content);
+        out.push_str(sep_ending);
+        for (idx, line) in block.iter().enumerate() {
+            out.push_str(line.content);
+            out.push_str(if idx + 1 == block.len() {
+                tail_ending
+            } else {
+                line.ending
+            });
+        }
+
+        let delta = neighbor.content.len() + sep_ending.len();
+        let span_start = block[0].start;
+        let span_end = neighbor.end;
+        let limit = span_start + out.len();
+        (
+            span_start,
+            span_end,
+            out,
+            sel.anchor.saturating_add(delta).clamp(span_start, limit),
+            sel.head.saturating_add(delta).clamp(span_start, limit),
+        )
+    };
+
+    Some((
+        span_start..span_end,
+        out,
+        Selection {
+            anchor: next_anchor,
+            head: next_head,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod source_move_tests {
+    use super::*;
+
+    fn apply_swap(
+        text: &str,
+        anchor: usize,
+        head: usize,
+        up: bool,
+    ) -> Option<(String, usize, usize)> {
+        let (range, repl, sel) = swap_source_lines(text, Selection { anchor, head }, up)?;
+        let mut s = text.to_string();
+        s.replace_range(range, &repl);
+        Some((s, sel.anchor, sel.head))
+    }
+
+    #[::core::prelude::v1::test]
+    fn swaps_single_and_multi_line_blocks_with_eof_and_crlf() {
+        assert_eq!(apply_swap("a\nb\nc", 0, 0, true), None);
+        assert_eq!(apply_swap("a\nb\nc", 4, 4, false), None);
+
+        let (s, a, h) = apply_swap("one\ntwo\nthree", 5, 6, true).unwrap();
+        assert_eq!(s, "two\none\nthree");
+        assert_eq!((a, h), (1, 2));
+
+        let (s, a, h) = apply_swap("a\nb", 0, 1, false).unwrap();
+        assert_eq!(s, "b\na");
+        assert_eq!((a, h), (2, 3));
+
+        let (s, a, h) = apply_swap("b\r\na", 3, 4, true).unwrap();
+        assert_eq!(s, "a\r\nb");
+        assert_eq!((a, h), (0, 1));
+
+        let (s, a, h) = apply_swap("x\nabc\n12\ny\n", 2, 7, false).unwrap();
+        assert_eq!(s, "x\ny\nabc\n12\n");
+        assert_eq!((a, h), (4, 9));
+    }
+
+    #[::core::prelude::v1::test]
+    fn extracts_open_wiki_query_and_rejects_closed_or_multiline() {
+        assert_eq!(extract_wiki_query("参见 [["), Some(String::new()));
+        assert_eq!(extract_wiki_query("参见 [[章节"), Some("章节".into()));
+        assert_eq!(extract_wiki_query("[[a]] [["), Some(String::new()));
+        assert_eq!(extract_wiki_query("[[a]]"), None);
+        assert_eq!(extract_wiki_query("[[a\nb"), None);
+        assert_eq!(extract_wiki_query("no bracket"), None);
     }
 }

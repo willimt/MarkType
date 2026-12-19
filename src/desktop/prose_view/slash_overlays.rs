@@ -90,9 +90,13 @@ pub(in crate::desktop) fn render_slash_table_picker(
                     .justify_center()
                     .text_size(px(12.))
                     .text_color(rgb(if val > min { sp.ink } else { sp.muted }))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(sp.hover)))
+                    .when(val > min, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(rgb(sp.hover)))
+                    })
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        if val <= min {
+                            return;
+                        }
                         let (r, c) = s.slash_table_dims;
                         s.slash_table_dims = if is_row {
                             (r.saturating_sub(1).max(min), c)
@@ -125,9 +129,13 @@ pub(in crate::desktop) fn render_slash_table_picker(
                     .justify_center()
                     .text_size(px(12.))
                     .text_color(rgb(if val < max { sp.ink } else { sp.muted }))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(sp.hover)))
+                    .when(val < max, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(rgb(sp.hover)))
+                    })
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        if val >= max {
+                            return;
+                        }
                         let (r, c) = s.slash_table_dims;
                         s.slash_table_dims = if is_row {
                             ((r + 1).min(max), c)
@@ -245,10 +253,11 @@ pub(in crate::desktop) fn render_slash_preview_card(
         1 => div()
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(6.))
             .child(
                 div()
-                    .text_size(px(21.))
+                    .text_size(px(19.))
+                    .line_height(px(22.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(sp.ink))
                     .child(crate::desktop::editor_i18n::current().slash_preview_h1),
@@ -381,7 +390,7 @@ pub(in crate::desktop) fn render_slash_preview_card(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(sp.paper))
+                            .text_color(rgb(sp.on_accent()))
                             .child(icon("check").with_size(px(9.))),
                     )
                     .child(bar(114., 5.5, 0.24)),
@@ -525,6 +534,105 @@ pub(in crate::desktop) fn render_slash_preview_card(
                     ),
             )
             .into_any_element(),
+        // 14: Heading 4
+        14 => div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(sp.ink))
+                    .child(crate::desktop::editor_i18n::current().slash_preview_h4),
+            )
+            .child(bar(132., 4.5, 0.28))
+            .child(bar(102., 4.5, 0.22))
+            .into_any_element(),
+        // 15..=17: Callouts (Note, Tip, Warning)
+        15..=17 => {
+            let tone = match block_index {
+                15 => sp.info(),
+                16 => sp.success,
+                _ => sp.warning,
+            };
+            let title = match block_index {
+                15 => crate::desktop::editor_i18n::current().callout_note,
+                16 => crate::desktop::editor_i18n::current().callout_tip,
+                _ => crate::desktop::editor_i18n::current().callout_warning,
+            };
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(7.))
+                .border_l_2()
+                .border_color(rgb(tone))
+                .bg(Hsla {
+                    a: if sp.dark { 0.14 } else { 0.08 },
+                    ..rgb(tone).into()
+                })
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(tone))
+                        .child(title),
+                )
+                .child(ink_bar(126., 5., 0.40))
+                .child(bar(94., 5., 0.28))
+                .into_any_element()
+        }
+        // 18: Frontmatter
+        18 => div()
+            .w_full()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(rgb(sp.rail()))
+            .border_1()
+            .border_color(rgb(sp.edge()))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(sp.muted))
+                    .child("YAML Frontmatter"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(30.))
+                            .h(px(4.5))
+                            .rounded_full()
+                            .bg(rgb(sp.accent)),
+                    )
+                    .child(bar(66., 4.5, 0.34)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(26.))
+                            .h(px(4.5))
+                            .rounded_full()
+                            .bg(rgb(sp.accent)),
+                    )
+                    .child(bar(54., 4.5, 0.34)),
+            )
+            .into_any_element(),
         // 10: Table
         _ => div()
             .w_full()
@@ -536,7 +644,7 @@ pub(in crate::desktop) fn render_slash_preview_card(
             .flex_col()
             .child(
                 div()
-                    .h(px(20.))
+                    .h(px(18.))
                     .bg(rgb(sp.rail()))
                     .flex()
                     .items_center()
@@ -566,7 +674,7 @@ pub(in crate::desktop) fn render_slash_preview_card(
             )
             .children([0, 1].into_iter().map(|_| {
                 div()
-                    .h(px(19.))
+                    .h(px(16.))
                     .border_t_1()
                     .border_color(rgb(sp.edge()))
                     .flex()
@@ -624,6 +732,7 @@ pub(in crate::desktop) fn render_slash_preview_card(
                 .px(px(10.))
                 .py(px(8.))
                 .rounded(px(6.))
+                .overflow_hidden()
                 .bg(Hsla {
                     a: if sp.dark { 0.42 } else { 0.50 },
                     ..rgb(sp.rail()).into()

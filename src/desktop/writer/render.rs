@@ -288,7 +288,7 @@ impl Render for Writer {
             }))
             .on_action(cx.listener(|s, _: &Enter, w, c| s.enter(w, c)))
             .on_action(cx.listener(|s, _: &Tab, w, c| {
-                if s.slash.is_some() {
+                if s.slash.is_some() || (s.wiki_suggest.is_some() && !s.wiki_choices().is_empty()) {
                     s.enter(w, c)
                 } else if !s.read_only {
                     if s.is_prose_mode() {
@@ -362,6 +362,7 @@ impl Render for Writer {
                 let had_transient = had_table_picker
                     | dismissed_link_pop
                     | s.slash.take().is_some()
+                    | s.wiki_suggest.take().is_some()
                     | s.block_drag.take().is_some()
                     | s.selected_card.take().is_some()
                     | s.editor.cancel_composition();
@@ -1491,9 +1492,9 @@ impl Render for Writer {
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
-                            .font_weight(FontWeight::NORMAL)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Hsla {
-                                a: 0.72,
+                                a: 0.82,
                                 ..rgb(sp.muted).into()
                             })
                             .child(localized_block_group(index)),
@@ -1591,6 +1592,112 @@ impl Render for Writer {
                         cx.theme().mono_font_family.clone(),
                     ));
                 }
+            }
+        }
+        if let Some(selected_wiki) = self.wiki_suggest
+            && !self.read_only
+        {
+            let wiki_choices = self.wiki_choices();
+            if !wiki_choices.is_empty() {
+                let caret = if is_prose {
+                    let head = self.prose.selection().head();
+                    let layout = self.prose_layout.borrow();
+                    layout
+                        .caret_bounds(head)
+                        .or_else(|| layout.caret_bounds(head.saturating_sub(1)))
+                        .unwrap_or(viewport)
+                } else {
+                    self.caret(self.editor.selection().head)
+                        .unwrap_or(self.bounds)
+                };
+                let menu_w = px(280.);
+                let row_h = 32.0_f32;
+                let pad_v = 10.0_f32;
+                let list_h = (wiki_choices.len() as f32 * row_h).min(228.0);
+                let total_h = list_h + pad_v;
+                let below_start = caret.bottom() - viewport.top() + px(6.);
+                let below_space = (viewport.size.height - below_start - px(8.)).max(px(0.));
+                let above = (caret.top() - viewport.top() - px(8.)).max(px(0.));
+                let flip = below_space < px(total_h) && above > below_space;
+                let left = (caret.left() - viewport.left())
+                    .max(px(12.))
+                    .min((viewport.size.width - menu_w - px(12.)).max(px(12.)));
+                let top = if flip {
+                    (caret.top() - viewport.top() - px(total_h + 6.)).max(px(8.))
+                } else {
+                    below_start.max(px(8.))
+                };
+                let sp = crate::desktop::prose_view::floating_palette(p);
+                let active_wiki = selected_wiki.min(wiki_choices.len() - 1);
+                let mut wiki_list = div()
+                    .id("wiki-suggest-choices")
+                    .max_h(px(228.))
+                    .overflow_y_scroll();
+                for (pos, &target_idx) in wiki_choices.iter().enumerate() {
+                    let Some((target, rel_hint)) = self.wiki_targets.get(target_idx) else {
+                        continue;
+                    };
+                    let is_selected = pos == active_wiki;
+                    wiki_list = wiki_list.child(
+                        div()
+                            .id(("wiki-choice", target_idx))
+                            .h(px(row_h))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                sp.selection_bg()
+                            } else {
+                                rgb(sp.paper).into()
+                            })
+                            .hover(|h| h.bg(rgb(sp.hover)))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |s, _, w, c| {
+                                s.accept_wiki_choice(target_idx, w, c);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(if is_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(sp.ink))
+                                    .child(target.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(sp.muted))
+                                    .child(rel_hint.clone()),
+                            ),
+                    );
+                }
+                root = root.child(
+                    div()
+                        .id("wiki-suggest-menu")
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(menu_w)
+                        .p(px(5.))
+                        .bg(rgb(sp.paper))
+                        .border_1()
+                        .border_color(rgb(sp.edge()))
+                        .rounded(px(9.))
+                        .shadow_lg()
+                        .child(wiki_list),
+                );
             }
         }
         if self.table_picker && !self.read_only {
