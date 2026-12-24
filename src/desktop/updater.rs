@@ -4,10 +4,11 @@
 
 use crate::i18n::UiLanguage;
 use crate::updater::{
-    CURRENT_VERSION, DEFAULT_RELEASES_API_URL, InstallKind, RELEASES_LATEST_WEB_URL,
-    RELEASES_PAGE_URL, ReleaseInfo, SemVer, build_fallback_release_info, is_allowed_update_url,
-    is_update_available, parse_content_range_total, parse_github_release,
-    parse_release_tag_from_redirect, parse_sha256_manifest, sanitize_version_dir_name,
+    CURRENT_VERSION, DEFAULT_RELEASES_API_URL, InstallKind, RAW_GITHUB_REPO_BASE_URL,
+    RELEASE_NOTES_ASSET_NAME, RELEASES_LATEST_WEB_URL, RELEASES_PAGE_URL, ReleaseInfo, SemVer,
+    build_fallback_release_info, is_allowed_update_url, is_update_available,
+    parse_content_range_total, parse_github_release, parse_release_tag_from_redirect,
+    parse_sha256_manifest, sanitize_fallback_release_notes, sanitize_version_dir_name,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -22,6 +23,7 @@ use std::time::Duration;
 use std::os::windows::process::CommandExt;
 
 const MAX_RELEASE_JSON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RELEASE_NOTES_BYTES: u64 = 256 * 1024;
 const MAX_SHA256_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
@@ -294,30 +296,35 @@ fn resolve_api_endpoint() -> (String, bool, bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WebFallbackEndpoints<'a> {
+    latest_url: &'a str,
+    base_releases_url: &'a str,
+    raw_repo_base_url: &'a str,
+}
+
 /// Query GitHub Releases for a newer version than `CURRENT_VERSION`.
 /// Falls back to `github.com/<repo>/releases/latest` HTTP redirect if `api.github.com` hits IP rate limits.
 pub fn check_latest_release(install_kind: InstallKind) -> Result<Option<ReleaseInfo>, UpdateError> {
     let (url, allow_localhost, is_default_github_api) = resolve_api_endpoint();
-    let web_fallback =
-        is_default_github_api.then_some((RELEASES_LATEST_WEB_URL, RELEASES_PAGE_URL));
+    let web_fallback = is_default_github_api.then_some(WebFallbackEndpoints {
+        latest_url: RELEASES_LATEST_WEB_URL,
+        base_releases_url: RELEASES_PAGE_URL,
+        raw_repo_base_url: RAW_GITHUB_REPO_BASE_URL,
+    });
     check_latest_release_with_endpoints(&url, web_fallback, install_kind, allow_localhost)
 }
 
 fn check_latest_release_with_endpoints(
     api_url: &str,
-    web_fallback: Option<(&str, &str)>,
+    web_fallback: Option<WebFallbackEndpoints<'_>>,
     install_kind: InstallKind,
     allow_localhost: bool,
 ) -> Result<Option<ReleaseInfo>, UpdateError> {
     match check_latest_release_via_api(api_url, install_kind, allow_localhost) {
         Err(UpdateError::RateLimited) => {
-            if let Some((web_latest_url, web_base_releases_url)) = web_fallback {
-                check_latest_release_via_web(
-                    web_latest_url,
-                    web_base_releases_url,
-                    install_kind,
-                    allow_localhost,
-                )
+            if let Some(endpoints) = web_fallback {
+                check_latest_release_via_web(endpoints, install_kind, allow_localhost)
             } else {
                 Err(UpdateError::RateLimited)
             }
@@ -380,12 +387,47 @@ fn check_latest_release_via_api(
     }
 }
 
+fn fetch_markdown_notes(url: &str, allow_localhost: bool) -> Option<String> {
+    if !is_allowed_update_url(url, allow_localhost) {
+        return None;
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .https_only(!allow_localhost)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", &format!("MarkType/{CURRENT_VERSION}"))
+        .header("Accept", "text/plain, text/markdown;q=0.9, */*;q=0.1")
+        .call()
+        .ok()?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_RELEASE_NOTES_BYTES)
+        .read_to_vec()
+        .ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
+    let notes = sanitize_fallback_release_notes(&raw);
+    (!notes.is_empty()).then_some(notes)
+}
+
 fn check_latest_release_via_web(
-    latest_url: &str,
-    base_releases_url: &str,
+    endpoints: WebFallbackEndpoints<'_>,
     install_kind: InstallKind,
     allow_localhost: bool,
 ) -> Result<Option<ReleaseInfo>, UpdateError> {
+    let WebFallbackEndpoints {
+        latest_url,
+        base_releases_url,
+        raw_repo_base_url,
+    } = endpoints;
     if !is_allowed_update_url(latest_url, allow_localhost)
         || !is_allowed_update_url(base_releases_url, allow_localhost)
     {
@@ -458,12 +500,22 @@ fn check_latest_release_via_web(
         probe_asset_availability(&probe_agent, &no_redirect_agent, &sha_url, allow_localhost)
             .is_some();
 
+    let raw_notes_url = format!(
+        "{}/{tag_name}/docs/releases/{tag_name}.md",
+        raw_repo_base_url.trim_end_matches('/')
+    );
+    let asset_notes_url = format!("{base}/download/{tag_name}/{RELEASE_NOTES_ASSET_NAME}");
+    let notes = fetch_markdown_notes(&raw_notes_url, allow_localhost)
+        .or_else(|| fetch_markdown_notes(&asset_notes_url, allow_localhost))
+        .unwrap_or_default();
+
     let release = build_fallback_release_info(
         &tag_name,
         install_kind,
         base_releases_url,
         pkg_size,
         sha_exists,
+        &notes,
         allow_localhost,
     )
     .map_err(UpdateError::Parse)?;
@@ -1252,7 +1304,7 @@ exit $LASTEXITCODE
 
     #[test]
     fn rate_limited_api_falls_back_to_web_redirect_and_probes_assets() {
-        let (base, server) = spawn_test_http_server(5, |method, path| match (method, path) {
+        let (base, server) = spawn_test_http_server(6, |method, path| match (method, path) {
             ("GET", "/api/latest") => concat!(
                 "HTTP/1.1 403 Forbidden\r\n",
                 "X-RateLimit-Remaining: 0\r\n",
@@ -1284,16 +1336,28 @@ exit $LASTEXITCODE
                 "Connection: close\r\n\r\n"
             )
             .to_owned(),
+            ("GET", "/raw/v9.9.9/docs/releases/v9.9.9.md") => {
+                let body = "## Fixes\n- Unified UI styling";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
             other => panic!("Unexpected request: {other:?}"),
         });
 
         let api_url = format!("{base}/api/latest");
         let web_latest = format!("{base}/releases/latest");
         let web_base = format!("{base}/releases");
+        let raw_base = format!("{base}/raw");
 
         let release = check_latest_release_with_endpoints(
             &api_url,
-            Some((&web_latest, &web_base)),
+            Some(WebFallbackEndpoints {
+                latest_url: &web_latest,
+                base_releases_url: &web_base,
+                raw_repo_base_url: &raw_base,
+            }),
             InstallKind::Portable,
             true,
         )
@@ -1304,6 +1368,7 @@ exit $LASTEXITCODE
 
         assert_eq!(release.version, SemVer::parse("9.9.9").unwrap());
         assert_eq!(release.html_url, format!("{base}/releases/tag/v9.9.9"));
+        assert_eq!(release.notes, "## Fixes\n- Unified UI styling");
         let pkg = release.package_asset.unwrap();
         assert_eq!(pkg.size, 12345);
         assert_eq!(
@@ -1311,6 +1376,93 @@ exit $LASTEXITCODE
             format!("{base}/releases/download/v9.9.9/MarkType-windows-x64.zip")
         );
         assert!(release.sha256_asset.is_some());
+    }
+
+    #[test]
+    fn web_fallback_loads_release_notes_asset_when_raw_endpoint_unavailable() {
+        let (base_asset, server_asset) = spawn_test_http_server(6, |method, path| {
+            match (method, path) {
+            ("GET", "/api/latest") => {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+            ("GET", "/releases/latest") => {
+                "HTTP/1.1 302 Found\r\nLocation: /releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .into()
+            }
+            ("GET", "/releases/download/v9.9.9/MarkType-windows-x64.zip") => concat!(
+                "HTTP/1.1 206 Partial Content\r\n",
+                "Content-Range: bytes 0-0/54321\r\n",
+                "Content-Length: 1\r\n",
+                "Connection: close\r\n\r\nP"
+            )
+            .into(),
+            ("GET", "/releases/download/v9.9.9/MarkType-windows-x64.zip.sha256")
+            | ("GET", "/raw/v9.9.9/docs/releases/v9.9.9.md") => {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+            ("GET", "/releases/download/v9.9.9/release-notes.md") => {
+                let body = "### What's Changed\n- Asset fallback notes";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+        });
+        let release = check_latest_release_with_endpoints(
+            &format!("{base_asset}/api/latest"),
+            Some(WebFallbackEndpoints {
+                latest_url: &format!("{base_asset}/releases/latest"),
+                base_releases_url: &format!("{base_asset}/releases"),
+                raw_repo_base_url: &format!("{base_asset}/raw"),
+            }),
+            InstallKind::Portable,
+            true,
+        )
+        .unwrap()
+        .expect("should resolve v9.9.9 with release-notes.md asset");
+        server_asset.join().unwrap();
+        assert_eq!(release.notes, "### What's Changed\n- Asset fallback notes");
+
+        let (base_empty, server_empty) = spawn_test_http_server(6, |method, path| {
+            match (method, path) {
+            ("GET", "/api/latest") => {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+            ("GET", "/releases/latest") => {
+                "HTTP/1.1 302 Found\r\nLocation: /releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .into()
+            }
+            ("GET", "/releases/download/v9.9.9/MarkType-windows-x64.zip") => concat!(
+                "HTTP/1.1 206 Partial Content\r\n",
+                "Content-Range: bytes 0-0/54321\r\n",
+                "Content-Length: 1\r\n",
+                "Connection: close\r\n\r\nP"
+            )
+            .into(),
+            ("GET", "/releases/download/v9.9.9/MarkType-windows-x64.zip.sha256")
+            | ("GET", "/raw/v9.9.9/docs/releases/v9.9.9.md")
+            | ("GET", "/releases/download/v9.9.9/release-notes.md") => {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+            other => panic!("Unexpected request: {other:?}"),
+        }
+        });
+        let release_no_notes = check_latest_release_with_endpoints(
+            &format!("{base_empty}/api/latest"),
+            Some(WebFallbackEndpoints {
+                latest_url: &format!("{base_empty}/releases/latest"),
+                base_releases_url: &format!("{base_empty}/releases"),
+                raw_repo_base_url: &format!("{base_empty}/raw"),
+            }),
+            InstallKind::Portable,
+            true,
+        )
+        .unwrap()
+        .expect("missing notes must not fail update detection");
+        server_empty.join().unwrap();
+        assert!(release_no_notes.notes.is_empty());
     }
 
     #[test]
@@ -1330,10 +1482,11 @@ exit $LASTEXITCODE
         });
         let err = check_latest_release_with_endpoints(
             &format!("{base_none}/api/latest"),
-            Some((
-                &format!("{base_none}/releases/latest"),
-                &format!("{base_none}/releases"),
-            )),
+            Some(WebFallbackEndpoints {
+                latest_url: &format!("{base_none}/releases/latest"),
+                base_releases_url: &format!("{base_none}/releases"),
+                raw_repo_base_url: &format!("{base_none}/raw"),
+            }),
             InstallKind::Installer,
             true,
         )
@@ -1356,10 +1509,11 @@ exit $LASTEXITCODE
         });
         let same = check_latest_release_with_endpoints(
             &format!("{base_same}/api/latest"),
-            Some((
-                &format!("{base_same}/releases/latest"),
-                &format!("{base_same}/releases"),
-            )),
+            Some(WebFallbackEndpoints {
+                latest_url: &format!("{base_same}/releases/latest"),
+                base_releases_url: &format!("{base_same}/releases"),
+                raw_repo_base_url: &format!("{base_same}/raw"),
+            }),
             InstallKind::Portable,
             true,
         )

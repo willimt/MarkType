@@ -5,7 +5,8 @@ use crate::export::ExportPalette;
 use crate::preferences::AppearanceMode;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    App, FontFallbacks, Hsla, SharedString, Window, WindowAppearance, px, rgb, transparent_black,
+    App, FontFallbacks, FontStyle, FontWeight, Hsla, SharedString, Window, WindowAppearance, font,
+    px, rgb, transparent_black,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -107,6 +108,16 @@ impl Palette {
         self.surface
     }
 
+    /// Outer architectural window shell color behind the sidebar and inset document sheet.
+    #[inline]
+    pub fn shell_frame(self) -> u32 {
+        if self.dark {
+            mix_rgb(self.paper, 0x000000, 0.24)
+        } else {
+            self.surface
+        }
+    }
+
     #[inline]
     pub const fn edge(self) -> u32 {
         self.border
@@ -168,6 +179,18 @@ impl Palette {
     #[inline]
     pub fn hairline_border(self) -> Hsla {
         Palette::hsla_alpha(self.border, if self.dark { 0.78 } else { 0.68 })
+    }
+
+    /// Opaque border color matching `hairline_border()` over `shell_frame()`,
+    /// so connected tab vector strokes meet the paper card's 1px top border
+    /// cleanly without alpha-doubling artifacts.
+    #[inline]
+    pub fn sheet_border_rgb(self) -> u32 {
+        mix_rgb(
+            self.shell_frame(),
+            self.border,
+            if self.dark { 0.78 } else { 0.68 },
+        )
     }
 
     #[inline]
@@ -493,6 +516,11 @@ impl Palette {
             c.slider_bar = rgb(self.accent).into();
             c.slider_thumb = rgb(floating.paper).into();
         });
+        #[cfg(target_os = "windows")]
+        {
+            let _ = prose_font_fallbacks_for(ProseFontPreset::Mono, cx);
+            let _ = cjk_font_fallbacks(cx);
+        }
     }
 }
 
@@ -1188,6 +1216,43 @@ pub fn resolve_prose_font_preset(
     }
 }
 
+const FALLBACK_PREWARM_WEIGHTS: [FontWeight; 4] = [
+    FontWeight::NORMAL,
+    FontWeight::MEDIUM,
+    FontWeight::SEMIBOLD,
+    FontWeight::BOLD,
+];
+
+/// Order `Italic` before `Normal` so single-face CJK fonts without a physical
+/// italic file (whose DirectWrite `GetStyle()` is `Normal`) always end up
+/// mapped to their upright face in GPUI's `font_id_by_identifier` cache, while
+/// true italic faces (`style == DWRITE_FONT_STYLE_ITALIC`) stay cached under
+/// their distinct `(postscript_name, weight, style = 2)` key.
+const FALLBACK_PREWARM_STYLES: [FontStyle; 2] = [FontStyle::Italic, FontStyle::Normal];
+
+/// Work around `gpui 0.2.2`'s Windows DirectWrite backend swapping
+/// `DWRITE_FONT_STYLE_OBLIQUE (1)` and `DWRITE_FONT_STYLE_ITALIC (2)` in
+/// `From<DWRITE_FONT_STYLE>` during fallback cache misses.
+fn prewarm_windows_italic_fallbacks(families: &[String], cx: &App) {
+    #[cfg(target_os = "windows")]
+    {
+        for family in families {
+            for weight in FALLBACK_PREWARM_WEIGHTS {
+                for style in FALLBACK_PREWARM_STYLES {
+                    let mut f = font(family.clone());
+                    f.weight = weight;
+                    f.style = style;
+                    let _ = cx.text_system().resolve_font(&f);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (families, cx);
+    }
+}
+
 pub fn prose_font_fallbacks_for(preset: ProseFontPreset, cx: &App) -> Option<FontFallbacks> {
     if cfg!(target_os = "macos") {
         return None;
@@ -1251,6 +1316,7 @@ pub fn prose_font_fallbacks_for(preset: ProseFontPreset, cx: &App) -> Option<Fon
         if list.is_empty() {
             None
         } else {
+            prewarm_windows_italic_fallbacks(&list, cx);
             Some(FontFallbacks::from_fonts(list))
         }
     })
@@ -1278,6 +1344,7 @@ pub fn cjk_font_fallbacks(cx: &App) -> Option<FontFallbacks> {
             if list.is_empty() {
                 None
             } else {
+                prewarm_windows_italic_fallbacks(&list, cx);
                 Some(FontFallbacks::from_fonts(list))
             }
         })
@@ -1361,5 +1428,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn windows_fallback_prewarm_covers_all_weights_with_italic_before_normal() {
+        assert_eq!(
+            FALLBACK_PREWARM_WEIGHTS,
+            [
+                FontWeight::NORMAL,
+                FontWeight::MEDIUM,
+                FontWeight::SEMIBOLD,
+                FontWeight::BOLD,
+            ]
+        );
+        assert_eq!(
+            FALLBACK_PREWARM_STYLES,
+            [FontStyle::Italic, FontStyle::Normal]
+        );
     }
 }

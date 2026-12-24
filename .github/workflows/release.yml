@@ -187,6 +187,7 @@ jobs:
             "dist/MarkType-windows-x64.zip.sha256"
             "dist/MarkType-windows-x64-setup.exe"
             "dist/MarkType-windows-x64-setup.exe.sha256"
+            "dist/release-notes.md"
           )
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

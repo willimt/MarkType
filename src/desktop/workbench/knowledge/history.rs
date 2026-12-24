@@ -76,6 +76,14 @@ impl History {
         }
     }
 
+    pub(super) fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub(super) fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
     fn finish(&mut self, forward: bool, target: &Location, start: Option<Location>) {
         let stack = self.stack(forward);
         if stack.back().is_some_and(|last| last.same(target)) {
@@ -96,6 +104,16 @@ impl History {
                 item.path = Some(new.to_owned());
             }
         }
+    }
+}
+
+impl Knowledge {
+    pub(in crate::desktop::workbench) fn can_navigate_back(&self) -> bool {
+        self.history.can_back()
+    }
+
+    pub(in crate::desktop::workbench) fn can_navigate_forward(&self) -> bool {
+        self.history.can_forward()
     }
 }
 

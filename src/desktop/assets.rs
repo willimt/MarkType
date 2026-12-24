@@ -30,6 +30,8 @@ impl AssetSource for Assets {
             "align-left",
             "align-right",
             "appearance",
+            "arrow-left",
+            "arrow-right",
             "bg-color",
             "bold",
             "check",

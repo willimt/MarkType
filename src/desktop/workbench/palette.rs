@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::preferences::match_workspace_query;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::scroll::ScrollableElement;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -624,19 +625,25 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> AnyElement {
         let rows = self.build_command_palette_rows(cx);
-        let sel_idx = self.cmd_palette_selected.min(rows.len().saturating_sub(1));
+        let total_rows = rows.len();
+        let sel_idx = self.cmd_palette_selected.min(total_rows.saturating_sub(1));
+        let raw_query = self.cmd_palette_input.read(cx).value().to_string();
+        let (active_scope, stripped_query) = parse_palette_query(&raw_query);
+        let stripped_owned = stripped_query.to_owned();
+        let fp = pal.floating();
+        let english = lang.is_english();
 
         let list_area = if rows.is_empty() {
             div()
                 .w_full()
-                .py(px(28.0))
-                .px(px(12.0))
+                .py(px(32.0))
+                .px(px(14.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(13.0))
-                .text_color(Palette::hsla(pal.muted))
-                .child(if lang.is_english() {
+                .text_color(Palette::hsla(fp.muted))
+                .child(if english {
                     "No matching commands or files"
                 } else {
                     "未找到匹配的命令或文件"
@@ -645,12 +652,15 @@ impl Workbench {
         } else {
             let mut list = div()
                 .id("cmd-palette-list")
+                .px(px(8.0))
+                .py(px(6.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .max_h(px(280.0))
+                .max_h(px(300.0))
                 .overflow_y_scroll()
                 .track_scroll(&self.cmd_palette_scroll);
+            let sel_bg = fp.nav_selected_bg(false);
             for (idx, (lbl, hint, cb)) in rows.into_iter().enumerate() {
                 let selected = idx == sel_idx;
                 list = list.child(
@@ -658,14 +668,14 @@ impl Workbench {
                         .id(("cp-row", idx))
                         .px(px(10.0))
                         .py(px(7.0))
-                        .rounded(px(6.0))
+                        .rounded(px(RADIUS_MD))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
                         .cursor_pointer()
-                        .when(selected, |d| d.bg(Palette::hsla(pal.accent_soft)))
-                        .hover(move |s| s.bg(Palette::hsla(pal.hover)))
+                        .when(selected, |d| d.bg(rgb(sel_bg)))
+                        .hover(move |s| s.bg(rgb(if selected { sel_bg } else { fp.hover })))
                         .on_click(move |_, w, cx| cb(w, cx))
                         .child(
                             div()
@@ -673,11 +683,16 @@ impl Workbench {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(13.5))
-                                .text_color(Palette::hsla(pal.ink))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(Palette::hsla(fp.ink))
                                 .child(lbl),
                         )
                         .when(!hint.is_empty(), |d| {
-                            d.child(UiKbd::new(hint, pal).max_width(210.0))
+                            d.child(UiKbd::new(hint, fp).compact().max_width(210.0))
                         }),
                 );
             }
@@ -690,34 +705,185 @@ impl Workbench {
                 .into_any_element()
         };
 
+        let scopes: [(PaletteScope, &str, &str); 4] = [
+            (PaletteScope::All, if english { "All" } else { "全部" }, ""),
+            (
+                PaletteScope::Commands,
+                if english { "Commands >" } else { "命令 >" },
+                "> ",
+            ),
+            (
+                PaletteScope::Headings,
+                if english { "Headings @" } else { "标题 @" },
+                "@ ",
+            ),
+            (
+                PaletteScope::Files,
+                if english { "Files #" } else { "文件 #" },
+                "# ",
+            ),
+        ];
+        let mut chip_row = div()
+            .px(px(14.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0));
+        for (idx, (scope, lbl, prefix)) in scopes.into_iter().enumerate() {
+            let is_active = scope == active_scope;
+            let ent_scope = cx.entity();
+            let rest = stripped_owned.clone();
+            let chip_bg = if is_active {
+                fp.accent_soft_alpha(if fp.dark { 0.22 } else { 0.12 })
+            } else {
+                Palette::hsla_alpha(fp.ink, if fp.dark { 0.06 } else { 0.035 })
+            };
+            let chip_border = if is_active {
+                fp.accent_soft_alpha(if fp.dark { 0.45 } else { 0.34 })
+            } else {
+                transparent_black()
+            };
+            chip_row = chip_row.child(
+                div()
+                    .id(("cp-scope-chip", idx))
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(chip_bg)
+                    .border_1()
+                    .border_color(chip_border)
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(if is_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(Palette::hsla(if is_active { fp.accent } else { fp.muted }))
+                    .hover(move |s| {
+                        if !is_active {
+                            s.bg(rgb(fp.hover)).text_color(Palette::hsla(fp.ink))
+                        } else {
+                            s
+                        }
+                    })
+                    .on_click(move |_, w, cx| {
+                        let next_val = format!("{prefix}{rest}");
+                        ent_scope.update(cx, |wb, cx| {
+                            wb.cmd_palette_selected = 0;
+                            wb.cmd_palette_input
+                                .update(cx, |i, cx| i.set_value(next_val, w, cx));
+                            Self::focus_input(&wb.cmd_palette_input, w, cx);
+                            cx.notify();
+                        });
+                    })
+                    .child(lbl),
+            );
+        }
+
+        let legend = div()
+            .px(px(14.0))
+            .py(px(8.0))
+            .border_t_1()
+            .border_color(Palette::hsla_alpha(fp.border, 0.45))
+            .bg(Palette::hsla_alpha(fp.surface, 0.65))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.5))
+            .text_color(Palette::hsla(fp.muted))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(UiKbd::new("↑↓", fp).compact())
+                            .child(if english { "Select" } else { "选择" }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(UiKbd::new("↵", fp).compact())
+                            .child(if english { "Run" } else { "执行" }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(UiKbd::new("Esc", fp).compact())
+                            .child(if english { "Close" } else { "关闭" }),
+                    ),
+            )
+            .child(if english {
+                format!("{total_rows} items")
+            } else {
+                format!("{total_rows} 项")
+            });
+
+        let card = div()
+            .id("cmd-palette-dlg")
+            .w_full()
+            .max_w(px(560.0))
+            .rounded(px(RADIUS_XL))
+            .bg(Palette::hsla(fp.paper))
+            .border_1()
+            .border_color(pal.floating_border())
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(Palette::hsla_alpha(fp.border, 0.48))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(UiTextField::new(&self.cmd_palette_input).search()),
+                    )
+                    .child(UiKbd::new("Esc", fp).compact()),
+            )
+            .child(chip_row)
+            .child(list_area)
+            .child(legend);
+
         let ent_d = cx.entity();
-        let hint_text = if lang.is_english() {
-            "Tip: > Commands  ·  @ Headings  ·  # Files"
-        } else {
-            "提示：> 筛选命令  ·  @ 筛选标题  ·  # 筛选文件"
-        };
-        UiDialog::new("cmd-palette-dlg", tr(lang, "menu.command_palette"), pal)
-            .width(540.0)
-            .on_dismiss(move |_, cx| {
+        div()
+            .id("cmd-palette-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .px(px(16.0))
+            .pt(px(84.0))
+            .bg(cx.theme().colors.overlay)
+            .flex()
+            .items_start()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 ent_d.update(cx, |wb, cx| {
                     wb.overlay = OverlayKind::None;
                     cx.notify();
                 });
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(UiTextField::new(&self.cmd_palette_input).search())
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(Palette::hsla(pal.muted))
-                            .child(hint_text),
-                    ),
-            )
-            .child(list_area)
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(card)
             .into_any_element()
     }
 

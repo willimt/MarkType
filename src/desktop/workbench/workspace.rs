@@ -134,7 +134,6 @@ impl Workbench {
         self.folder_root = Some(dir.clone());
         self.refresh_folder(cx);
         self.sidebar_open = true;
-        self.sidebar_folder_expanded = true;
         if self.prefs.record_workspace(&dir) && !self.preview {
             self.persist_prefs();
         }
@@ -249,7 +248,6 @@ impl Workbench {
         {
             self.refresh_folder(cx);
             self.sidebar_open = true;
-            self.sidebar_folder_expanded = true;
             self.overlay = OverlayKind::None;
             self.focus_tab(self.active_tab, window, cx);
             cx.notify();
@@ -287,9 +285,6 @@ impl Workbench {
         self.folder_visible = FOLDER_PAGE;
         self.refresh_folder(cx);
         self.sidebar_open = true;
-        self.sidebar_folder_expanded = true;
-        self.sidebar_filter_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
 
         let mut restored = vec![None; pending.len()];
         let mut reached_limit = false;
@@ -438,8 +433,6 @@ impl Workbench {
         self.folder_entries.clear();
         self.sync_wiki_targets_to_tabs(cx);
         self.collapsed_folders.clear();
-        self.sidebar_filter_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
         self.overlay = OverlayKind::None;
         self.dirty_since = Some(Instant::now());
         self.focus_tab(self.active_tab, window, cx);

@@ -354,25 +354,35 @@ pub(super) fn render_block_node(
                     _ => ui_icon(IconName::Info, 13.5, color_hex).into_any_element(),
                 };
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .w_full()
-                    .my(px(6.))
-                    .px(px(14.))
-                    .py(px(10.))
+                    .my(px(8.))
+                    .pl(px(16.))
+                    .pr(px(14.))
+                    .py(px(11.))
                     .rounded(px(RADIUS_LG))
                     .bg(Hsla {
-                        a: if p.dark { 0.11 } else { 0.06 },
+                        a: if p.dark { 0.13 } else { 0.07 },
                         ..rgb(color_hex).into()
                     })
                     .border_1()
                     .border_color(Hsla {
-                        a: 0.18,
+                        a: if p.dark { 0.22 } else { 0.15 },
                         ..rgb(color_hex).into()
                     })
-                    .border_l_3()
-                    .border_color(rgb(color_hex))
                     .flex()
                     .flex_col()
                     .gap(px(5.))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.))
+                            .bg(rgb(color_hex)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1085,10 +1095,7 @@ pub(super) fn render_block_node(
                         ..rgb(p.accent).into()
                     }
                 } else {
-                    Hsla {
-                        a: 0.78,
-                        ..rgb(p.edge()).into()
-                    }
+                    p.hairline_border()
                 })
                 .rounded(px(RADIUS_LG))
                 .overflow_hidden()
@@ -1101,7 +1108,7 @@ pub(super) fn render_block_node(
 
             let mut rpos = node_pos + 1;
             let inner_border = Hsla {
-                a: 0.48,
+                a: 0.40,
                 ..rgb(p.edge()).into()
             };
             for r_idx in 0..node.child_count() {
@@ -1113,14 +1120,14 @@ pub(super) fn render_block_node(
                     .items_stretch()
                     .when(r_idx > 0 && r_idx % 2 == 0, |d| {
                         d.bg(Hsla {
-                            a: 0.30,
+                            a: 0.28,
                             ..rgb(p.rail()).into()
                         })
                     })
                     .when(r_idx > 0, |d| {
                         d.border_t_1().border_color(inner_border).hover(move |s| {
                             s.bg(Hsla {
-                                a: 0.25,
+                                a: 0.20,
                                 ..rgb(p.hover).into()
                             })
                         })
@@ -1168,8 +1175,8 @@ pub(super) fn render_block_node(
                             .w(relative(share))
                             .flex_shrink_0()
                             .min_w_0()
-                            .px(px(11.))
-                            .py(px(6.))
+                            .px(px(12.))
+                            .py(px(7.))
                             .when(is_header && !cell_selected, |d| {
                                 d.bg(Hsla {
                                     a: 0.72,

@@ -14,6 +14,8 @@ pub const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/willimt/MarkType/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/willimt/MarkType/releases";
 pub const RELEASES_LATEST_WEB_URL: &str = "https://github.com/willimt/MarkType/releases/latest";
+pub const RAW_GITHUB_REPO_BASE_URL: &str = "https://raw.githubusercontent.com/willimt/MarkType";
+pub const RELEASE_NOTES_ASSET_NAME: &str = "release-notes.md";
 pub const INSTALLER_ASSET_NAME: &str = "MarkType-windows-x64-setup.exe";
 pub const INSTALLER_SHA_ASSET_NAME: &str = "MarkType-windows-x64-setup.exe.sha256";
 pub const PORTABLE_ASSET_NAME: &str = "MarkType-windows-x64.zip";
@@ -339,6 +341,20 @@ pub fn parse_release_tag_from_redirect(location: &str) -> Result<Option<String>,
     Err(format!("Unexpected release redirect location: {location}"))
 }
 
+/// Trim fallback release notes and discard HTML error or captive-portal pages.
+pub fn sanitize_fallback_release_notes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let head = &trimmed[..trimmed.floor_char_boundary(32)];
+    let lower = head.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
 /// Construct deterministic GitHub Release asset metadata when falling back to web redirect resolution.
 pub fn build_fallback_release_info(
     tag_name: &str,
@@ -346,6 +362,7 @@ pub fn build_fallback_release_info(
     base_releases_url: &str,
     pkg_size: Option<u64>,
     sha_exists: bool,
+    notes: &str,
     allow_localhost: bool,
 ) -> Result<ReleaseInfo, String> {
     let version = SemVer::parse(tag_name)
@@ -378,7 +395,7 @@ pub fn build_fallback_release_info(
         tag_name: tag_name.to_owned(),
         version: version.clone(),
         title: format!("MarkType v{version}"),
-        notes: String::new(),
+        notes: sanitize_fallback_release_notes(notes),
         html_url,
         published_at: None,
         install_kind,
@@ -757,11 +774,13 @@ mod tests {
             RELEASES_PAGE_URL,
             Some(42_000),
             true,
+            "  ## Highlights\n- Feature A  \n",
             false,
         )
         .unwrap();
         assert_eq!(info.version, SemVer::parse("0.3.0").unwrap());
         assert_eq!(info.title, "MarkType v0.3.0");
+        assert_eq!(info.notes, "## Highlights\n- Feature A");
         assert_eq!(
             info.html_url,
             "https://github.com/willimt/MarkType/releases/tag/v0.3.0"
@@ -794,11 +813,13 @@ mod tests {
             RELEASES_PAGE_URL,
             None,
             false,
+            "<!DOCTYPE html><html>Error</html>",
             false,
         )
         .unwrap();
         assert!(installer.package_asset.is_none());
         assert!(installer.sha256_asset.is_none());
+        assert!(installer.notes.is_empty());
 
         assert!(
             build_fallback_release_info(
@@ -807,6 +828,7 @@ mod tests {
                 RELEASES_PAGE_URL,
                 Some(10),
                 true,
+                "",
                 false,
             )
             .is_err()

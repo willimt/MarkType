@@ -9,7 +9,6 @@ pub(crate) struct UiTextField {
     state: Entity<InputState>,
     small: bool,
     search: bool,
-    on_rail: bool,
 }
 
 impl UiTextField {
@@ -18,7 +17,6 @@ impl UiTextField {
             state: state.clone(),
             small: false,
             search: false,
-            on_rail: false,
         }
     }
 
@@ -31,25 +29,13 @@ impl UiTextField {
         self.search = true;
         self
     }
-
-    pub fn on_rail(mut self) -> Self {
-        self.on_rail = true;
-        self
-    }
 }
 
 impl RenderOnce for UiTextField {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let dark = theme.is_dark();
-        let fill = if self.on_rail {
-            theme
-                .colors
-                .background
-                .opacity(if dark { 0.52 } else { 0.86 })
-        } else {
-            theme.colors.muted.opacity(if dark { 0.58 } else { 0.52 })
-        };
+        let fill = theme.colors.muted.opacity(if dark { 0.58 } else { 0.52 });
         let mut input = Input::new(&self.state).rounded(px(RADIUS_MD)).bg(fill);
         if self.small {
             input = input
