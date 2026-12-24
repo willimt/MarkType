@@ -16,6 +16,8 @@ pub(crate) type UiCb = Rc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) type BoolCb = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 pub(crate) type UsizeCb = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 pub(crate) type PathCb = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+pub(crate) type ContextPathCb =
+    Rc<dyn Fn(PathBuf, bool, bool, gpui_kit::Point<gpui_kit::Pixels>, &mut Window, &mut App)>;
 pub(crate) type StringCb = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub(crate) use button::{ButtonScale, ButtonTone, UiButton};

@@ -888,6 +888,8 @@ pub fn type_rules(schema: &Schema) -> Vec<InputRule> {
     rules.extend(kit::heading_rules(schema, &[1, 2, 3, 4, 5, 6]));
     rules.extend(kit::horizontal_rule_rules(schema));
     rules.extend(kit::image_rules(schema));
+    rules.extend(kit::link_rules(schema));
+    rules.extend(kit::math_rules(schema));
     for name in ["bold", "italic", "strike", "highlight", "code"] {
         rules.extend(kit::mark_rules(schema, name));
     }

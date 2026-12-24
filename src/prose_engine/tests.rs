@@ -1443,3 +1443,453 @@ fn line_edge_delete_active_block_delete_and_duplicate_undo_cleanly() {
     assert!(eng.undo());
     assert_eq!(eng.doc().child_count(), 2);
 }
+
+#[test]
+fn live_markdown_typing_converts_all_common_constructs_without_escaping() {
+    fn type_chars(s: &str) -> ProseEngine {
+        let mut eng = ProseEngine::from_markdown("");
+        for ch in s.chars() {
+            assert!(eng.insert_text(&ch.to_string()), "failed inserting {ch:?}");
+        }
+        eng
+    }
+
+    // Headings (char-by-char and multi-char IME commits)
+    let mut e = type_chars("## 标题");
+    assert_eq!(e.doc().child(0).ty().name(), "heading");
+    assert!(e.to_markdown().starts_with("## 标题"));
+
+    let mut ime_h = ProseEngine::from_markdown("");
+    assert!(ime_h.insert_text("## 标题"));
+    assert_eq!(ime_h.doc().child(0).ty().name(), "heading");
+    assert!(ime_h.to_markdown().starts_with("## 标题"));
+
+    let mut split_h = ProseEngine::from_markdown("");
+    assert!(split_h.insert_text("#"));
+    assert!(split_h.insert_text(" 标题"));
+    assert_eq!(split_h.doc().child(0).ty().name(), "heading");
+    assert!(split_h.to_markdown().starts_with("# 标题"));
+
+    // Bold / Italic / Bold-Italic / Strike / Highlight / Code (including punctuation, CJK & IME)
+    for (typed, expected_md) in [
+        ("**加粗**", "**加粗**"),
+        ("(**括号加粗**)", "(**括号加粗**)"),
+        ("中**中**", "中**中**"),
+        ("中文__粗体__", "中文**粗体**"),
+        ("*斜体*", "*斜体*"),
+        ("中文_斜体_", "中文*斜体*"),
+        ("***粗斜体***", "***粗斜体***"),
+        ("~~删除~~", "~~删除~~"),
+        ("(~~删除~~)", "(~~删除~~)"),
+        ("==高亮==", "==高亮=="),
+        ("(==高亮==)", "(==高亮==)"),
+        ("`code`", "`code`"),
+    ] {
+        let mut eng = type_chars(typed);
+        let md = eng.to_markdown();
+        assert!(
+            md.contains(expected_md),
+            "typed={typed:?} expected={expected_md:?} got={md:?}"
+        );
+        assert!(
+            !md.contains('\\'),
+            "typed={typed:?} unexpectedly escaped: {md:?}"
+        );
+    }
+
+    // Multi-char IME commits closing inline marks
+    let mut ime_bold = ProseEngine::from_markdown("");
+    assert!(ime_bold.insert_text("**"));
+    assert!(ime_bold.insert_text("你好**"));
+    assert_eq!(ime_bold.to_markdown().trim(), "**你好**");
+
+    let mut ime_italic = ProseEngine::from_markdown("");
+    assert!(ime_italic.insert_text("*"));
+    assert!(ime_italic.insert_text("你好*"));
+    assert_eq!(ime_italic.to_markdown().trim(), "*你好*");
+
+    let mut ime_code = ProseEngine::from_markdown("");
+    assert!(ime_code.insert_text("`"));
+    assert!(ime_code.insert_text("代码`"));
+    assert_eq!(ime_code.to_markdown().trim(), "`代码`");
+
+    // Negative checks: arithmetic and snake_case identifiers stay plain text
+    let math_plain = type_chars("2 * 3 * 4");
+    assert_eq!(math_plain.doc().text_content(), "2 * 3 * 4");
+    let snake_plain = type_chars("foo_bar_baz");
+    assert_eq!(snake_plain.doc().text_content(), "foo_bar_baz");
+
+    // Inline links (with auto_pairs=true) + URI safety check
+    let mut link = type_chars("[MarkType](https://marktype.dev)");
+    assert_eq!(link.doc().text_content(), "MarkType");
+    assert_eq!(
+        link.to_markdown().trim(),
+        "[MarkType](https://marktype.dev)"
+    );
+
+    let mut link_title = type_chars("[Guide](https://marktype.dev \"Docs\")");
+    assert_eq!(link_title.doc().text_content(), "Guide");
+    assert!(
+        link_title
+            .to_markdown()
+            .contains("[Guide](https://marktype.dev \"Docs\")"),
+        "got {:?}",
+        link_title.to_markdown()
+    );
+
+    let bad_link = type_chars("[bad](javascript:alert(1))");
+    assert_eq!(bad_link.doc().text_content(), "[bad](javascript:alert(1))");
+    assert!(
+        bad_link
+            .doc()
+            .child(0)
+            .content()
+            .iter()
+            .all(|n| !n.marks().iter().any(|m| m.ty().name() == "link"))
+    );
+
+    // Inline images with width suffix and empty alt (with auto_pairs=true, zero stray ')')
+    let mut img = type_chars("![河谷|640](river.jpg)");
+    let img_node = img.doc().child(0).child(0);
+    assert_eq!(img_node.ty().name(), "image");
+    assert_eq!(
+        img_node.attrs().get("alt").and_then(Value::as_str),
+        Some("河谷")
+    );
+    assert_eq!(
+        img_node.attrs().get("width").and_then(Value::as_u64),
+        Some(640)
+    );
+    assert!(
+        !img.to_markdown().contains("))"),
+        "unexpected trailing paren? {}",
+        img.to_markdown()
+    );
+
+    let empty_img = type_chars("![](a.png)");
+    assert_eq!(empty_img.doc().child(0).child(0).ty().name(), "image");
+    assert_eq!(empty_img.doc().child(0).child_count(), 1);
+
+    // Task lists typed via "- [ ] ", "- [x] ", "- [X] " (with auto_pairs=true)
+    for (typed, expected_prefix) in [
+        ("- [ ] 待办", "- [ ] 待办"),
+        ("- [x] 完成", "- [x] 完成"),
+        ("- [X] 大写", "- [x] 大写"),
+    ] {
+        let mut task = type_chars(typed);
+        assert_eq!(
+            task.doc().child(0).ty().name(),
+            "taskList",
+            "typed={typed:?}"
+        );
+        assert_eq!(
+            task.doc().child(0).child(0).ty().name(),
+            "taskItem",
+            "typed={typed:?}"
+        );
+        let md = task.to_markdown();
+        assert!(
+            md.trim_start().starts_with(expected_prefix),
+            "typed={typed:?} got={md:?}"
+        );
+        assert!(!md.contains("\\["), "typed={typed:?} escaped: {md:?}");
+    }
+
+    // Fenced code blocks with symbols, digits, and uppercase
+    for (fence, expected_lang) in [
+        ("```c++ ", "c++"),
+        ("```python3 ", "python3"),
+        ("```Rust ", "Rust"),
+    ] {
+        let eng = type_chars(fence);
+        let block = eng.doc().child(0);
+        assert_eq!(block.ty().name(), "codeBlock", "fence={fence:?}");
+        assert_eq!(
+            block.attrs().get("language").and_then(Value::as_str),
+            Some(expected_lang),
+            "fence={fence:?}"
+        );
+    }
+
+    // Inline math & display math block (plus currency negative check)
+    let mut inline_math = type_chars("$E=mc^2$");
+    let md = inline_math.to_markdown();
+    assert_eq!(md.trim(), "$E=mc^2$");
+    assert!(!md.contains("\\$"), "unexpected escape in {md:?}");
+
+    let mut display_math = type_chars("$$");
+    assert!(display_math.handle_key("Enter"));
+    assert_eq!(display_math.doc().child(0).ty().name(), "codeBlock");
+    assert_eq!(
+        display_math
+            .doc()
+            .child(0)
+            .attrs()
+            .get("raw")
+            .and_then(Value::as_str),
+        Some("math")
+    );
+
+    let price = type_chars("$10 and $20");
+    assert_eq!(price.doc().text_content(), "$10 and $20");
+}
+
+#[test]
+fn inline_markdown_converts_on_cursor_exit_prepaired_delimiters_and_ime() {
+    let type_chars = |eng: &mut ProseEngine, s: &str| {
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            assert!(eng.insert_text(ch.encode_utf8(&mut buf)));
+        }
+    };
+
+    // 1. Exact user screenshot flow:
+    //    `点： ` + `` ` `` (auto-paired) + `dad` + `→` + ` asd ` + `****` + `←←` + `dsf` + `→→`
+    let mut eng = ProseEngine::from_markdown("");
+    type_chars(&mut eng, "点： ");
+    type_chars(&mut eng, "`dad");
+    assert!(eng.move_horizontal(true, false)); // step past auto-paired '`'
+    let after_code = eng.to_markdown();
+    assert_eq!(
+        after_code, "点： `dad`\n",
+        "auto-paired code must convert on Right arrow without escaping: {after_code:?}"
+    );
+    assert!(
+        eng.doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "code")),
+        "expected inline code mark after exiting backtick pair"
+    );
+
+    type_chars(&mut eng, " asd ****");
+    assert!(eng.move_horizontal(false, false));
+    assert!(eng.move_horizontal(false, false));
+    type_chars(&mut eng, "dsf");
+    // Caret is strictly inside `**dsf|**`: must stay unconverted until cursor exits.
+    assert!(
+        !eng.doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "bold")),
+        "must not prematurely convert while caret is strictly inside **dsf|**"
+    );
+    assert!(eng.move_horizontal(true, false)); // still inside `**dsf*|`
+    assert!(eng.move_horizontal(true, false)); // exits at `**dsf**|`
+    let final_md = eng.to_markdown();
+    assert_eq!(final_md, "点： `dad` asd **dsf**\n");
+    assert!(!final_md.contains('\\'));
+    assert!(
+        eng.doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "bold")),
+        "expected bold mark after exiting **dsf**"
+    );
+
+    // 2. Pre-paired delimiters exited by re-typing closing `**`
+    let mut retype = ProseEngine::from_markdown("");
+    type_chars(&mut retype, "****");
+    assert!(retype.move_horizontal(false, false));
+    assert!(retype.move_horizontal(false, false));
+    type_chars(&mut retype, "dsf**");
+    assert_eq!(retype.to_markdown(), "**dsf**\n");
+    assert!(
+        retype
+            .doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "bold"))
+    );
+
+    // 3. Auto-paired link & image exited via Right arrow
+    let mut link_eng = ProseEngine::from_markdown("");
+    type_chars(&mut link_eng, "[Rust](https://rust-lang.org");
+    assert!(link_eng.move_horizontal(true, false));
+    assert_eq!(link_eng.to_markdown(), "[Rust](https://rust-lang.org)\n");
+    assert!(
+        link_eng
+            .doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "link"))
+    );
+
+    let mut img_eng = ProseEngine::from_markdown("");
+    type_chars(&mut img_eng, "![cap|320](a.png");
+    assert!(img_eng.move_horizontal(true, false));
+    let img_node = img_eng.doc().child(0).child(0);
+    assert_eq!(img_node.ty().name(), "image");
+    assert_eq!(
+        img_node.attrs().get("width").and_then(Value::as_u64),
+        Some(320)
+    );
+    assert_eq!(
+        img_node.attrs().get("alt").and_then(Value::as_str),
+        Some("cap")
+    );
+
+    // 4. IME commit_preedit inside auto-paired `` `|` `` (no stray trailing backtick)
+    let mut ime_pair = ProseEngine::from_markdown("");
+    assert!(ime_pair.insert_text("`"));
+    ime_pair.set_preedit("dad");
+    assert!(ime_pair.commit_preedit("dad`"));
+    let ime_md = ime_pair.to_markdown();
+    assert_eq!(ime_md, "`dad`\n");
+    assert!(!ime_md.contains('\\'));
+
+    // 5. IME multi-char commit with trailing punctuation converts both spans immediately
+    let mut ime_multi = ProseEngine::from_markdown("");
+    assert!(ime_multi.commit_preedit("`dad` 和 **重点**。"));
+    let multi_md = ime_multi.to_markdown();
+    assert_eq!(multi_md, "`dad` 和 **重点**。\n");
+    assert!(!multi_md.contains('\\'));
+    let para_children: Vec<_> = ime_multi.doc().child(0).content().iter().collect();
+    assert!(
+        para_children
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "code"))
+    );
+    assert!(
+        para_children
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "bold"))
+    );
+
+    // 6. Exit via move_line_edge, word_move, Enter, and cross-block click
+    let mut edge_eng = ProseEngine::from_markdown("");
+    type_chars(&mut edge_eng, "`code");
+    assert!(edge_eng.move_line_edge(true, false));
+    assert_eq!(edge_eng.to_markdown(), "`code`\n");
+
+    let mut word_eng = ProseEngine::from_markdown("");
+    type_chars(&mut word_eng, "`word");
+    assert!(word_eng.word_move(true, false));
+    assert_eq!(word_eng.to_markdown(), "`word`\n");
+
+    let mut enter_eng = ProseEngine::from_markdown("");
+    type_chars(&mut enter_eng, "****");
+    assert!(enter_eng.move_horizontal(false, false));
+    assert!(enter_eng.move_horizontal(false, false));
+    type_chars(&mut enter_eng, "bold");
+    assert!(enter_eng.move_horizontal(true, false)); // at `**bold*|` -> still inside
+    // Press Enter while caret is at `**bold*|` -> still inside, move to end first
+    assert!(enter_eng.move_line_edge(true, false));
+    assert_eq!(enter_eng.to_markdown(), "**bold**\n");
+
+    let mut enter_exit = ProseEngine::from_markdown("");
+    type_chars(&mut enter_exit, "****");
+    assert!(enter_exit.move_horizontal(false, false));
+    assert!(enter_exit.move_horizontal(false, false));
+    type_chars(&mut enter_exit, "line");
+    let prev = enter_exit.selection().head();
+    assert!(enter_exit.move_line_edge(true, false));
+    assert!(enter_exit.handle_key("Enter"));
+    let _ = prev;
+    assert_eq!(enter_exit.doc().child(0).text_content(), "line");
+    assert!(
+        enter_exit
+            .doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "bold"))
+    );
+
+    // Cross-block exit: click from block 0 (`**hi|**`) into block 1
+    let mut cross = ProseEngine::from_markdown("seed\n\nsecond");
+    assert!(cross.set_text_selection(1, 5));
+    assert!(cross.delete_selection());
+    type_chars(&mut cross, "****");
+    assert!(cross.move_horizontal(false, false));
+    assert!(cross.move_horizontal(false, false));
+    type_chars(&mut cross, "hi");
+    let prev_head = cross.selection().head();
+    let other_block_pos = cross.doc().content().size().saturating_sub(1);
+    assert!(cross.set_text_selection(other_block_pos, other_block_pos));
+    assert!(cross.commit_inline_markdown_at(prev_head, Some(other_block_pos)));
+    assert_eq!(cross.doc().child(0).text_content(), "hi");
+    assert!(
+        cross
+            .doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "bold"))
+    );
+
+    // 7. Undo safety: undoing cursor-exit conversion MUST NOT re-convert on navigation/space
+    let mut undo_eng = ProseEngine::from_markdown("");
+    type_chars(&mut undo_eng, "`dad");
+    assert!(undo_eng.move_horizontal(true, false));
+    assert_eq!(undo_eng.to_markdown(), "`dad`\n");
+    assert!(undo_eng.undo());
+    assert_eq!(undo_eng.doc().text_content(), "`dad`");
+    assert!(undo_eng.move_horizontal(true, false));
+    assert!(undo_eng.insert_text(" "));
+    assert!(
+        !undo_eng
+            .doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "code")),
+        "undone literal backticks must NOT re-convert after cursor movement"
+    );
+
+    // 8. Loaded document with escaped literal syntax stays literal on navigation/edits/Enter
+    let mut loaded = ProseEngine::from_markdown(r"Keep \*foo\* literal");
+    let end = loaded.doc().content().size().saturating_sub(1);
+    assert!(loaded.set_text_selection(1, 1));
+    assert!(loaded.move_horizontal(true, false));
+    assert!(loaded.set_text_selection(end, end));
+    type_chars(&mut loaded, " today");
+    assert!(loaded.handle_key("Enter"));
+    assert_eq!(
+        loaded.doc().child(0).text_content(),
+        "Keep *foo* literal today"
+    );
+    assert!(
+        !loaded
+            .doc()
+            .child(0)
+            .content()
+            .iter()
+            .any(|n| n.marks().iter().any(|m| m.ty().name() == "italic")),
+        "loaded literal escaped syntax must stay plain text"
+    );
+
+    // 9. Math, identifiers, equality, and code blocks stay plain text
+    for literal in ["2 * 3 * 4", "foo_bar_baz", "a == b == c"] {
+        let mut plain = ProseEngine::from_markdown("");
+        type_chars(&mut plain, literal);
+        assert!(plain.move_line_edge(false, false));
+        assert!(plain.move_line_edge(true, false));
+        assert!(plain.handle_key("Enter"));
+        assert_eq!(
+            plain.doc().child(0).text_content(),
+            literal,
+            "literal={literal:?}"
+        );
+        assert!(
+            plain
+                .doc()
+                .child(0)
+                .content()
+                .iter()
+                .all(|n| n.marks().is_empty()),
+            "unexpected mark in {literal:?}"
+        );
+    }
+
+    let mut code_blk = ProseEngine::from_markdown("```rs\nlet x = **a**;\n```\n");
+    assert!(code_blk.set_text_selection(1, 1));
+    type_chars(&mut code_blk, " ");
+    assert!(code_blk.move_line_edge(true, false));
+    assert!(code_blk.doc().child(0).text_content().contains("**a**"));
+}

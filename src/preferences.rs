@@ -86,6 +86,7 @@ pub struct WorkspaceSession {
     pub path: PathBuf,
     pub open_tabs: Vec<PathBuf>,
     pub active_file: Option<PathBuf>,
+    pub pinned_files: Vec<PathBuf>,
 }
 
 impl WorkspaceSession {
@@ -459,6 +460,7 @@ impl Preferences {
                 path: normalized,
                 open_tabs: Vec::new(),
                 active_file: None,
+                pinned_files: Vec::new(),
             },
         );
         self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
@@ -486,10 +488,17 @@ impl Preferences {
             }
         }
         let norm_active = active_file.map(|p| normalize_workspace_path(&p));
+        let existing_pinned = self
+            .recent_workspaces
+            .iter()
+            .find(|ws| same_workspace_path(&ws.path, &normalized_dir))
+            .map(|ws| ws.pinned_files.clone())
+            .unwrap_or_default();
         let mut new_entry = WorkspaceSession {
             path: normalized_dir.clone(),
             open_tabs: deduped_tabs,
             active_file: norm_active,
+            pinned_files: existing_pinned,
         };
         new_entry.limit_tabs();
         if let Some(pos) = self
@@ -507,6 +516,72 @@ impl Preferences {
         self.recent_workspaces.insert(0, new_entry);
         self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
         true
+    }
+
+    pub fn workspace_pinned_files(&self, dir: &Path) -> &[PathBuf] {
+        self.workspace_session(dir)
+            .map_or(&[], |ws| ws.pinned_files.as_slice())
+    }
+
+    pub fn toggle_workspace_pinned_file(&mut self, dir: &Path, file: &Path) -> bool {
+        self.record_workspace(dir);
+        let norm_file = normalize_workspace_path(file);
+        let Some(ws) = self
+            .recent_workspaces
+            .iter_mut()
+            .find(|ws| same_workspace_path(&ws.path, dir))
+        else {
+            return false;
+        };
+        if let Some(pos) = ws
+            .pinned_files
+            .iter()
+            .position(|p| same_workspace_path(p, &norm_file))
+        {
+            ws.pinned_files.remove(pos);
+            false
+        } else {
+            ws.pinned_files.push(norm_file);
+            true
+        }
+    }
+
+    pub fn remove_workspace_pinned_file(&mut self, file: &Path) -> bool {
+        let mut changed = false;
+        for ws in &mut self.recent_workspaces {
+            let before = ws.pinned_files.len();
+            ws.pinned_files.retain(|p| !same_workspace_path(p, file));
+            changed |= ws.pinned_files.len() != before;
+        }
+        changed
+    }
+
+    pub fn rename_workspace_pinned_file(&mut self, old: &Path, new: &Path) -> bool {
+        let norm_new = normalize_workspace_path(new);
+        let mut changed = false;
+        for ws in &mut self.recent_workspaces {
+            let mut had_old = false;
+            for p in &mut ws.pinned_files {
+                if same_workspace_path(p, old) {
+                    *p = norm_new.clone();
+                    had_old = true;
+                }
+            }
+            if had_old {
+                let mut deduped: Vec<PathBuf> = Vec::with_capacity(ws.pinned_files.len());
+                for p in ws.pinned_files.drain(..) {
+                    if !deduped
+                        .iter()
+                        .any(|existing| same_workspace_path(existing, &p))
+                    {
+                        deduped.push(p);
+                    }
+                }
+                ws.pinned_files = deduped;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn remove_workspace(&mut self, dir: &Path) -> bool {
@@ -1394,5 +1469,46 @@ mod tests {
         let json = serde_json::to_string(&enabled).unwrap();
         let decoded: Preferences = serde_json::from_str(&json).unwrap();
         assert!(decoded.auto_save);
+    }
+
+    #[test]
+    fn workspace_pinned_files_toggle_preserve_rename_and_remove() {
+        let mut prefs = Preferences::default();
+        let root = Path::new("D:/notes");
+        let a = Path::new("D:/notes/a.md");
+        let b = Path::new("D:/notes/sub/b.md");
+        let c = Path::new("D:/notes/c.md");
+
+        assert!(prefs.toggle_workspace_pinned_file(root, b));
+        assert!(prefs.toggle_workspace_pinned_file(root, a));
+        assert_eq!(prefs.workspace_pinned_files(root).len(), 2);
+
+        // Saving open tabs must preserve pinned_files.
+        prefs.save_workspace_tabs(root, vec![a.to_path_buf()], Some(a.to_path_buf()));
+        assert_eq!(prefs.workspace_pinned_files(root).len(), 2);
+
+        // Renaming b -> c updates pin entry without duplicates.
+        assert!(prefs.rename_workspace_pinned_file(b, c));
+        assert!(
+            prefs
+                .workspace_pinned_files(root)
+                .iter()
+                .any(|p| same_workspace_path(p, c))
+        );
+        assert!(
+            !prefs
+                .workspace_pinned_files(root)
+                .iter()
+                .any(|p| same_workspace_path(p, b))
+        );
+
+        // Toggling off and removing both work cleanly.
+        assert!(!prefs.toggle_workspace_pinned_file(root, a));
+        assert!(prefs.remove_workspace_pinned_file(c));
+        assert!(prefs.workspace_pinned_files(root).is_empty());
+
+        // Legacy workspace session JSON without pinned_files deserializes cleanly.
+        let legacy: WorkspaceSession = serde_json::from_str(r#"{"path":"D:/notes"}"#).unwrap();
+        assert!(legacy.pinned_files.is_empty());
     }
 }

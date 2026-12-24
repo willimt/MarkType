@@ -119,14 +119,33 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Verification gate failed (exit $LASTEXITCODE)." }
     }
 
+    $buildJobsArgs = @()
+    $lowVm = $false
+    try {
+        $freeVmKb = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreeVirtualMemory
+        if ($freeVmKb -and $freeVmKb -lt 6291456) {
+            $lowVm = $true
+            $freeVmGb = [Math]::Round($freeVmKb / 1MB, 2)
+            Write-Host "==> Low free virtual memory (${freeVmGb} GB < 6 GB); limiting cargo to -j 1." -ForegroundColor Yellow
+            $buildJobsArgs = @("-j", "1")
+        }
+    } catch {
+        # Non-fatal: fall back to Cargo's default parallelism.
+    }
+
     Write-Host "==> Building marktype ($Profile)..."
     if ($Profile -eq "release") {
-        cargo build --locked --release --bin marktype
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed (exit $LASTEXITCODE)." }
+        cargo build --locked --release --bin marktype @buildJobsArgs
+        if ($LASTEXITCODE -ne 0) {
+            if ($lowVm) {
+                throw "cargo build --release failed (exit $LASTEXITCODE). Low free virtual memory detected: try '.\build.bat -Profile debug' for a local build without LTO, or free commit memory / increase the Windows pagefile before retrying release."
+            }
+            throw "cargo build --release failed (exit $LASTEXITCODE)."
+        }
         $srcExe = Join-Path $Root "target\release\marktype.exe"
         $outExeName = "marktype.exe"
     } else {
-        cargo build --locked --bin marktype
+        cargo build --locked --bin marktype @buildJobsArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build (debug) failed (exit $LASTEXITCODE)." }
         $srcExe = Join-Path $Root "target\debug\marktype.exe"
         $outExeName = "marktype-debug.exe"

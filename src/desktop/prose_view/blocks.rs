@@ -13,7 +13,7 @@ use super::preview::compute_table_col_shares;
 use super::text_element::TextBlockElement;
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
-use crate::desktop::theme::{RADIUS_LG, RADIUS_SM};
+use crate::desktop::theme::{Palette, RADIUS_LG, RADIUS_SM};
 use crate::desktop::ui::ui_icon;
 use crate::desktop::writer::{Changed, Writer};
 use crate::rich_editor::model::Node;
@@ -102,6 +102,11 @@ pub(super) fn render_block_node(
                 trim_leading_spans(&mut text, &mut runs_spec, bctx.hide_prefix_bytes);
                 content_start += bctx.hide_prefix_bytes;
             }
+            if bctx.task_done {
+                for sp in &mut runs_spec {
+                    sp.strike = true;
+                }
+            }
             let placeholder = if text.is_empty() {
                 Some(SharedString::from(match level {
                     1 => crate::desktop::editor_i18n::current().ph_heading_1,
@@ -165,6 +170,11 @@ pub(super) fn render_block_node(
                 trim_leading_spans(&mut text, &mut runs_spec, bctx.hide_prefix_bytes);
                 content_start += bctx.hide_prefix_bytes;
             }
+            if bctx.task_done {
+                for sp in &mut runs_spec {
+                    sp.strike = true;
+                }
+            }
             let placeholder = if bctx.show_empty_placeholder && text.is_empty() {
                 Some(SharedString::from(
                     crate::desktop::editor_i18n::current().ph_prose_empty,
@@ -195,8 +205,8 @@ pub(super) fn render_block_node(
             }
             let text_color: Hsla = if bctx.task_done {
                 Hsla {
-                    a: 0.78,
-                    ..rgb(p.prose_ink()).into()
+                    a: if p.dark { 0.84 } else { 0.92 },
+                    ..rgb(p.muted).into()
                 }
             } else if bctx.in_quote {
                 Hsla {
@@ -523,8 +533,12 @@ pub(super) fn render_block_node(
                 for j in 0..item.child_count() {
                     let sub = item.child(j).clone();
                     let ssz = sub.node_size();
+                    let sub_ctx = BlockCtx {
+                        task_done: checked && sub.ty().name() == "paragraph",
+                        ..child_ctx
+                    };
                     item_body = item_body.child(render_block_node(
-                        writer, &sub, ipos, child_ctx, code_idx, task_idx, table_idx, cx,
+                        writer, &sub, ipos, sub_ctx, code_idx, task_idx, table_idx, cx,
                     ));
                     ipos += ssz;
                 }
@@ -558,23 +572,26 @@ pub(super) fn render_block_node(
                                         })
                                         .child(
                                             div()
-                                                .size(px(15.))
+                                                .size(px(16.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .border_1()
-                                                .border_color(rgb(if checked {
-                                                    p.accent
+                                                .border_color(if checked {
+                                                    rgb(p.accent).into()
                                                 } else {
-                                                    p.muted
-                                                }))
+                                                    Palette::hsla_alpha(
+                                                        p.muted,
+                                                        if p.dark { 0.65 } else { 0.55 },
+                                                    )
+                                                })
                                                 .when(checked, |d| {
                                                     d.bg(rgb(p.accent))
                                                         .text_color(rgb(p.on_accent()))
                                                 })
-                                                .rounded(px(4.))
+                                                .rounded(px(4.5))
                                                 .when(checked, |d| {
-                                                    d.child(icon("check").with_size(px(11.)))
+                                                    d.child(icon("check").with_size(px(12.)))
                                                 }),
                                         )
                                         .on_click(cx.listener(move |s, _, w, c| {

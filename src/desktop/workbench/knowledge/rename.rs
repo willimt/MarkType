@@ -693,6 +693,8 @@ impl Workbench {
                 }
             }
         }
+        self.prefs
+            .rename_workspace_pinned_file(&plan.old, &plan.new);
         self.recent_paths
             .retain(|p| links::key(p) != old_key && links::key(p) != links::key(&plan.new));
         self.insert_recent(&plan.new, cx);

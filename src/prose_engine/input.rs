@@ -4,16 +4,28 @@ use super::ProseEngine;
 use super::selection::{pm_offset_to_text_byte, text_byte_to_pm_offset};
 use crate::mv_core::editing::{PairAction, pair_action};
 use crate::rich_editor::{
-    model::{Fragment, Node},
+    extensions::link::is_allowed_uri,
+    model::{Attrs, Fragment, Mark, Node, utf16_len},
     state::{KeyEvent, Selection, TextSelection, Transaction, TransactionOrigin},
     tables::CellSelection,
 };
 use serde_json::Value;
+use std::sync::LazyLock;
 
 impl ProseEngine {
     /// Dispatch a ProseMirror key event (e.g. `KeyEvent::new("Enter")`, `Shift+Tab`, etc.).
     pub fn handle_key_event(&mut self, event: &KeyEvent) -> bool {
         self.cancel_preedit();
+        if event.key == "Enter"
+            && !event.ctrl
+            && !event.alt
+            && !event.meta
+            && !event.mod_key
+            && self.state.selection().empty()
+        {
+            let head = self.state.selection().head();
+            self.commit_inline_markdown_at(head, Some(head));
+        }
         if event.key == "Enter"
             && !event.shift
             && !event.ctrl
@@ -157,20 +169,28 @@ impl ProseEngine {
             }
         }
 
-        let mut skip_backtick = false;
+        let mut skip_closer = false;
+        let mut consume_trailing_closer = false;
+        let after_text = if sel.empty() && !self.in_code_block() {
+            sel.resolved_from()
+                .node_after()
+                .and_then(|n| n.text().map(str::to_owned))
+        } else {
+            None
+        };
         if auto_pairs {
             let action = pair_action(text, !sel.empty(), || {
                 let pos = sel.resolved_from();
                 let before = pos
                     .node_before()
                     .and_then(|n| n.text()?.chars().next_back());
-                let after = pos.node_after().and_then(|n| n.text()?.chars().next());
+                let after = after_text.as_deref().and_then(|s| s.chars().next());
                 (before, after)
             });
             match action {
-                // Give the inline-code input rule a chance to consume both
-                // delimiters before simply moving past the existing one.
-                Some(PairAction::Skip) if text == "`" => skip_backtick = true,
+                // Give inline-code, link, image, and task-list input rules a chance
+                // to consume both delimiters before simply moving past the closer.
+                Some(PairAction::Skip) if matches!(text, "`" | ")" | "]") => skip_closer = true,
                 Some(PairAction::Skip) => return self.set_text_selection(from + 1, from + 1),
                 Some(PairAction::Wrap(close)) => {
                     // Do not replace a structural selection (e.g. a table)
@@ -199,17 +219,33 @@ impl ProseEngine {
                         return false;
                     }
                     tr.set_selection(TextSelection::create(tr.doc(), anchor + 1, Some(head + 1)));
-                    return self.apply(tr);
+                    let applied = self.apply(tr);
+                    if applied {
+                        self.record_pending_inline_md(from, to + 2);
+                    }
+                    return applied;
                 }
                 None => {}
             }
         }
+        // Also let IME commits (`auto_pairs == false`) and pre-paired symmetric
+        // delimiters (`**dsf|**` + `*` + `*`) consume a matching closer immediately
+        // after the caret when an InputRule matches.
+        if !skip_closer
+            && sel.empty()
+            && !self.in_code_block()
+            && let Some(last) = text.chars().last()
+            && matches!(last, '`' | ')' | ']' | '*' | '_' | '~' | '=' | '$')
+            && after_text.as_deref().is_some_and(|s| s.starts_with(last))
+        {
+            consume_trailing_closer = true;
+        }
 
         // Let plugins' InputRules intercept first!
-        let to = to + usize::from(skip_backtick);
+        let rule_to = to + usize::from(skip_closer || consume_trailing_closer);
         for plugin in self.state.plugins() {
             let mut produced: Vec<Transaction> = Vec::new();
-            let handled = plugin.handle_text_input(&self.state, from, to, text, &mut |tr| {
+            let handled = plugin.handle_text_input(&self.state, from, rule_to, text, &mut |tr| {
                 produced.push(tr);
             });
             if !produced.is_empty() {
@@ -224,8 +260,57 @@ impl ProseEngine {
             }
         }
 
-        if skip_backtick {
-            return self.set_text_selection(to, to);
+        if skip_closer {
+            let moved = self.set_text_selection(rule_to, rule_to);
+            self.commit_inline_markdown_at(from, Some(rule_to));
+            return moved;
+        }
+        // When typing the first char of a symmetric double closer right before
+        // pre-paired delimiters (e.g. `**dsf|**` + `*`), step over the first
+        // closer so the second char triggers `consume_trailing_closer` + InputRule.
+        if from == to
+            && !self.in_code_block()
+            && text.len() == 1
+            && let Some(ch) = text.chars().next()
+            && matches!(ch, '*' | '_' | '~' | '=')
+            && let Some(after) = after_text.as_deref()
+            && let double = [ch, ch].into_iter().collect::<String>()
+            && after.starts_with(&double)
+            && let Ok(rp) = self.state.doc().resolve(from)
+            && rp.parent().is_textblock()
+            && !rp.parent().ty().spec().code
+            && rp
+                .parent()
+                .content()
+                .text_between(0, rp.parent_offset, None, Some("\u{fffc}"))
+                .contains(&double)
+        {
+            return self.set_text_selection(from + 1, from + 1);
+        }
+        // Multi-character commits (e.g. IME committing "## 标题" or " 标题"
+        // right after "#") may contain a block shortcut followed by text.
+        // Split at the whitespace ending the shortcut so InputRules fire.
+        if !self.in_code_block()
+            && from == to
+            && text.chars().count() > 1
+            && !text.contains('\n')
+            && let Ok(rp) = self.state.doc().resolve(from)
+            && rp.parent().is_textblock()
+            && !rp.parent().ty().spec().code
+        {
+            let before =
+                rp.parent()
+                    .content()
+                    .text_between(0, rp.parent_offset, None, Some("\u{fffc}"));
+            let combined = format!("{before}{text}");
+            if let Some(split_end) = block_prefix_split_offset(&before, &combined) {
+                let (head, tail) = text.split_at(split_end);
+                self.insert_text_with_pairs(head, false);
+                if !tail.is_empty() {
+                    self.insert_text_with_pairs(tail, false);
+                }
+                return true;
+            }
         }
         if self.is_cross_cell_text_selection() {
             return self.delete_cross_cell_text_selection(Some(text));
@@ -234,7 +319,13 @@ impl ProseEngine {
         let mut tr = self.state.tr();
         tr.set_origin(TransactionOrigin::Input);
         tr.insert_text(text, None, None);
-        self.apply(tr)
+        let applied = self.apply(tr);
+        if applied && !self.in_code_block() {
+            let after_head = self.state.selection().head();
+            self.record_pending_inline_md(from.min(after_head), after_head);
+            self.commit_inline_markdown_at(after_head, Some(after_head));
+        }
+        applied
     }
     /// Delete the current selection (for cut).
     pub fn delete_selection(&mut self) -> bool {
@@ -697,5 +788,638 @@ impl ProseEngine {
             tr.set_selection(Selection::near(&r, -1));
         }
         self.apply(tr)
+    }
+}
+
+fn block_prefix_split_offset(before: &str, combined: &str) -> Option<usize> {
+    static BLOCK_PREFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = BLOCK_PREFIX_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"^(?:#{1,6}\s|>\s|[-+*]\s|\d+\.\s|\[(?:[ xX])?\]\s|```[A-Za-z0-9_+#.-]*\s|~~~[A-Za-z0-9_+#.-]*\s|\$\$\s)",
+        )
+        .expect("valid block prefix regex")
+    });
+    let m = re.find(combined)?;
+    let split = m.end();
+    if split > before.len() && split < combined.len() {
+        Some(split - before.len())
+    } else {
+        None
+    }
+}
+
+enum InlineMdKind {
+    Code,
+    Math(String),
+    Image {
+        src: String,
+        alt: String,
+        width: Option<u32>,
+        title: Option<String>,
+    },
+    Link {
+        label: String,
+        href: String,
+        title: Option<String>,
+    },
+    BoldItalic,
+    Bold,
+    Italic,
+    Strike,
+    Highlight,
+}
+
+struct InlineMdCandidate {
+    priority: u8,
+    m_start: usize,
+    m_end: usize,
+    in_start: usize,
+    in_end: usize,
+    kind: InlineMdKind,
+}
+
+struct InlineMdSpan {
+    from: usize,
+    to: usize,
+    inner_from: usize,
+    inner_to: usize,
+    kind: InlineMdKind,
+}
+
+fn prev_char(s: &str, byte_idx: usize) -> Option<char> {
+    s[..byte_idx].chars().next_back()
+}
+
+fn next_char(s: &str, byte_idx: usize) -> Option<char> {
+    s[byte_idx..].chars().next()
+}
+
+fn is_ascii_alnum(ch: Option<char>) -> bool {
+    ch.is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+fn scan_inline_md_run(run_doc_start: usize, text: &str) -> Vec<InlineMdSpan> {
+    static CODE_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"`([^`\n]+)`").expect("valid code regex"));
+    static MATH_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\$([^$\n]+)\$").expect("valid math regex"));
+    static IMAGE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"!\[([^\]\n]*)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)"#)
+            .expect("valid image regex")
+    });
+    static LINK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"\[([^\]\n]+)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)"#)
+            .expect("valid link regex")
+    });
+    static BOLD_ITALIC_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\*\*\*([^*\s](?:[^*]*[^*\s])?)\*\*\*").expect("valid bold italic regex")
+    });
+    static BOLD_STAR_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\*\*([^*\s](?:[^*]*[^*\s])?)\*\*").expect("valid bold star regex")
+    });
+    static BOLD_UNDER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"__([^_\s](?:[^_]*[^_\s])?)__").expect("valid bold under regex")
+    });
+    static ITALIC_STAR_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\*([^*\s](?:[^*]*[^*\s])?)\*").expect("valid italic star regex")
+    });
+    static ITALIC_UNDER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"_([^_\s](?:[^_]*[^_\s])?)_").expect("valid italic under regex")
+    });
+    static STRIKE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"~~([^~\s](?:[^~]*[^~\s])?)~~").expect("valid strike regex")
+    });
+    static HIGHLIGHT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"==([^=\s](?:[^=]*[^=\s])?)==").expect("valid highlight regex")
+    });
+
+    let mut candidates = Vec::new();
+
+    for cap in CODE_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('`' | '\\'))
+            || matches!(next_char(text, m.end()), Some('`'))
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 1,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Code,
+        });
+    }
+
+    for cap in MATH_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        let s = inner.as_str();
+        if s.is_empty()
+            || s.starts_with(char::is_whitespace)
+            || s.ends_with(char::is_whitespace)
+            || matches!(prev_char(text, m.start()), Some('$' | '\\'))
+            || matches!(next_char(text, m.end()), Some('$'))
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 2,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Math(s.to_owned()),
+        });
+    }
+
+    for cap in IMAGE_RE.captures_iter(text) {
+        let (Some(m), Some(src_m)) = (cap.get(0), cap.get(2)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('\\')) {
+            continue;
+        }
+        let src = src_m.as_str();
+        if !is_allowed_uri(src, &[]) {
+            continue;
+        }
+        let raw_alt = cap.get(1).map_or("", |g| g.as_str());
+        let (alt, width) = crate::image_size::split_alt_size(raw_alt);
+        let title = cap.get(3).map(|g| g.as_str().to_owned());
+        candidates.push(InlineMdCandidate {
+            priority: 3,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: m.start(),
+            in_end: m.end(),
+            kind: InlineMdKind::Image {
+                src: src.to_owned(),
+                alt: alt.to_owned(),
+                width,
+                title,
+            },
+        });
+    }
+
+    for cap in LINK_RE.captures_iter(text) {
+        let (Some(m), Some(label_m), Some(href_m)) = (cap.get(0), cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('!' | '\\')) {
+            continue;
+        }
+        let href = href_m.as_str();
+        if !is_allowed_uri(href, &[]) {
+            continue;
+        }
+        let title = cap.get(3).map(|g| g.as_str().to_owned());
+        candidates.push(InlineMdCandidate {
+            priority: 4,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: label_m.start(),
+            in_end: label_m.end(),
+            kind: InlineMdKind::Link {
+                label: label_m.as_str().to_owned(),
+                href: href.to_owned(),
+                title,
+            },
+        });
+    }
+
+    for cap in BOLD_ITALIC_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('*' | '\\'))
+            || matches!(next_char(text, m.end()), Some('*'))
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 5,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::BoldItalic,
+        });
+    }
+
+    for cap in BOLD_STAR_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('*' | '\\'))
+            || matches!(next_char(text, m.end()), Some('*'))
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 6,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Bold,
+        });
+    }
+
+    for cap in BOLD_UNDER_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        let prev = prev_char(text, m.start());
+        let next = next_char(text, m.end());
+        if matches!(prev, Some('_' | '\\'))
+            || is_ascii_alnum(prev)
+            || matches!(next, Some('_'))
+            || is_ascii_alnum(next)
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 6,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Bold,
+        });
+    }
+
+    for cap in ITALIC_STAR_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('*' | '\\'))
+            || matches!(next_char(text, m.end()), Some('*'))
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 7,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Italic,
+        });
+    }
+
+    for cap in ITALIC_UNDER_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        let prev = prev_char(text, m.start());
+        let next = next_char(text, m.end());
+        if matches!(prev, Some('_' | '\\'))
+            || is_ascii_alnum(prev)
+            || matches!(next, Some('_'))
+            || is_ascii_alnum(next)
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 7,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Italic,
+        });
+    }
+
+    for cap in STRIKE_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('~' | '\\'))
+            || matches!(next_char(text, m.end()), Some('~'))
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 8,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Strike,
+        });
+    }
+
+    for cap in HIGHLIGHT_RE.captures_iter(text) {
+        let (Some(m), Some(inner)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if matches!(prev_char(text, m.start()), Some('=' | '\\'))
+            || matches!(next_char(text, m.end()), Some('='))
+        {
+            continue;
+        }
+        candidates.push(InlineMdCandidate {
+            priority: 9,
+            m_start: m.start(),
+            m_end: m.end(),
+            in_start: inner.start(),
+            in_end: inner.end(),
+            kind: InlineMdKind::Highlight,
+        });
+    }
+
+    candidates.sort_by_key(|c| (c.m_start, c.priority));
+
+    let mut picked = Vec::new();
+    let mut last_end = 0usize;
+    let mut byte_cursor = 0usize;
+    let mut u16_cursor = run_doc_start;
+    for c in candidates {
+        if c.m_start < last_end {
+            continue;
+        }
+        let from = u16_cursor + utf16_len(&text[byte_cursor..c.m_start]);
+        let inner_from = from + utf16_len(&text[c.m_start..c.in_start]);
+        let inner_to = inner_from + utf16_len(&text[c.in_start..c.in_end]);
+        let to = inner_to + utf16_len(&text[c.in_end..c.m_end]);
+        byte_cursor = c.m_end;
+        u16_cursor = to;
+        last_end = c.m_end;
+        picked.push(InlineMdSpan {
+            from,
+            to,
+            inner_from,
+            inner_to,
+            kind: c.kind,
+        });
+    }
+    picked
+}
+
+fn has_excluding_mark(doc: &Node, from: usize, to: usize, marks: &[Mark]) -> bool {
+    let mut excluded = false;
+    let end = to.min(doc.content().size());
+    if from < end {
+        doc.nodes_between(from, end, &mut |node, _, _, _| {
+            if node.is_text() {
+                excluded |= node.marks().iter().any(|existing| {
+                    marks
+                        .iter()
+                        .any(|mark| existing.ty != mark.ty && existing.ty.excludes(&mark.ty))
+                });
+            }
+            true
+        });
+    }
+    excluded
+}
+
+impl ProseEngine {
+    pub(super) fn record_pending_inline_md(&mut self, from: usize, to: usize) {
+        if self.in_code_block() {
+            return;
+        }
+        let max = self.state.doc().content().size();
+        let Ok(rpos) = self.state.doc().resolve(from.min(max)) else {
+            return;
+        };
+        if !rpos.parent().is_textblock() || rpos.parent().ty().spec().code {
+            return;
+        }
+        let block_start = rpos.start(rpos.depth);
+        let (lo, hi) = (from.min(to), from.max(to));
+        if let Some((old_from, old_to)) = self.pending_inline_md
+            && self
+                .state
+                .doc()
+                .resolve(old_from.min(max))
+                .is_ok_and(|p| p.parent().is_textblock() && p.start(p.depth) == block_start)
+        {
+            self.pending_inline_md = Some((old_from.min(lo), old_to.max(hi)));
+        } else {
+            self.pending_inline_md = Some((lo, hi));
+        }
+    }
+
+    /// Convert completed inline Markdown spans touched by recent plain-text
+    /// input in the textblock containing `block_pos`. Spans strictly containing
+    /// `caret` are left raw until the cursor moves to or outside their boundary.
+    pub fn commit_inline_markdown_at(&mut self, block_pos: usize, caret: Option<usize>) -> bool {
+        let Some((edit_from, edit_to)) = self.pending_inline_md else {
+            return false;
+        };
+        let doc = self.state.doc();
+        let max = doc.content().size();
+        let Ok(rpos) = doc.resolve(block_pos.min(max)) else {
+            return false;
+        };
+        let parent = rpos.parent();
+        if !parent.is_textblock() || parent.ty().spec().code {
+            return false;
+        }
+        let block_start = rpos.start(rpos.depth);
+        let block_end = rpos.end(rpos.depth);
+        if edit_to < block_start || edit_from > block_end {
+            return false;
+        }
+
+        // Gather contiguous scannable plain-text runs, breaking at inline atoms
+        // and text runs already carrying code/raw/link marks.
+        let mut runs: Vec<(usize, String)> = Vec::new();
+        let mut pm_off = block_start;
+        for i in 0..parent.child_count() {
+            let child = parent.child(i);
+            let child_size = child.node_size();
+            let protected = child
+                .marks()
+                .iter()
+                .any(|m| matches!(m.ty().name(), "code" | "raw" | "link"));
+            if let Some(s) = child.text()
+                && !protected
+            {
+                if let Some((run_start, run_text)) = runs.last_mut()
+                    && *run_start + utf16_len(run_text) == pm_off
+                {
+                    run_text.push_str(s);
+                } else {
+                    runs.push((pm_off, s.to_owned()));
+                }
+            }
+            pm_off += child_size;
+        }
+
+        let mut ready = Vec::new();
+        let mut has_active_inside = false;
+        for (run_start, run_text) in &runs {
+            for span in scan_inline_md_run(*run_start, run_text) {
+                if !(span.from < edit_to && span.to > edit_from) {
+                    continue;
+                }
+                if caret.is_some_and(|c| span.from < c && c < span.to) {
+                    has_active_inside = true;
+                    continue;
+                }
+                ready.push(span);
+            }
+        }
+
+        if ready.is_empty() {
+            if !has_active_inside && caret.is_none_or(|c| c < block_start || c > block_end) {
+                self.pending_inline_md = None;
+            }
+            return false;
+        }
+
+        let schema = self.state.schema();
+        let parent_ty = parent.ty();
+        let mut tr = self.state.tr();
+        tr.set_origin(TransactionOrigin::Input);
+        let mut stored_to_remove = Vec::new();
+
+        for span in ready.into_iter().rev() {
+            match span.kind {
+                InlineMdKind::Code
+                | InlineMdKind::BoldItalic
+                | InlineMdKind::Bold
+                | InlineMdKind::Italic
+                | InlineMdKind::Strike
+                | InlineMdKind::Highlight => {
+                    let mark_names: &[&str] = match span.kind {
+                        InlineMdKind::Code => &["code"],
+                        InlineMdKind::BoldItalic => &["bold", "italic"],
+                        InlineMdKind::Bold => &["bold"],
+                        InlineMdKind::Italic => &["italic"],
+                        InlineMdKind::Strike => &["strike"],
+                        InlineMdKind::Highlight => &["highlight"],
+                        _ => unreachable!(),
+                    };
+                    let mut marks = Vec::with_capacity(mark_names.len());
+                    let mut allowed = true;
+                    for &name in mark_names {
+                        let Some(ty) = schema.mark_type(name) else {
+                            allowed = false;
+                            break;
+                        };
+                        if !parent_ty.allows_mark_type(&ty) {
+                            allowed = false;
+                            break;
+                        }
+                        let Ok(mark) = ty.create(None) else {
+                            allowed = false;
+                            break;
+                        };
+                        marks.push(mark);
+                    }
+                    if !allowed || has_excluding_mark(doc, span.inner_from, span.inner_to, &marks) {
+                        continue;
+                    }
+                    if tr.delete(span.inner_to, span.to).is_err() {
+                        continue;
+                    }
+                    if tr.delete(span.from, span.inner_from).is_err() {
+                        continue;
+                    }
+                    let mark_end = span.from + (span.inner_to - span.inner_from);
+                    for mark in marks {
+                        let ty = mark.ty.clone();
+                        if tr.add_mark(span.from, mark_end, mark).is_ok() {
+                            stored_to_remove.push(ty);
+                        }
+                    }
+                }
+                InlineMdKind::Link { label, href, title } => {
+                    let Some(link_ty) = schema.mark_type("link") else {
+                        continue;
+                    };
+                    if !parent_ty.allows_mark_type(&link_ty) {
+                        continue;
+                    }
+                    let mut attrs = Attrs::new();
+                    attrs.insert("href".into(), Value::String(href));
+                    attrs.insert("title".into(), title.map_or(Value::Null, Value::String));
+                    let Ok(mark) = link_ty.create(Some(attrs)) else {
+                        continue;
+                    };
+                    if has_excluding_mark(
+                        doc,
+                        span.inner_from,
+                        span.inner_to,
+                        std::slice::from_ref(&mark),
+                    ) {
+                        continue;
+                    }
+                    let mut node_marks = doc
+                        .resolve(span.inner_from.min(max))
+                        .map(|p| p.marks())
+                        .unwrap_or_default();
+                    node_marks = mark.add_to_set(&node_marks);
+                    let node = schema.text(&label, node_marks);
+                    if tr.replace_with(span.from, span.to, node.into()).is_ok() {
+                        stored_to_remove.push(link_ty);
+                    }
+                }
+                InlineMdKind::Math(inner) => {
+                    let Some(raw_ty) = schema.mark_type("raw") else {
+                        continue;
+                    };
+                    if !parent_ty.allows_mark_type(&raw_ty) {
+                        continue;
+                    }
+                    let mut attrs = Attrs::new();
+                    attrs.insert("kind".into(), Value::String("math".into()));
+                    let Ok(mark) = raw_ty.create(Some(attrs)) else {
+                        continue;
+                    };
+                    let node = schema.text(&format!("${inner}$"), vec![mark]);
+                    if tr.replace_with(span.from, span.to, node.into()).is_ok() {
+                        stored_to_remove.push(raw_ty);
+                    }
+                }
+                InlineMdKind::Image {
+                    src,
+                    alt,
+                    width,
+                    title,
+                } => {
+                    let Some(img_ty) = schema.node_type("image") else {
+                        continue;
+                    };
+                    let mut attrs = Attrs::new();
+                    attrs.insert("src".into(), Value::String(src));
+                    attrs.insert("alt".into(), Value::String(alt));
+                    attrs.insert("width".into(), width.map_or(Value::Null, Value::from));
+                    attrs.insert("title".into(), title.map_or(Value::Null, Value::String));
+                    let Ok(img) = img_ty.create(Some(attrs), Fragment::empty(), vec![]) else {
+                        continue;
+                    };
+                    let _ = tr.replace_with(span.from, span.to, img.into());
+                }
+            }
+        }
+
+        if tr.steps.is_empty() {
+            return false;
+        }
+        if let Some(c) = caret {
+            let mapped = tr.mapping.map(c, 1).min(tr.doc().content().size());
+            tr.set_selection(TextSelection::create(tr.doc(), mapped, None));
+        }
+        // Must run AFTER `set_selection`, which resets `stored_marks` to `None`.
+        for ty in stored_to_remove {
+            tr.remove_stored_mark_type(&ty);
+        }
+
+        self.close_history();
+        let applied = self.apply(tr);
+        self.close_history();
+        if applied && !has_active_inside {
+            self.pending_inline_md = None;
+        }
+        applied
     }
 }

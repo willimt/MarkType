@@ -4,6 +4,7 @@ use super::blocks::{BlockCtx, render_block_node};
 use super::hooks::{BlockBoundsProbe, ProseRootHook, ProseTailHook};
 use super::layout::{BlockDrag, VIRTUALIZE_THRESHOLD, virtual_block_window, virtual_viewport};
 use crate::desktop::assets::icon;
+use crate::desktop::theme::Palette;
 use crate::desktop::writer::{Writer, reflow_window_top};
 use crate::rich_editor::model::Node;
 use gpui_kit::{
@@ -683,11 +684,15 @@ pub(in crate::desktop) fn render_prose_canvas(
                 for j in 0..item.child_count() {
                     let sub = item.child(j).clone();
                     let ssz = sub.node_size();
+                    let sub_ctx = BlockCtx {
+                        task_done: checked && sub.ty().name() == "paragraph",
+                        ..item_ctx
+                    };
                     item_body = item_body.child(render_block_node(
                         writer,
                         &sub,
                         ipos,
-                        item_ctx,
+                        sub_ctx,
                         &mut code_idx,
                         &mut task_idx,
                         &mut table_idx,
@@ -722,22 +727,25 @@ pub(in crate::desktop) fn render_prose_canvas(
                                     })
                                     .child(
                                         div()
-                                            .size(px(15.))
+                                            .size(px(16.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .border_1()
-                                            .border_color(rgb(if checked {
-                                                p.accent
+                                            .border_color(if checked {
+                                                rgb(p.accent).into()
                                             } else {
-                                                p.muted
-                                            }))
+                                                Palette::hsla_alpha(
+                                                    p.muted,
+                                                    if p.dark { 0.65 } else { 0.55 },
+                                                )
+                                            })
                                             .when(checked, |d| {
                                                 d.bg(rgb(p.accent)).text_color(rgb(p.on_accent()))
                                             })
-                                            .rounded(px(4.))
+                                            .rounded(px(4.5))
                                             .when(checked, |d| {
-                                                d.child(icon("check").with_size(px(11.)))
+                                                d.child(icon("check").with_size(px(12.)))
                                             }),
                                     )
                                     .on_click(cx.listener(move |s, _, w, c| {

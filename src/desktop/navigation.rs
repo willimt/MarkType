@@ -3,7 +3,7 @@
 use crate::desktop::assets::icon;
 use crate::desktop::controls::IconButton;
 use crate::desktop::theme::{Palette, RADIUS_LG, RADIUS_MD, mix_rgb};
-use crate::desktop::ui::{PathCb, UiCb};
+use crate::desktop::ui::{ContextPathCb, PathCb, UiCb};
 use crate::i18n::{UiLanguage, tr};
 use crate::preferences::workspace_path_key;
 use crate::storage::{FolderEntry, display_path};
@@ -42,7 +42,9 @@ pub(crate) struct SidebarProps<'a> {
     pub scanning: bool,
     pub visible_limit: usize,
     pub collapsed_folders: &'a HashSet<PathBuf>,
+    pub pinned_files: &'a [PathBuf],
     pub active_file: Option<&'a Path>,
+    pub context_target: Option<&'a Path>,
     pub scroll_handle: &'a ScrollHandle,
     pub recent_expanded: bool,
     pub menu_open: bool,
@@ -66,6 +68,7 @@ pub(crate) struct SidebarCallbacks {
     pub on_new_file: UiCb,
     pub on_open_entry: PathCb,
     pub on_toggle_subdir: PathCb,
+    pub on_context_menu: ContextPathCb,
     pub on_remove_recent: PathCb,
     pub on_clear_recent: UiCb,
     pub on_open_settings: UiCb,
@@ -76,12 +79,14 @@ struct FolderItem {
     index: usize,
     collapsed: bool,
     active: bool,
+    pinned: bool,
 }
 
 fn folder_items(
     root: &Path,
     entries: &[FolderEntry],
     collapsed_folders: &HashSet<PathBuf>,
+    pinned_files: &[PathBuf],
     active_file: Option<&Path>,
     query: &str,
     limit: usize,
@@ -95,11 +100,58 @@ fn folder_items(
     } else {
         HashSet::new()
     };
-    let mut hidden_below = None;
+    let pinned_keys: HashSet<_> = pinned_files.iter().map(|p| workspace_path_key(p)).collect();
+    let mut emitted_pinned: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
+    if !pinned_keys.is_empty() {
+        let mut by_key = std::collections::HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if !entry.is_dir {
+                let key = workspace_path_key(&entry.path);
+                if pinned_keys.contains(&key) {
+                    by_key.entry(key).or_insert(index);
+                }
+            }
+        }
+        for pinned_path in pinned_files {
+            let key = workspace_path_key(pinned_path);
+            if let Some(&index) = by_key.get(&key)
+                && emitted_pinned.insert(key.clone())
+            {
+                let entry = &entries[index];
+                if !query.is_empty()
+                    && !entry.name.to_lowercase().contains(query)
+                    && !entry.path.strip_prefix(root).is_ok_and(|rel| {
+                        rel.to_string_lossy()
+                            .replace('\\', "/")
+                            .to_lowercase()
+                            .contains(query)
+                    })
+                {
+                    continue;
+                }
+                items.push(FolderItem {
+                    index,
+                    collapsed: false,
+                    active: active.as_ref().is_some_and(|p| *p == key),
+                    pinned: true,
+                });
+                if items.len() > limit {
+                    return items;
+                }
+            }
+        }
+    }
+    let mut hidden_below = None;
     for (index, entry) in entries.iter().enumerate() {
         if hidden_below.is_some_and(|depth| entry.depth > depth) {
             continue;
+        }
+        if !entry.is_dir && !emitted_pinned.is_empty() {
+            let key = workspace_path_key(&entry.path);
+            if emitted_pinned.contains(&key) {
+                continue;
+            }
         }
         if !query.is_empty()
             && (entry.is_dir
@@ -124,6 +176,7 @@ fn folder_items(
                 && active
                     .as_ref()
                     .is_some_and(|p| *p == workspace_path_key(&entry.path)),
+            pinned: false,
         });
         // Keep one extra match to decide whether to show the pagination button.
         if items.len() > limit {
@@ -140,7 +193,9 @@ struct FolderRow {
     indent: f32,
     palette: Palette,
     font_size: f32,
+    context_highlighted: bool,
     action: PathCb,
+    on_context_menu: ContextPathCb,
 }
 
 const FILE_ICON_SIZE: f32 = 14.0;
@@ -173,7 +228,9 @@ impl FolderRow {
             indent,
             palette,
             font_size,
+            context_highlighted,
             action,
+            on_context_menu,
         } = self;
         let icon_name = if !entry.is_dir {
             IconName::FileText
@@ -194,6 +251,10 @@ impl FolderRow {
         } else {
             Palette::hsla_alpha(palette.muted, 0.72)
         };
+        let path_click = entry.path.clone();
+        let path_ctx = entry.path.clone();
+        let is_dir = entry.is_dir;
+        let is_pinned = item.pinned;
         div()
             .id(("file-entry", item.index))
             .pl(px(10.0 + indent))
@@ -206,7 +267,14 @@ impl FolderRow {
             .cursor_pointer()
             .hover(move |s| s.bg(Palette::hsla(palette.hover)))
             .when(item.active, |d| d.bg(rgb(palette.nav_selected_bg(true))))
-            .on_click(move |_, w, cx| action(entry.path.clone(), w, cx))
+            .when(context_highlighted && !item.active, |d| {
+                d.bg(Palette::hsla(palette.hover))
+            })
+            .on_click(move |_, w, cx| action(path_click.clone(), w, cx))
+            .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                cx.stop_propagation();
+                on_context_menu(path_ctx.clone(), is_dir, false, ev.position, w, cx);
+            })
             .when(entry.is_dir, |row| {
                 row.child(
                     div().flex_shrink_0().text_color(rgb(palette.muted)).child(
@@ -236,6 +304,14 @@ impl FolderRow {
                     .truncate()
                     .child(display_name),
             )
+            .when(is_pinned, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(Palette::hsla_alpha(palette.muted, 0.7))
+                        .child(icon("pin").with_size(px(11.5))),
+                )
+            })
             .when_some(ext_badge, |row, badge| {
                 row.child(
                     div()
@@ -311,7 +387,9 @@ pub(crate) fn render_sidebar(
         scanning,
         visible_limit,
         collapsed_folders,
+        pinned_files,
         active_file,
+        context_target,
         scroll_handle,
         recent_expanded,
         menu_open,
@@ -335,6 +413,7 @@ pub(crate) fn render_sidebar(
         on_new_file,
         on_open_entry,
         on_toggle_subdir,
+        on_context_menu,
         on_remove_recent,
         on_clear_recent,
         on_open_settings,
@@ -596,25 +675,37 @@ pub(crate) fn render_sidebar(
             root,
             entries,
             collapsed_folders,
+            pinned_files,
             active_file,
             "",
             visible_limit,
         );
+        let ctx_key = context_target.map(workspace_path_key);
         let more = items.len() > visible_limit;
         let clip_rows = items.len() > 64;
         for item in items.into_iter().take(visible_limit) {
             let entry = &entries[item.index];
+            let context_highlighted = ctx_key
+                .as_ref()
+                .is_some_and(|k| *k == workspace_path_key(&entry.path));
+            let indent = if item.pinned {
+                0.0
+            } else {
+                (entry.depth.min(10) as f32) * 14.0
+            };
             let row = FolderRow {
                 item,
                 entry: entry.clone(),
-                indent: (entry.depth.min(10) as f32) * 14.0,
+                indent,
                 palette,
                 font_size: ui_font_size,
+                context_highlighted,
                 action: if entry.is_dir {
                     on_toggle_subdir.clone()
                 } else {
                     on_open_entry.clone()
                 },
+                on_context_menu: on_context_menu.clone(),
             };
             folder_section = if clip_rows {
                 folder_section.child(row)
@@ -789,12 +880,18 @@ pub(crate) fn render_sidebar(
         );
 
         if recent_expanded {
+            let ctx_key = context_target.map(workspace_path_key);
             for (idx, path) in recent_paths.iter().enumerate() {
                 let open_recent = on_open_entry.clone();
                 let remove_recent = on_remove_recent.clone();
+                let on_ctx_recent = on_context_menu.clone();
                 let p_clone = path.clone();
                 let p_rm = path.clone();
+                let p_ctx = path.clone();
                 let is_active = active_file.is_some_and(|p| p == path);
+                let is_ctx = ctx_key
+                    .as_ref()
+                    .is_some_and(|k| *k == workspace_path_key(path));
                 let selected_bg = palette.nav_selected_bg(true);
                 let raw_name = path
                     .file_name()
@@ -808,12 +905,17 @@ pub(crate) fn render_sidebar(
                         .w_full()
                         .rounded(px(RADIUS_LG))
                         .when(is_active, |d| d.bg(rgb(selected_bg)))
+                        .when(is_ctx && !is_active, |d| d.bg(Palette::hsla(palette.hover)))
                         .hover(move |s| {
                             s.bg(rgb(if is_active {
                                 selected_bg
                             } else {
                                 palette.hover
                             }))
+                        })
+                        .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                            cx.stop_propagation();
+                            on_ctx_recent(p_ctx.clone(), false, true, ev.position, w, cx);
                         })
                         .flex()
                         .items_center()
@@ -959,7 +1061,7 @@ mod tests {
         ];
         let collapsed = HashSet::from([entries[0].path.clone(), entries[1].path.clone()]);
         let active = Some(entries[4].path.as_path());
-        let page = folder_items(root, &entries, &collapsed, active, "", 3);
+        let page = folder_items(root, &entries, &collapsed, &[], active, "", 3);
         assert_eq!(
             page.iter().map(|i| i.index).collect::<Vec<_>>(),
             [0, 3, 4, 5]
@@ -968,7 +1070,7 @@ mod tests {
         assert!(!page[1].collapsed);
         assert!(page[2].active);
         assert!(!page[3].active);
-        let results = folder_items(root, &entries, &collapsed, active, "sub/hid", 3);
+        let results = folder_items(root, &entries, &collapsed, &[], active, "sub/hid", 3);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].index, 2);
     }
@@ -1008,6 +1110,7 @@ mod tests {
                 Path::new("docs"),
                 &entries,
                 &HashSet::new(),
+                &[],
                 Some(&entries[active].path),
                 "",
                 250,
@@ -1018,5 +1121,27 @@ mod tests {
                 assert_eq!(item.active, i == active);
             }
         }
+    }
+
+    #[test]
+    fn pinned_files_appear_once_at_top_with_pinned_flag() {
+        let root = Path::new("docs");
+        let entries = [
+            entry("docs/A", 0, true),
+            entry("docs/A/sub.md", 1, false),
+            entry("docs/top.md", 0, false),
+            entry("docs/other.md", 0, false),
+        ];
+        let collapsed = HashSet::from([entries[0].path.clone()]);
+        let pinned = [entries[1].path.clone()];
+        let page = folder_items(root, &entries, &collapsed, &pinned, None, "", 10);
+        assert_eq!(
+            page.iter().map(|i| i.index).collect::<Vec<_>>(),
+            [1, 0, 2, 3]
+        );
+        assert!(page[0].pinned);
+        assert!(!page[1].pinned);
+        assert!(!page[2].pinned);
+        assert!(!page[3].pinned);
     }
 }

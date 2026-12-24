@@ -104,6 +104,10 @@ pub struct ProseEngine {
     crlf: bool,
     /// The last source could not be read: the document is not its content.
     load_error: Option<String>,
+    /// Document range `(from, to)` touched by plain-text insertion in the active
+    /// textblock, eligible for inline Markdown conversion on cursor exit or
+    /// post-insert scan. Cleared on load, replace, undo/redo, or block exit.
+    pending_inline_md: Option<(usize, usize)>,
 }
 
 impl ProseEngine {
@@ -155,6 +159,7 @@ impl ProseEngine {
             replacements: Vec::new(),
             crlf,
             load_error,
+            pending_inline_md: None,
         }
     }
 
@@ -464,6 +469,7 @@ impl ProseEngine {
             }
             self.load_error = None;
             self.cached_markdown = None;
+            self.pending_inline_md = None;
         }
         applied
     }
@@ -530,9 +536,12 @@ impl ProseEngine {
     /// Apply a ProseMirror transaction through all active plugins (history, table fix, etc.).
     pub fn apply(&mut self, tr: Transaction) -> bool {
         let doc_changed = tr.doc_changed();
+        let is_history = doc_changed && is_history_transaction(&tr);
         let track = doc_changed && !self.replacements.is_empty();
-        let history = track && is_history_transaction(&tr);
+        let history = track && is_history;
         let recording = track && tr.add_to_history();
+        let mapping = (doc_changed && !is_history && self.pending_inline_md.is_some())
+            .then(|| tr.mapping.clone());
         match self.state.apply(tr) {
             Ok(next) => {
                 if history || recording {
@@ -543,6 +552,16 @@ impl ProseEngine {
                     // The old version cannot be returned, but can still verify
                     // that the next splice differs in just one isolated block.
                     self.revision += 1;
+                    if is_history {
+                        self.pending_inline_md = None;
+                    } else if let (Some(mapping), Some((from, to))) =
+                        (mapping, self.pending_inline_md)
+                    {
+                        let max = self.state.doc().content().size();
+                        let a = mapping.map(from, -1).min(max);
+                        let b = mapping.map(to, 1).min(max);
+                        self.pending_inline_md = Some((a.min(b), a.max(b)));
+                    }
                 }
                 true
             }

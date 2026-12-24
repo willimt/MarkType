@@ -37,8 +37,8 @@ pub use history::{
 };
 pub use input_rules::{
     GetAttrs, InCode, InputFinder, InputMatch, InputRule, InputRuleHandler, InputRulesState,
-    JoinPredicate, ellipsis, em_dash, input_rules, mark_input_rule, node_input_rule, smart_quotes,
-    textblock_type_input_rule, undo_input_rule, wrapping_input_rule,
+    JoinPredicate, ellipsis, em_dash, input_rules, mark_input_rule, marks_input_rule,
+    node_input_rule, smart_quotes, textblock_type_input_rule, undo_input_rule, wrapping_input_rule,
 };
 pub use keymap::{
     Keymap, KeymapError, KeymapOptions, keymap, keymap_plugin, keymap_with, normalize_key_name,

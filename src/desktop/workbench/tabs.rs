@@ -127,6 +127,12 @@ impl Workbench {
         }
     }
 
+    pub(super) fn remove_closed_path(&mut self, path: &Path) {
+        self.tools
+            .closed
+            .retain(|t| !same_workspace_path(&t.path, path));
+    }
+
     pub(super) fn reopen_closed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         while let Some(t) = self.tools.closed.pop() {
             // A file may already have been reopened from the sidebar or a workspace.
@@ -329,7 +335,7 @@ impl Workbench {
             }))
     }
 
-    fn set_reference(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_reference(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.close_tools(w, cx);
         self.load_reference(idx, None, false, w, cx);
     }

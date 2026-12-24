@@ -54,7 +54,7 @@ $packageFiles = @(
     'docs/images/image-workflow.svg',
     'docs/images/templates-technical.png', 'docs/images/templates-writing.png',
     'docs/images/formal-spec-detail.png', 'docs/images/field-notes-detail.png',
-    'docs/images/heading-navigation.png', 'docs/images/theme-pairs.svg'
+    'docs/images/heading-navigation.svg', 'docs/images/theme-pairs.svg'
 )
 
 foreach ($name in $packageFiles) {

@@ -199,9 +199,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &WordLeft, w, c| {
                 s.caret_placed = true;
                 if s.uses_prose_canvas() {
+                    let rev_before = s.prose.revision();
                     s.prose.word_move(false, false);
-                    s.prose_overlay_dirty = true;
-                    s.changed(w, c);
+                    s.finish_prose_navigation(rev_before, w, c);
                     return;
                 }
                 s.editor.word_move(false, false);
@@ -210,9 +210,9 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &WordRight, w, c| {
                 s.caret_placed = true;
                 if s.uses_prose_canvas() {
+                    let rev_before = s.prose.revision();
                     s.prose.word_move(true, false);
-                    s.prose_overlay_dirty = true;
-                    s.changed(w, c);
+                    s.finish_prose_navigation(rev_before, w, c);
                     return;
                 }
                 s.editor.word_move(true, false);

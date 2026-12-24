@@ -463,6 +463,7 @@ impl Workbench {
                     path: normalize_workspace_path(cur),
                     open_tabs: Vec::new(),
                     active_file: None,
+                    pinned_files: Vec::new(),
                 },
             );
         }
@@ -492,6 +493,589 @@ impl Workbench {
             .into_iter()
             .map(|(_, _, ws, cur, count)| (ws, cur, count))
             .collect()
+    }
+
+    pub(super) fn create_new_file_in_dir(
+        &mut self,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut seq = 1usize;
+        let path = loop {
+            let candidate = dir.join(format!("note-{seq}.md"));
+            if !candidate.exists() {
+                break candidate;
+            }
+            seq += 1;
+        };
+        let initial = tr(self.prefs.language, "sidebar.new_note_heading");
+        if let Err(err) = crate::storage::save_as_new_file(&path, &initial, false) {
+            self.show_toast(FeedbackTone::Error, err.to_string(), cx);
+            return;
+        }
+        let normalized_dir = normalize_workspace_path(dir);
+        self.collapsed_folders
+            .retain(|p| !same_workspace_path(p, &normalized_dir));
+        self.refresh_folder(cx);
+        let _ = self.open_file_sync(&path, false, window, cx);
+        cx.notify();
+    }
+
+    fn toggle_sidebar_pin_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(root) = self.folder_root.clone() else {
+            return;
+        };
+        let pinned = self.prefs.toggle_workspace_pinned_file(&root, path);
+        if !self.preview {
+            self.persist_prefs();
+        }
+        self.dirty_since = Some(Instant::now());
+        let en = self.prefs.language.is_english();
+        let msg = if pinned {
+            if en {
+                "Pinned to top of Documents"
+            } else {
+                "已置顶到文档顶部"
+            }
+        } else if en {
+            "Unpinned from Documents"
+        } else {
+            "已取消置顶"
+        };
+        self.show_toast(FeedbackTone::Info, msg, cx);
+        cx.notify();
+    }
+
+    fn open_file_in_right_split(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let already_open_idx = self.tabs.iter().position(|t| {
+            t.path
+                .as_deref()
+                .is_some_and(|p| same_workspace_path(p, path))
+        });
+        let target_idx = match already_open_idx {
+            Some(idx) => idx,
+            None => {
+                if let Err(err) = self.open_file_in_batch(path, false, true, window, cx) {
+                    self.show_toast(FeedbackTone::Warning, err, cx);
+                    return;
+                }
+                match self.tabs.iter().position(|t| {
+                    t.path
+                        .as_deref()
+                        .is_some_and(|p| same_workspace_path(p, path))
+                }) {
+                    Some(idx) => idx,
+                    None => return,
+                }
+            }
+        };
+        if self.tabs.len() < 2 {
+            let msg = self.tool_text(
+                "请先打开另一篇文稿再分栏对照",
+                "Open another document first to split",
+            );
+            self.show_toast(FeedbackTone::Info, msg, cx);
+            return;
+        }
+        let target_id = self.tabs[target_idx].id;
+        if let Some(prev_id) = prev_active_id
+            && prev_id != target_id
+            && let Some(prev_idx) = self.tab_index(prev_id)
+        {
+            self.active_tab = prev_idx;
+            self.on_active_tab_changed(cx);
+        }
+        if let Some(ref_idx) = self.tab_index(target_id) {
+            self.set_reference(ref_idx, window, cx);
+        }
+    }
+
+    fn duplicate_workspace_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let en = self.prefs.language.is_english();
+        let copy_path = next_duplicate_path(path, en);
+        let is_md = is_markdown_file_path(path);
+        let open_live = self
+            .tabs
+            .iter()
+            .find(|t| {
+                t.path
+                    .as_deref()
+                    .is_some_and(|p| same_workspace_path(p, path))
+            })
+            .map(|t| {
+                let w = t.writer.read(cx);
+                (w.markdown_source().to_owned(), w.is_crlf())
+            });
+        let result: Result<(), String> = if is_md {
+            let content_and_crlf = match open_live {
+                Some(pair) => Ok(pair),
+                None => read_markdown_file(path)
+                    .map(|loaded| {
+                        let crlf = loaded.text.contains("\r\n");
+                        (loaded.text, crlf)
+                    })
+                    .map_err(|e| e.to_string()),
+            };
+            content_and_crlf.and_then(|(text, crlf)| {
+                crate::storage::save_as_new_file(&copy_path, &text, crlf)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+        } else {
+            use std::io::Write;
+            std::fs::read(path)
+                .and_then(|bytes| {
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&copy_path)?;
+                    file.write_all(&bytes)
+                })
+                .map_err(|e| e.to_string())
+        };
+        if let Err(err) = result {
+            self.show_toast(FeedbackTone::Error, err, cx);
+            return;
+        }
+        self.refresh_folder(cx);
+        if is_md {
+            let _ = self.open_file_sync(&copy_path, false, window, cx);
+        }
+        let name = Self::workspace_display_name(&copy_path);
+        let msg = if en {
+            format!("Created copy \"{name}\"")
+        } else {
+            format!("已创建副本“{name}”")
+        };
+        self.show_toast(FeedbackTone::Success, msg, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_delete_workspace_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = std::fs::remove_file(path) {
+            self.show_toast(FeedbackTone::Error, err.to_string(), cx);
+            return;
+        }
+        let matching_ids: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.path
+                    .as_deref()
+                    .is_some_and(|p| same_workspace_path(p, path))
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in matching_ids {
+            if let Some(idx) = self.tab_index(id) {
+                self.force_close_tab(idx, window, cx);
+            }
+        }
+        self.remove_closed_path(path);
+        self.remove_recent_path(path, cx);
+        let unpinned = self.prefs.remove_workspace_pinned_file(path);
+        if unpinned && !self.preview {
+            self.persist_prefs();
+        }
+        self.refresh_folder(cx);
+        let name = Self::workspace_display_name(path);
+        let msg = if self.prefs.language.is_english() {
+            format!("Deleted \"{name}\"")
+        } else {
+            format!("已删除“{name}”")
+        };
+        self.show_toast(FeedbackTone::Success, msg, cx);
+        cx.notify();
+    }
+
+    pub(super) fn sidebar_context_menu(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        from_recent: bool,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> UiMenu {
+        let en = self.prefs.language.is_english();
+        let target = path.to_path_buf();
+        let action = |run: fn(&mut Self, &Path, &mut Window, &mut Context<Self>)| {
+            let host = cx.entity();
+            let path = target.clone();
+            move |w: &mut Window, c: &mut App| {
+                host.update(c, |wb, cx| {
+                    wb.overlay = OverlayKind::None;
+                    cx.notify();
+                    run(wb, &path, w, cx);
+                });
+            }
+        };
+        let reveal_label = if cfg!(target_os = "macos") {
+            if en {
+                "Reveal in Finder"
+            } else {
+                "在访达中显示"
+            }
+        } else if en {
+            "Reveal in Explorer"
+        } else {
+            "在文件管理器中显示"
+        };
+
+        if from_recent {
+            return UiMenu::new("sidebar-ctx-menu", pal)
+                .width(216.0)
+                .item(
+                    UiMenuRow::new("sc-open", if en { "Open" } else { "打开" }, pal)
+                        .icon_spacer()
+                        .on_click(action(|wb, p, w, c| {
+                            wb.open_selected_file(p.to_path_buf(), w, c);
+                        })),
+                )
+                .item(
+                    UiMenuRow::new(
+                        "sc-split-right",
+                        if en {
+                            "Open in Right Split"
+                        } else {
+                            "在右侧分栏打开"
+                        },
+                        pal,
+                    )
+                    .editor_icon("panel-right")
+                    .on_click(action(|wb, p, w, c| {
+                        wb.open_file_in_right_split(p, w, c);
+                    })),
+                )
+                .separator()
+                .item(
+                    UiMenuRow::new(
+                        "sc-copy-path",
+                        if en {
+                            "Copy File Path"
+                        } else {
+                            "复制文件路径"
+                        },
+                        pal,
+                    )
+                    .editor_icon("copy")
+                    .on_click(action(|wb, p, _, c| {
+                        c.write_to_clipboard(ClipboardItem::new_string(display_path(p)));
+                        let msg = wb.tool_text("已复制文件路径", "Copied file path");
+                        wb.show_toast(FeedbackTone::Success, msg, c);
+                    })),
+                )
+                .item(
+                    UiMenuRow::new("sc-reveal", reveal_label, pal)
+                        .editor_icon("folder")
+                        .on_click(action(|_, p, _, c| {
+                            c.reveal_path(&system_open_path(p));
+                        })),
+                )
+                .separator()
+                .item(
+                    UiMenuRow::new(
+                        "sc-rm-recent",
+                        if en {
+                            "Remove from Recent"
+                        } else {
+                            "从最近浏览移除"
+                        },
+                        pal,
+                    )
+                    .editor_icon("trash")
+                    .danger(true)
+                    .on_click(action(|wb, p, _, c| {
+                        wb.remove_recent_path(p, c);
+                    })),
+                );
+        }
+
+        if is_dir {
+            let is_collapsed = self
+                .collapsed_folders
+                .iter()
+                .any(|p| same_workspace_path(p, path));
+            let toggle_label = if is_collapsed {
+                if en {
+                    "Expand Folder"
+                } else {
+                    "展开文件夹"
+                }
+            } else if en {
+                "Collapse Folder"
+            } else {
+                "折叠文件夹"
+            };
+            return UiMenu::new("sidebar-ctx-menu", pal)
+                .width(216.0)
+                .item(
+                    UiMenuRow::new(
+                        "sc-new-here",
+                        if en {
+                            "New Note Here"
+                        } else {
+                            "在此新建笔记"
+                        },
+                        pal,
+                    )
+                    .editor_icon("edit")
+                    .on_click(action(|wb, p, w, c| {
+                        wb.create_new_file_in_dir(p, w, c);
+                    })),
+                )
+                .item(
+                    UiMenuRow::new("sc-toggle-dir", toggle_label, pal)
+                        .editor_icon("folder")
+                        .on_click(action(|wb, p, _, c| {
+                            wb.toggle_collapsed_folder(p.to_path_buf(), c);
+                        })),
+                )
+                .separator()
+                .item(
+                    UiMenuRow::new(
+                        "sc-copy-dir",
+                        if en {
+                            "Copy Folder Path"
+                        } else {
+                            "复制文件夹路径"
+                        },
+                        pal,
+                    )
+                    .editor_icon("copy")
+                    .on_click(action(|wb, p, _, c| {
+                        c.write_to_clipboard(ClipboardItem::new_string(display_path(p)));
+                        let msg = wb.tool_text("已复制文件夹路径", "Copied folder path");
+                        wb.show_toast(FeedbackTone::Success, msg, c);
+                    })),
+                )
+                .item(
+                    UiMenuRow::new("sc-reveal-dir", reveal_label, pal)
+                        .editor_icon("folder")
+                        .on_click(action(|_, p, _, c| {
+                            c.reveal_path(&system_open_path(p));
+                        })),
+                );
+        }
+
+        let is_pinned = self.folder_root.as_deref().is_some_and(|root| {
+            self.prefs
+                .workspace_pinned_files(root)
+                .iter()
+                .any(|p| same_workspace_path(p, path))
+        });
+        let can_rename = is_markdown_file_path(path)
+            && self
+                .folder_root
+                .as_deref()
+                .is_some_and(|root| path.starts_with(root));
+
+        let mut menu = UiMenu::new("sidebar-ctx-menu", pal)
+            .width(224.0)
+            .item(
+                UiMenuRow::new(
+                    "sc-pin",
+                    if is_pinned {
+                        if en { "Unpin" } else { "取消置顶" }
+                    } else if en {
+                        "Pin"
+                    } else {
+                        "置顶"
+                    },
+                    pal,
+                )
+                .editor_icon("pin")
+                .active(is_pinned)
+                .on_click(action(|wb, p, _, c| {
+                    wb.toggle_sidebar_pin_file(p, c);
+                })),
+            )
+            .item(
+                UiMenuRow::new(
+                    "sc-open-tab",
+                    if en {
+                        "Open in New Tab"
+                    } else {
+                        "在新标签页中打开"
+                    },
+                    pal,
+                )
+                .icon_spacer()
+                .on_click(action(|wb, p, w, c| {
+                    if let Err(err) = wb.open_file_in_batch(p, false, true, w, c) {
+                        wb.show_toast(FeedbackTone::Warning, err, c);
+                    }
+                })),
+            )
+            .item(
+                UiMenuRow::new(
+                    "sc-split-right",
+                    if en {
+                        "Open in Right Split"
+                    } else {
+                        "在右侧分栏打开"
+                    },
+                    pal,
+                )
+                .editor_icon("panel-right")
+                .on_click(action(|wb, p, w, c| {
+                    wb.open_file_in_right_split(p, w, c);
+                })),
+            )
+            .separator()
+            .item(
+                UiMenuRow::new(
+                    "sc-copy-wikilink",
+                    if en {
+                        "Copy Note Link"
+                    } else {
+                        "拷贝笔记链接"
+                    },
+                    pal,
+                )
+                .editor_icon("link")
+                .on_click(action(|wb, p, _, c| {
+                    let link = format_note_wikilink(wb.folder_root.as_deref(), p);
+                    c.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                    let msg = if wb.prefs.language.is_english() {
+                        format!("Copied link {link}")
+                    } else {
+                        format!("已复制链接 {link}")
+                    };
+                    wb.show_toast(FeedbackTone::Success, msg, c);
+                })),
+            )
+            .item(
+                UiMenuRow::new(
+                    "sc-copy-md",
+                    if en {
+                        "Copy Markdown"
+                    } else {
+                        "复制 Markdown 内容"
+                    },
+                    pal,
+                )
+                .editor_icon("copy")
+                .on_click(action(|wb, p, _, c| {
+                    let text = wb
+                        .tabs
+                        .iter()
+                        .find(|t| {
+                            t.path
+                                .as_deref()
+                                .is_some_and(|tp| same_workspace_path(tp, p))
+                        })
+                        .map(|t| t.writer.read(c).markdown_source().to_owned())
+                        .ok_or(())
+                        .or_else(|_| read_markdown_file(p).map(|loaded| loaded.text));
+                    match text {
+                        Ok(content) => {
+                            c.write_to_clipboard(ClipboardItem::new_string(content));
+                            let msg = wb.tool_text("已复制 Markdown 内容", "Copied Markdown");
+                            wb.show_toast(FeedbackTone::Success, msg, c);
+                        }
+                        Err(err) => {
+                            wb.show_toast(FeedbackTone::Error, err.to_string(), c);
+                        }
+                    }
+                })),
+            )
+            .item(
+                UiMenuRow::new("sc-export", if en { "Export…" } else { "导出…" }, pal)
+                    .editor_icon("export")
+                    .on_click(action(|wb, p, w, c| {
+                        if let Err(err) = wb.open_file_in_batch(p, false, false, w, c) {
+                            wb.show_toast(FeedbackTone::Warning, err, c);
+                            return;
+                        }
+                        wb.open_export_dialog(ExportFormat::TypstPdf, c);
+                    })),
+            )
+            .separator();
+
+        if can_rename {
+            menu = menu.item(
+                UiMenuRow::new("sc-rename", if en { "Rename…" } else { "重命名…" }, pal)
+                    .icon_spacer()
+                    .shortcut("F2")
+                    .on_click(action(|wb, p, w, c| {
+                        if let Err(err) = wb.open_file_in_batch(p, false, false, w, c) {
+                            wb.show_toast(FeedbackTone::Warning, err, c);
+                            return;
+                        }
+                        wb.open_rename(w, c);
+                    })),
+            );
+        }
+
+        menu.item(
+            UiMenuRow::new(
+                "sc-duplicate",
+                if en {
+                    "Duplicate Note"
+                } else {
+                    "创建笔记副本"
+                },
+                pal,
+            )
+            .icon_spacer()
+            .on_click(action(|wb, p, w, c| {
+                wb.duplicate_workspace_file(p, w, c);
+            })),
+        )
+        .item(
+            UiMenuRow::new("sc-delete", if en { "Delete" } else { "删除" }, pal)
+                .editor_icon("trash")
+                .danger(true)
+                .shortcut("Delete")
+                .on_click(action(|wb, p, _, c| {
+                    wb.overlay = OverlayKind::DeleteFileConfirm {
+                        path: p.to_path_buf(),
+                    };
+                    c.notify();
+                })),
+        )
+        .separator()
+        .item(
+            UiMenuRow::new(
+                "sc-copy-path",
+                if en {
+                    "Copy File Path"
+                } else {
+                    "复制文件路径"
+                },
+                pal,
+            )
+            .icon_spacer()
+            .on_click(action(|wb, p, _, c| {
+                c.write_to_clipboard(ClipboardItem::new_string(display_path(p)));
+                let msg = wb.tool_text("已复制文件路径", "Copied file path");
+                wb.show_toast(FeedbackTone::Success, msg, c);
+            })),
+        )
+        .item(
+            UiMenuRow::new("sc-reveal", reveal_label, pal)
+                .editor_icon("folder")
+                .on_click(action(|_, p, _, c| {
+                    c.reveal_path(&system_open_path(p));
+                })),
+        )
     }
 
     pub(super) fn render_workspace_switcher_overlay(
@@ -741,6 +1325,56 @@ impl Workbench {
     }
 }
 
+fn is_markdown_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+fn format_note_wikilink(root: Option<&Path>, path: &Path) -> String {
+    let rel = root
+        .and_then(|r| path.strip_prefix(r).ok())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_path(path))
+        });
+    let stem = rel
+        .strip_suffix(".markdown")
+        .or_else(|| rel.strip_suffix(".MARKDOWN"))
+        .or_else(|| rel.strip_suffix(".md"))
+        .or_else(|| rel.strip_suffix(".MD"))
+        .unwrap_or(&rel);
+    format!("[[{stem}]]")
+}
+
+fn next_duplicate_path(path: &Path, en: bool) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
+    let ext = path.extension().and_then(|e| e.to_str());
+    let suffix = if en { "copy" } else { "副本" };
+    let build = |n: usize| {
+        let base = if n == 1 {
+            format!("{stem} {suffix}")
+        } else {
+            format!("{stem} {suffix} {n}")
+        };
+        match ext {
+            Some(e) if !e.is_empty() => parent.join(format!("{base}.{e}")),
+            _ => parent.join(base),
+        }
+    };
+    let mut seq = 1usize;
+    loop {
+        let candidate = build(seq);
+        if !candidate.exists() {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +1458,37 @@ mod tests {
         let slots = [(1, 6), (1, 7), (2, 8), (3, 5)];
         order_workspace_tabs(&mut tabs, files.into_iter(), &slots, |id| *id);
         assert_eq!(tabs, [1, 6, 7, 8, 3, 5]);
+    }
+
+    #[test]
+    fn wikilink_formatting_and_duplicate_paths_handle_subfolders_and_collisions() {
+        let root = Path::new("docs");
+        assert_eq!(
+            format_note_wikilink(Some(root), Path::new("docs/sub/architecture.md")),
+            "[[sub/architecture]]"
+        );
+        assert_eq!(
+            format_note_wikilink(Some(root), Path::new("docs/notes.markdown")),
+            "[[notes]]"
+        );
+        assert_eq!(
+            format_note_wikilink(None, Path::new("other/idea.md")),
+            "[[idea]]"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("note.md");
+        std::fs::write(&orig, "hi").unwrap();
+        let zh1 = next_duplicate_path(&orig, false);
+        assert_eq!(zh1.file_name().unwrap(), "note 副本.md");
+        std::fs::write(&zh1, "hi").unwrap();
+        let zh2 = next_duplicate_path(&orig, false);
+        assert_eq!(zh2.file_name().unwrap(), "note 副本 2.md");
+
+        let en1 = next_duplicate_path(&orig, true);
+        assert_eq!(en1.file_name().unwrap(), "note copy.md");
+        std::fs::write(&en1, "hi").unwrap();
+        let en2 = next_duplicate_path(&orig, true);
+        assert_eq!(en2.file_name().unwrap(), "note copy 2.md");
     }
 }

@@ -27,8 +27,8 @@ use super::{
     helpers::{set_hard_break, update_attribute},
     history::{HistoryOptions, history as history_plugin, redo, undo},
     input_rules::{
-        GetAttrs, InputMatch, InputRule, JoinPredicate, mark_input_rule, node_input_rule, number,
-        textblock_type_input_rule, wrapping_input_rule,
+        GetAttrs, InputMatch, InputRule, JoinPredicate, mark_input_rule, marks_input_rule,
+        node_input_rule, number, textblock_type_input_rule, wrapping_input_rule,
     },
     list_keymap::{ListKeymapOptions, list_keymap as list_bindings},
     paste_rules::{PasteAction, PasteRule},
@@ -304,24 +304,115 @@ pub fn ordered_list_rules(schema: &Schema) -> Vec<InputRule> {
     )]
 }
 
-/// `[ ] ` / `[x] `: a task, checked or not.
+/// `[ ] ` / `[x] ` / `[X] `: a task, checked or not. Converts either a plain
+/// paragraph or the first paragraph inside a `bulletList > listItem` (so
+/// typing `- [ ] ` works seamlessly).
 pub fn task_item_rules(schema: &Schema) -> Vec<InputRule> {
-    let Some(ty) = schema.node_type("taskItem") else {
+    let Some(task_item_ty) = schema.node_type("taskItem") else {
         return Vec::new();
     };
-    let get_attrs: GetAttrs = Arc::new(|found| {
-        let checked = found
-            .groups
-            .last()
-            .and_then(|g| g.as_ref())
-            .is_some_and(|(_, t)| t == "x");
-        Some(attrs_of("checked", Value::Bool(checked)))
-    });
-    vec![wrapping_input_rule(
-        regex(r"^\s*(\[([( |x])?\])\s$"),
-        ty,
-        Some(get_attrs),
-        None,
+    let task_list_ty = schema.node_type("taskList");
+    vec![InputRule::new(
+        regex(r"^\s*(\[([ xX])?\])\s$"),
+        move |state, found, start, end| {
+            let checked = found.group(2).is_some_and(|t| t.eq_ignore_ascii_case("x"));
+            let attrs = attrs_of("checked", Value::Bool(checked));
+            let rpos = state.doc().resolve(start).ok()?;
+            let mut tr = state.tr();
+            if rpos.depth >= 3
+                && rpos.node(rpos.depth - 1).ty().name() == "listItem"
+                && rpos.node(rpos.depth - 2).ty().name() == "bulletList"
+                && rpos.index(rpos.depth - 1) == 0
+                && let Some(task_list_ty) = &task_list_ty
+            {
+                tr.delete(start, end).ok()?;
+                let at = tr.doc().resolve(start).ok()?;
+                let item_depth = at.depth.checked_sub(1)?;
+                let list_depth = item_depth.checked_sub(1)?;
+                let item_idx = at.index(list_depth);
+                let bullet_node = at.node(list_depth);
+                let list_from = at.before(list_depth);
+                let list_to = at.after(list_depth);
+                let task_item = task_item_ty
+                    .create(Some(attrs), at.node(item_depth).content().clone(), vec![])
+                    .ok()?;
+                let task_list = task_list_ty
+                    .create(None, Fragment::from(vec![task_item]), vec![])
+                    .ok()?;
+                let mut replacement_blocks = Vec::new();
+                if item_idx > 0 {
+                    let before_items: Vec<_> =
+                        bullet_node.content().children()[..item_idx].to_vec();
+                    let before_list = bullet_node
+                        .ty()
+                        .create(
+                            Some(bullet_node.attrs().clone()),
+                            Fragment::from(before_items),
+                            vec![],
+                        )
+                        .ok()?;
+                    replacement_blocks.push(before_list);
+                }
+                let before_size = replacement_blocks.first().map_or(0, |n| n.node_size());
+                replacement_blocks.push(task_list);
+                if item_idx + 1 < bullet_node.child_count() {
+                    let after_items: Vec<_> =
+                        bullet_node.content().children()[item_idx + 1..].to_vec();
+                    let after_list = bullet_node
+                        .ty()
+                        .create(
+                            Some(bullet_node.attrs().clone()),
+                            Fragment::from(after_items),
+                            vec![],
+                        )
+                        .ok()?;
+                    replacement_blocks.push(after_list);
+                }
+                tr.replace_with(list_from, list_to, Fragment::from(replacement_blocks))
+                    .ok()?;
+                let mut caret = list_from + before_size + 3;
+                if item_idx == 0
+                    && list_from > 0
+                    && crate::rich_editor::transform::can_join(tr.doc(), list_from)
+                    && tr
+                        .doc()
+                        .resolve(list_from)
+                        .ok()
+                        .and_then(|p| p.node_before())
+                        .is_some_and(|n| n.ty() == task_list_ty)
+                {
+                    let _ = tr.join(list_from, 1);
+                    caret = tr.mapping.map(caret, 1);
+                }
+                tr.set_selection(TextSelection::create(
+                    tr.doc(),
+                    caret.min(tr.doc().content().size()),
+                    None,
+                ));
+                return Some(tr);
+            }
+            tr.delete(start, end).ok()?;
+            let at = tr.doc().resolve(start).ok()?;
+            let range = at.block_range(&at, None)?;
+            let wrapping = crate::rich_editor::transform::find_wrapping(
+                &range,
+                &task_item_ty,
+                Some(attrs),
+                None,
+            )?;
+            tr.wrap(&range, &wrapping).ok()?;
+            if let Some(task_list_ty) = &task_list_ty
+                && start >= 2
+                && let Ok(before_pos) = tr.doc().resolve(start - 2)
+                && before_pos
+                    .node_before()
+                    .is_some_and(|n| n.ty() == task_list_ty)
+                && crate::rich_editor::transform::can_join(tr.doc(), start - 2)
+            {
+                let _ = tr.join(start - 2, 1);
+            }
+            Some(tr)
+        },
     )]
 }
 
@@ -336,7 +427,7 @@ pub fn code_block_rules(schema: &Schema) -> Vec<InputRule> {
             let get_attrs: GetAttrs =
                 Arc::new(|found| Some(attrs_of("language", fence_language(found.group(1)))));
             textblock_type_input_rule(
-                regex(&format!(r"^{fence}([a-z]+)?[\s\n]$")),
+                regex(&format!(r"^{fence}([A-Za-z0-9_+#.-]+)?[\s\n]$")),
                 ty.clone(),
                 Some(get_attrs),
             )
@@ -378,28 +469,135 @@ pub fn horizontal_rule_rules(schema: &Schema) -> Vec<InputRule> {
         .unwrap_or_default()
 }
 
-/// `![alt](src "title")`: an image.
+/// `![alt](src "title")`: an image (supports empty alt and `|640` width suffix).
 pub fn image_rules(schema: &Schema) -> Vec<InputRule> {
     let Some(ty) = schema.node_type("image") else {
         return Vec::new();
     };
     let get_attrs: GetAttrs = Arc::new(|found| {
-        let group = |i| found.group(i).map_or(Value::Null, Value::from);
-        let mut attrs = attrs_of("src", group(3));
-        attrs.insert("alt".into(), group(2));
-        attrs.insert("title".into(), group(4));
+        let src = found.group(3)?;
+        if !super::link::is_allowed_uri(src, &[]) {
+            return None;
+        }
+        let raw_alt = found.group(2).unwrap_or("");
+        let (caption, width) = crate::image_size::split_alt_size(raw_alt);
+        let mut attrs = attrs_of("src", Value::from(src));
+        attrs.insert("alt".into(), Value::from(caption));
+        attrs.insert("width".into(), width.map_or(Value::Null, Value::from));
+        attrs.insert(
+            "title".into(),
+            found.group(4).map_or(Value::Null, Value::from),
+        );
         Some(attrs)
     });
     vec![node_input_rule(
-        regex(r#"(?:^|\s)(!\[(.+|:?)\]\((\S+)(?:(?:\s+)["'](\S+)["'])?\))$"#),
+        regex(r#"(!\[([^\]\n]*)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\))$"#),
         ty,
         Some(get_attrs),
     )]
 }
 
-/// The input rules of the mark `name`'s extension: `**bold**` /
-/// `__bold__`, `*italic*` / `_italic_`, `~~strike~~`, `==highlight==` and
-/// `` `code` ``.
+/// `[text](url "title")`: a link mark (skips `![alt](src)` images).
+pub fn link_rules(schema: &Schema) -> Vec<InputRule> {
+    let Some(link_ty) = schema.mark_type("link") else {
+        return Vec::new();
+    };
+    vec![
+        InputRule::new(
+            regex(r#"\[([^\]\n]+)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)$"#),
+            move |state, found, start, end| {
+                let label = found.group(1)?;
+                let href = found.group(2)?;
+                if !super::link::is_allowed_uri(href, &[]) {
+                    return None;
+                }
+                let rp = state.doc().resolve(start).ok()?;
+                if !rp.parent().ty().allows_mark_type(&link_ty) {
+                    return None;
+                }
+                let mut attrs = attrs_of("href", Value::from(href));
+                attrs.insert(
+                    "title".into(),
+                    found.group(3).map_or(Value::Null, Value::from),
+                );
+                let mark = link_ty.create(Some(attrs)).ok()?;
+                let mut node_marks = rp.marks();
+                node_marks = mark.add_to_set(&node_marks);
+                let node = state.schema().text(label, node_marks);
+                let mut tr = state.tr();
+                tr.replace_with(start, end, node.into()).ok()?;
+                tr.remove_stored_mark_type(&link_ty);
+                Some(tr)
+            },
+        )
+        .with_finder(|text| {
+            let captures =
+                regex(r#"\[([^\]\n]+)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)$"#).captures(text)?;
+            let whole = captures.get(0)?;
+            if text[..whole.start()].ends_with('!') {
+                return None;
+            }
+            Some(InputMatch::from_captures(text, &captures))
+        }),
+    ]
+}
+
+/// `$formula$` (inline math) and `$$` + space/Enter (display math block).
+pub fn math_rules(schema: &Schema) -> Vec<InputRule> {
+    let mut rules = Vec::new();
+    if let Some(code_ty) = schema.node_type("codeBlock") {
+        rules.push(textblock_type_input_rule(
+            regex(r"^\$\$[\s\n]$"),
+            code_ty,
+            Some(Arc::new(|_| {
+                let mut attrs = Attrs::new();
+                attrs.insert("language".into(), Value::String("latex".into()));
+                attrs.insert("raw".into(), Value::String("math".into()));
+                Some(attrs)
+            })),
+        ));
+    }
+    if let Some(raw_ty) = schema.mark_type("raw") {
+        rules.push(
+            InputRule::new(regex(r"\$([^$\n]+)\$$"), move |state, found, start, end| {
+                let inner = found.group(1)?;
+                let rp = state.doc().resolve(start).ok()?;
+                if !rp.parent().ty().allows_mark_type(&raw_ty) {
+                    return None;
+                }
+                let mark = raw_ty
+                    .create(Some(attrs_of("kind", Value::String("math".into()))))
+                    .ok()?;
+                let node = state.schema().text(&format!("${inner}$"), vec![mark]);
+                let mut tr = state.tr();
+                tr.replace_with(start, end, node.into()).ok()?;
+                tr.remove_stored_mark_type(&raw_ty);
+                Some(tr)
+            })
+            .with_finder(|text| {
+                let captures = regex(r"\$([^$\n]+)\$$").captures(text)?;
+                let whole = captures.get(0)?;
+                let inner = captures.get(1)?.as_str();
+                if inner.is_empty()
+                    || inner.starts_with(char::is_whitespace)
+                    || inner.ends_with(char::is_whitespace)
+                {
+                    return None;
+                }
+                let prev = text[..whole.start()].chars().next_back();
+                if matches!(prev, Some('$' | '\\')) {
+                    return None;
+                }
+                Some(InputMatch::from_captures(text, &captures))
+            }),
+        );
+    }
+    rules
+}
+
+/// The input rules of the mark `name`'s extension: `***bold italic***`,
+/// `**bold**` / `__bold__`, `*italic*` / `_italic_`, `~~strike~~`,
+/// `==highlight==` and `` `code` ``.
 pub fn mark_rules(schema: &Schema, name: &str) -> Vec<InputRule> {
     let Some(ty) = schema.mark_type(name) else {
         return Vec::new();
@@ -418,30 +616,40 @@ pub fn mark_rules(schema: &Schema, name: &str) -> Vec<InputRule> {
             }),
         ];
     }
-    mark_patterns(name)
-        .iter()
-        .map(|(pattern, _)| {
-            mark_input_rule(regex(&format!("{pattern}$")), ty.clone(), None).accepting(not_blank)
-        })
-        .collect()
+    let mut rules = Vec::new();
+    if name == "bold"
+        && let Some(italic_ty) = schema.mark_type("italic")
+    {
+        rules.push(
+            marks_input_rule(
+                regex(r"(?:^|[^*])(\*\*\*([^*\s](?:[^*]*[^*\s])?)\*\*\*)$"),
+                vec![ty.clone(), italic_ty],
+            )
+            .accepting(not_blank),
+        );
+    }
+    rules.extend(mark_patterns(name).iter().map(|(pattern, _)| {
+        mark_input_rule(regex(&format!("{pattern}$")), ty.clone(), None).accepting(not_blank)
+    }));
+    rules
 }
 
 // The delimited forms of a mark and their delimiters.
-// Allow non-ASCII characters (such as CJK ideographs and full-width punctuation)
-// immediately before `*`, `**`, `~~`, and `==` so Chinese writers can type
-// `中文**粗**` without inserting an artificial space.
+// CommonMark-friendly flanking patterns: work after punctuation, brackets,
+// letters, and CJK while rejecting whitespace-padded math (`2 * 3 * 4`,
+// `a == b == c`) and mid-ASCII-identifier underscores (`foo_bar_baz`).
 fn mark_patterns(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
         "bold" => &[
-            (r"(?:^|\s|[^\x00-\x7F])(\*\*([^*]+)\*\*)", "**"),
-            (r"(?:^|\s)(__([^_]+)__)", "__"),
+            (r"(?:^|[^*])(\*\*([^*\s](?:[^*]*[^*\s])?)\*\*)", "**"),
+            (r"(?:^|[^_A-Za-z0-9])(__([^_\s](?:[^_]*[^_\s])?)__)", "__"),
         ],
         "italic" => &[
-            (r"(?:^|\s|[^\x00-\x7F])(\*([^*]+)\*)", "*"),
-            (r"(?:^|\s)(_([^_]+)_)", "_"),
+            (r"(?:^|[^*])(\*([^*\s](?:[^*]*[^*\s])?)\*)", "*"),
+            (r"(?:^|[^_A-Za-z0-9])(_([^_\s](?:[^_]*[^_\s])?)_)", "_"),
         ],
-        "strike" => &[(r"(?:^|\s|[^\x00-\x7F])(~~([^~]+)~~)", "~~")],
-        "highlight" => &[(r"(?:^|\s|[^\x00-\x7F])(==([^=]+)==)", "==")],
+        "strike" => &[(r"(?:^|[^~])(~~([^~\s](?:[^~]*[^~\s])?)~~)", "~~")],
+        "highlight" => &[(r"(?:^|[^=])(==([^=\s](?:[^=]*[^=\s])?)==)", "==")],
         _ => &[],
     }
 }
@@ -962,13 +1170,13 @@ pub fn text_style() -> Extension {
 /// `unsetLink`) are built in (`extensions::link`), as are autolinking,
 /// linking on paste and opening on click, which that module's plugins add.
 pub fn link() -> Extension {
-    Extension::mark("link", |_| marks::link().1)
+    Extension::mark("link", |_| marks::link().1).add_input_rules(|cx| link_rules(cx.schema))
 }
 
 /// `raw`: Markdown source kept verbatim (inline math, footnote and image
 /// references, inline HTML). Read and written by the Markdown format only.
 pub fn raw() -> Extension {
-    Extension::mark("raw", |_| marks::raw().1)
+    Extension::mark("raw", |_| marks::raw().1).add_input_rules(|cx| math_rules(cx.schema))
 }
 
 /// `textAlign` with Tiptap's options (`types`: `heading`, `paragraph`;

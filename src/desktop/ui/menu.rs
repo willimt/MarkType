@@ -119,6 +119,7 @@ pub(crate) struct UiMenuRow {
     editor_icon: Option<SharedString>,
     reserve_icon: bool,
     active: bool,
+    danger: bool,
     palette: Palette,
     on_click: Option<UiCb>,
 }
@@ -133,6 +134,7 @@ impl UiMenuRow {
             editor_icon: None,
             reserve_icon: false,
             active: false,
+            danger: false,
             palette,
             on_click: None,
         }
@@ -163,6 +165,11 @@ impl UiMenuRow {
         self
     }
 
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
     pub fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(f));
         self
@@ -175,7 +182,26 @@ impl RenderOnce for UiMenuRow {
         let cb = self.on_click;
         let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
         let active_bg = fp.accent_soft_alpha(if fp.dark { 0.18 } else { 0.10 });
+        let hover_bg = if self.danger {
+            Palette::hsla_alpha(fp.danger, if fp.dark { 0.16 } else { 0.08 })
+        } else {
+            Palette::hsla(fp.hover)
+        };
         let pressed_bg = Palette::hsla(fp.pressed());
+        let icon_color = if self.danger {
+            fp.danger
+        } else if self.active {
+            fp.accent
+        } else {
+            fp.muted
+        };
+        let text_color = if self.danger {
+            fp.danger
+        } else if self.active {
+            fp.accent
+        } else {
+            fp.ink
+        };
         let mut row = div()
             .id(self.id)
             .flex_shrink_0()
@@ -187,8 +213,8 @@ impl RenderOnce for UiMenuRow {
             .justify_between()
             .gap(px(10.0))
             .cursor_pointer()
-            .when(self.active, |d| d.bg(active_bg))
-            .hover(move |s| s.bg(Palette::hsla(fp.hover)))
+            .when(self.active && !self.danger, |d| d.bg(active_bg))
+            .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(pressed_bg));
 
         if let Some(cb) = cb {
@@ -197,16 +223,12 @@ impl RenderOnce for UiMenuRow {
 
         let mut left = div().min_w_0().flex().items_center().gap(px(8.0));
         if let Some(ic) = self.icon {
-            left = left.child(ui_icon(
-                ic,
-                14.5,
-                if self.active { fp.accent } else { fp.muted },
-            ));
+            left = left.child(ui_icon(ic, 14.5, icon_color));
         } else if let Some(name) = self.editor_icon {
             left = left.child(
                 crate::desktop::assets::icon(name.as_ref())
                     .with_size(px(14.5))
-                    .text_color(Palette::hsla(fp.accent)),
+                    .text_color(Palette::hsla(icon_color)),
             );
         } else if self.reserve_icon {
             left = left.child(div().w(px(14.5)).h(px(14.5)).flex_shrink_0());
@@ -220,7 +242,7 @@ impl RenderOnce for UiMenuRow {
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(Palette::hsla(if self.active { fp.accent } else { fp.ink }))
+                .text_color(Palette::hsla(text_color))
                 .child(self.label),
         );
 

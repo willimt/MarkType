@@ -229,9 +229,12 @@ impl ProseEngine {
         let doc = self.state.doc();
         let sel = self.state.selection();
         let max = doc.content().size();
+        let prev_head = sel.head();
         if !extend && !sel.empty() {
             let edge = if forward { sel.to() } else { sel.from() };
-            return self.set_text_selection(edge, edge);
+            let moved = self.set_text_selection(edge, edge);
+            self.commit_inline_markdown_at(prev_head, Some(edge));
+            return moved;
         }
         let head = sel.head();
         let anchor = sel.anchor();
@@ -243,7 +246,9 @@ impl ProseEngine {
         if extend {
             self.set_text_selection(anchor, next)
         } else {
-            self.set_text_selection(next, next)
+            let moved = self.set_text_selection(next, next);
+            self.commit_inline_markdown_at(prev_head, Some(next));
+            moved
         }
     }
 
@@ -345,7 +350,8 @@ impl ProseEngine {
     pub fn move_line_edge(&mut self, end: bool, extend: bool) -> bool {
         self.cancel_preedit();
         let sel = self.state.selection();
-        let Ok(rpos) = self.state.doc().resolve(sel.head()) else {
+        let prev_head = sel.head();
+        let Ok(rpos) = self.state.doc().resolve(prev_head) else {
             return false;
         };
         let target = if end {
@@ -356,7 +362,9 @@ impl ProseEngine {
         if extend {
             self.set_text_selection(sel.anchor(), target)
         } else {
-            self.set_text_selection(target, target)
+            let moved = self.set_text_selection(target, target);
+            self.commit_inline_markdown_at(prev_head, Some(target));
+            moved
         }
     }
     /// True when typing `/` should open MarkType's slash block menu (empty ordinary paragraph).
@@ -481,7 +489,9 @@ impl ProseEngine {
         if extend {
             self.set_text_selection(anchor, target)
         } else {
-            self.set_text_selection(target, target)
+            let moved = self.set_text_selection(target, target);
+            self.commit_inline_markdown_at(head, Some(target));
+            moved
         }
     }
     /// Select the word surrounding `pos` (for double-click).

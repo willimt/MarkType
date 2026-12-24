@@ -623,96 +623,130 @@ pub fn mark_input_rule(regex: Regex, ty: MarkType, get_attrs: Option<GetAttrs>) 
         let attrs = get_attrs.as_ref().and_then(|get| get(found));
         let mark = ty.create(attrs).ok()?;
         let mut tr = state.tr();
-        mark_match(&mut tr, state.doc(), found, start, end, &mark)?;
+        apply_marks_match(
+            &mut tr,
+            state.doc(),
+            state.schema(),
+            found,
+            start,
+            end,
+            &[mark],
+        )?;
         tr.remove_stored_mark_type(&ty);
         Some(tr)
     })
 }
 
+/// A rule that applies multiple marks together (for example `***bold italic***`).
+pub fn marks_input_rule(regex: Regex, types: Vec<MarkType>) -> InputRule {
+    InputRule::new(regex, move |state, found, start, end| {
+        let marks: Vec<Mark> = types.iter().filter_map(|ty| ty.create(None).ok()).collect();
+        if marks.len() != types.len() {
+            return None;
+        }
+        let mut tr = state.tr();
+        apply_marks_match(
+            &mut tr,
+            state.doc(),
+            state.schema(),
+            found,
+            start,
+            end,
+            &marks,
+        )?;
+        for ty in &types {
+            tr.remove_stored_mark_type(ty);
+        }
+        Some(tr)
+    })
+}
+
 /// Marks the last capture group of `found`, which covers `start..end`, with
-/// `mark` and deletes the rest of the match but its leading white space
-/// (Tiptap's `markInputRule` and `markPasteRule`): the end of the mark, or
-/// `None` when the match has no text to mark or text there has a mark
-/// excluding `mark`.
-pub(crate) fn mark_match(
+/// `marks` and deletes the rest of the match but its leading prefix
+/// (captured before group 1). Handles same-character prefixes (`中**中**`)
+/// and multi-character IME commits where `text_end > end`.
+pub(crate) fn apply_marks_match(
     tr: &mut Transaction,
     doc: &Node,
+    schema: &crate::rich_editor::model::Schema,
     found: &InputMatch,
     start: usize,
     end: usize,
-    mark: &Mark,
+    marks: &[Mark],
 ) -> Option<usize> {
-    let (_, capture) = found.groups.last()?.as_ref()?;
-    if capture.is_empty() {
+    let (cap_offset, capture) = found.groups.last()?.as_ref()?;
+    if capture.is_empty() || marks.is_empty() {
         return None;
     }
     let full = &found.text;
     let start_spaces = if found.groups.len() >= 2
-        && let Some((_, outer)) = found.groups.first().and_then(Option::as_ref)
-        && let Some(idx) = full.find(outer.as_str())
+        && let Some((outer_offset, _)) = found.groups.first().and_then(Option::as_ref)
     {
-        utf16_len(&full[..idx])
+        *outer_offset
     } else {
         full.char_indices()
             .find(|(_, c)| !c.is_whitespace())
             .map_or(0, |(i, _)| utf16_len(&full[..i]))
     };
-    let text_start = start + utf16_len(&full[..full.find(capture.as_str())?]);
+    let text_start = start + *cap_offset;
     let text_end = text_start + utf16_len(capture);
+    let replace_from = start + start_spaces;
+    let doc_end = end.min(doc.content().size());
     let mut excluded = false;
-    doc.nodes_between(start, end, &mut |node, pos, _, _| {
-        if node.is_text() && pos + node.node_size() > text_start {
-            excluded |= node
-                .marks()
-                .iter()
-                .any(|m| m.ty != mark.ty && m.ty.excludes(&mark.ty));
-        }
-        true
-    });
+    if replace_from < doc_end {
+        doc.nodes_between(replace_from, doc_end, &mut |node, pos, _, _| {
+            if node.is_text() && pos + node.node_size() > text_start {
+                excluded |= node.marks().iter().any(|existing| {
+                    marks
+                        .iter()
+                        .any(|mark| existing.ty != mark.ty && existing.ty.excludes(&mark.ty))
+                });
+            }
+            true
+        });
+    }
     if excluded {
         return None;
     }
-    if text_end < end {
-        tr.delete(text_end, end).ok()?;
+    let mark_end = replace_from + utf16_len(capture);
+    if text_end <= end {
+        if text_end < end {
+            tr.delete(text_end, end).ok()?;
+        }
+        if text_start > replace_from {
+            tr.delete(replace_from, text_start).ok()?;
+        }
+        for mark in marks {
+            tr.add_mark(replace_from, mark_end, mark.clone()).ok()?;
+        }
+    } else {
+        let mut node_marks = doc
+            .resolve(replace_from.min(doc.content().size()))
+            .map(|pos| pos.marks())
+            .unwrap_or_default();
+        for mark in marks {
+            node_marks = mark.add_to_set(&node_marks);
+        }
+        let node = schema.text(capture, node_marks);
+        tr.replace_with(replace_from, end, node.into()).ok()?;
     }
-    if text_start > start {
-        tr.delete(start + start_spaces, text_start).ok()?;
-    }
-    let mark_end = start + start_spaces + utf16_len(capture);
-    tr.add_mark(start + start_spaces, mark_end, mark.clone())
-        .ok()?;
     Some(mark_end)
 }
 
 /// A rule that inserts a node of `ty` when the typed text matches, as
 /// Tiptap's `nodeInputRule`. With a first capture group, the group is
-/// replaced by the node (an inline node: `![alt](src)` for an image) and
-/// the typed character is kept before it is replaced; without one, a block
-/// node goes in before the textblock and the match is deleted (`---` for a
-/// horizontal rule, leaving the textblock after it).
+/// replaced by the node (an inline node: `![alt](src)` for an image);
+/// without one, a block node goes in before the textblock and the match
+/// is deleted (`---` for a horizontal rule, leaving the textblock after it).
 pub fn node_input_rule(regex: Regex, ty: NodeType, get_attrs: Option<GetAttrs>) -> InputRule {
     InputRule::new(regex, move |state, found, start, end| {
         let attrs = get_attrs.as_ref().and_then(|get| get(found));
         let node = ty.create(attrs, Default::default(), vec![]).ok()?;
         let mut tr = state.tr();
         match found.group(1).filter(|group| !group.is_empty()) {
-            Some(group) => {
-                let full = &found.text;
-                let offset = utf16_len(&full[..full.rfind(group)?]);
-                let mut match_start = start + offset;
-                let mut end = end;
-                if match_start > end {
-                    match_start = end;
-                } else {
-                    end = match_start + utf16_len(group);
-                }
-                let last = full.chars().last()?;
-                let last_len = last.len_utf16();
-                tr.insert_text(
-                    &last.to_string(),
-                    Some(start + found.len_utf16() - last_len),
-                    None,
-                );
+            Some(_) => {
+                let offset = found.group_offset(1)?;
+                let match_start = start + offset;
                 tr.replace_with(match_start, end, node.into()).ok()?;
             }
             None if !found.text.is_empty() => {

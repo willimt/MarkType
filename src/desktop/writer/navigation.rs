@@ -6,6 +6,20 @@ use crate::mv_core::editing::source_line;
 use gpui_kit::{prelude::*, *};
 
 impl Writer {
+    pub(super) fn finish_prose_navigation(
+        &mut self,
+        rev_before: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prose_overlay_dirty = true;
+        if !self.read_only && self.prose.revision() != rev_before {
+            self.after_prose_edit(window, cx);
+        } else {
+            self.changed(window, cx);
+        }
+    }
+
     pub(super) fn move_horizontal(
         &mut self,
         forward: bool,
@@ -17,10 +31,10 @@ impl Writer {
         self.caret_placed = true;
         self.caret_downstream = true;
         if self.uses_prose_canvas() {
+            let rev_before = self.prose.revision();
             self.prose.move_horizontal(forward, extend);
             self.slash = None;
-            self.prose_overlay_dirty = true;
-            self.changed(window, cx);
+            self.finish_prose_navigation(rev_before, window, cx);
             return;
         }
         self.editor.horizontal(forward, extend);
@@ -97,11 +111,14 @@ impl Writer {
                 })
             };
             if let Some((target, downstream, x)) = moved {
+                let rev_before = self.prose.revision();
                 self.caret_downstream = downstream;
                 self.prose
                     .set_text_selection(if extend { anchor } else { target }, target);
-                self.prose_overlay_dirty = true;
-                self.changed(window, cx);
+                if !extend && !self.read_only {
+                    self.prose.commit_inline_markdown_at(head, Some(target));
+                }
+                self.finish_prose_navigation(rev_before, window, cx);
                 self.preferred_x = Some(x);
                 return;
             }
@@ -144,18 +161,23 @@ impl Writer {
         self.caret_placed = true;
         self.caret_downstream = !end;
         if self.uses_prose_canvas() {
+            let rev_before = self.prose.revision();
             if whole {
                 self.prose.cancel_preedit();
+                let prev_head = self.prose.selection().head();
                 let anchor = self.prose.selection().anchor();
                 let max = self.prose.doc().content().size().saturating_sub(1).max(1);
                 let target = if end { max } else { 1 };
                 self.prose
                     .set_text_selection(if extend { anchor } else { target }, target);
+                if !extend && !self.read_only {
+                    self.prose
+                        .commit_inline_markdown_at(prev_head, Some(target));
+                }
             } else {
                 self.prose.move_line_edge(end, extend);
             }
-            self.prose_overlay_dirty = true;
-            self.changed(window, cx);
+            self.finish_prose_navigation(rev_before, window, cx);
             if whole && self.read_only {
                 self.reveal = false;
                 let target = if end {
@@ -306,6 +328,8 @@ impl Writer {
             self.dragging = event.click_count == 1;
             self.drag_anchor = None;
             if let Some((pos, downstream)) = hit {
+                let prev_head = self.prose.selection().head();
+                let rev_before = self.prose.revision();
                 self.caret_placed = true;
                 self.caret_downstream = downstream;
                 if event.click_count == 2 {
@@ -322,13 +346,23 @@ impl Writer {
                         self.drag_anchor = Some(anchor);
                     }
                     self.prose.set_text_selection(anchor, pos);
+                    let mut effective_pos = pos;
+                    if !event.modifiers.shift
+                        && !self.read_only
+                        && self.prose.commit_inline_markdown_at(prev_head, Some(pos))
+                    {
+                        effective_pos = self.prose.selection().head();
+                        if self.dragging {
+                            self.drag_anchor = Some(effective_pos);
+                        }
+                    }
                     let hit_target = if event.modifiers.shift {
                         None
                     } else {
-                        self.hit_link_target_at(pos, event.position, direct_hit)
+                        self.hit_link_target_at(effective_pos, event.position, direct_hit)
                     };
                     if let Some((_, true)) = hit_target {
-                        self.link_clicked_at = Some(pos);
+                        self.link_clicked_at = Some(effective_pos);
                     }
                     if (self.read_only || event.modifiers.control || event.modifiers.platform)
                         && let Some((target, _)) = hit_target
@@ -338,12 +372,17 @@ impl Writer {
                         // yank selection back to the clicked link after `jump_to_heading`.
                         self.dragging = false;
                         self.drag_anchor = None;
+                        if !self.read_only && self.prose.revision() != rev_before {
+                            self.after_prose_edit(window, cx);
+                        }
                         self.prose_overlay_dirty = true;
                         cx.emit(Changed::OpenTarget(safe_target));
                         cx.notify();
                         return;
                     }
                 }
+                self.finish_prose_navigation(rev_before, window, cx);
+                return;
             }
             self.prose_overlay_dirty = true;
             self.changed(window, cx);

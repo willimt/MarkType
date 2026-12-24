@@ -504,6 +504,15 @@ pub(crate) enum OverlayKind {
         tab_id: usize,
         anchor: Point<Pixels>,
     },
+    SidebarContextMenu {
+        path: PathBuf,
+        is_dir: bool,
+        from_recent: bool,
+        anchor: Point<Pixels>,
+    },
+    DeleteFileConfirm {
+        path: PathBuf,
+    },
     EditorContextMenu(Point<Pixels>),
     CommandPalette,
     WorkspaceSwitcher,
@@ -2346,22 +2355,7 @@ impl Workbench {
         let Some(root) = self.folder_root.clone() else {
             return;
         };
-        let mut seq = 1usize;
-        let path = loop {
-            let candidate = root.join(format!("note-{seq}.md"));
-            if !candidate.exists() {
-                break candidate;
-            }
-            seq += 1;
-        };
-        let initial = tr(self.prefs.language, "sidebar.new_note_heading");
-        if let Err(err) = crate::storage::save_as_new_file(&path, &initial, false) {
-            self.show_toast(FeedbackTone::Error, err.to_string(), cx);
-            return;
-        }
-        self.refresh_folder(cx);
-        let _ = self.open_file_sync(&path, false, window, cx);
-        cx.notify();
+        self.create_new_file_in_dir(&root, window, cx);
     }
 
     fn build_recovery_journal(&self, cx: &App) -> RecoveryJournal {
@@ -4222,6 +4216,7 @@ impl Workbench {
             OverlayKind::FileMenu
                 | OverlayKind::TabListMenu
                 | OverlayKind::TabContextMenu { .. }
+                | OverlayKind::SidebarContextMenu { .. }
                 | OverlayKind::EditorContextMenu(_)
         )
     }
@@ -4286,6 +4281,7 @@ impl Workbench {
                 | OverlayKind::PendingImages { .. }
                 | OverlayKind::Lightbox(_)
                 | OverlayKind::CloseConfirm { .. }
+                | OverlayKind::DeleteFileConfirm { .. }
                 | OverlayKind::ExitConfirm
                 | OverlayKind::ConflictDialog { .. }
                 | OverlayKind::ResetDefaultsConfirm
@@ -5163,10 +5159,20 @@ impl Render for Workbench {
             let ent_new_file = cx.entity();
             let ent_entry = cx.entity();
             let ent_subdir = cx.entity();
+            let ent_sb_ctx = cx.entity();
             let ent_rm_recent = cx.entity();
             let ent_clr_recent = cx.entity();
             let ent_settings_sb = cx.entity();
             let ent_cmd_sb = cx.entity();
+            let pinned_files = self
+                .folder_root
+                .as_deref()
+                .map(|r| self.prefs.workspace_pinned_files(r))
+                .unwrap_or(&[]);
+            let context_target = match &self.overlay {
+                OverlayKind::SidebarContextMenu { path, .. } => Some(path.as_path()),
+                _ => None,
+            };
             Some(render_sidebar(
                 SidebarProps {
                     lang,
@@ -5179,7 +5185,9 @@ impl Render for Workbench {
                     scanning: self.folder_scan.is_some(),
                     visible_limit: self.folder_visible,
                     collapsed_folders: &self.collapsed_folders,
+                    pinned_files,
                     active_file: active_file_path.as_deref(),
+                    context_target,
                     scroll_handle: &self.sidebar_scroll,
                     recent_expanded: self.sidebar_recent_expanded,
                     menu_open,
@@ -5246,6 +5254,17 @@ impl Render for Workbench {
                     }),
                     on_toggle_subdir: Rc::new(move |dir, _, cx| {
                         ent_subdir.update(cx, |wb, cx| wb.toggle_collapsed_folder(dir, cx));
+                    }),
+                    on_context_menu: Rc::new(move |path, is_dir, from_recent, anchor, _, cx| {
+                        ent_sb_ctx.update(cx, |wb, cx| {
+                            wb.overlay = OverlayKind::SidebarContextMenu {
+                                path,
+                                is_dir,
+                                from_recent,
+                                anchor,
+                            };
+                            cx.notify();
+                        });
                     }),
                     on_remove_recent: Rc::new(move |p, _, cx| {
                         ent_rm_recent.update(cx, |wb, cx| wb.remove_recent_path(&p, cx));
@@ -7406,6 +7425,27 @@ impl Render for Workbench {
                     root
                 }
             }
+            OverlayKind::SidebarContextMenu {
+                path,
+                is_dir,
+                from_recent,
+                anchor,
+            } => {
+                let menu = self.sidebar_context_menu(&path, is_dir, from_recent, pal, cx);
+                let est_h = if !is_dir && !from_recent {
+                    420.0
+                } else {
+                    220.0
+                };
+                let left = f32::from(anchor.x).clamp(12.0, (vp_w - 236.0).max(12.0));
+                let top = f32::from(anchor.y).clamp(38.0, (vp_h - est_h).max(38.0));
+                root.child(
+                    self.wrap_popup_menu(
+                        div().absolute().top(px(top)).left(px(left)).child(menu),
+                        cx,
+                    ),
+                )
+            }
             OverlayKind::Knowledge => root.child(self.render_knowledge(pal, window, cx)),
             OverlayKind::ImageTools => root.child(self.render_image_tools(pal, window, cx)),
             OverlayKind::Publish => root.child(self.render_publish(pal, window, cx)),
@@ -8100,6 +8140,94 @@ impl Render for Workbench {
                                     wb.save_and_close(tab_id, window, cx);
                                 })),
                         ),
+                )
+            }
+            OverlayKind::DeleteFileConfirm { path } => {
+                let en = lang.is_english();
+                let name = Self::workspace_display_name(&path);
+                let rel_or_full = self
+                    .folder_root
+                    .as_deref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .map(display_path)
+                    .unwrap_or_else(|| display_path(&path));
+                let has_dirty_tab = self.tabs.iter().any(|t| {
+                    t.path
+                        .as_deref()
+                        .is_some_and(|p| same_workspace_path(p, &path))
+                        && t.is_dirty(cx)
+                });
+                let ent_d = cx.entity();
+                let del_path = path.clone();
+                root.child(
+                    UiDialog::new(
+                        "delete-file-confirm",
+                        if en { "Delete Document" } else { "删除文档" },
+                        pal,
+                    )
+                    .width(420.0)
+                    .on_dismiss(move |_, cx| {
+                        ent_d.update(cx, |wb, cx| {
+                            wb.overlay = OverlayKind::None;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .text_color(Palette::hsla(pal.ink))
+                                    .child(if en {
+                                        format!(
+                                            "Delete \"{name}\" from disk? This cannot be undone."
+                                        )
+                                    } else {
+                                        format!("确定要从磁盘永久删除“{name}”吗？此操作无法撤销。")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(Palette::hsla(pal.muted))
+                                    .child(rel_or_full),
+                            )
+                            .when(has_dirty_tab, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(Palette::hsla(pal.danger))
+                                        .child(if en {
+                                            "Warning: an open tab for this file has unsaved changes that will be discarded."
+                                        } else {
+                                            "警告：该文件在当前标签页中有未保存的修改，删除后将一并丢弃。"
+                                        }),
+                                )
+                            }),
+                    )
+                    .footer_action(
+                        UiButton::new("df-cancel", tr(lang, "dialogs.cancel"), pal)
+                            .tone(ButtonTone::Ghost)
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.overlay = OverlayKind::None;
+                                cx.notify();
+                            })),
+                    )
+                    .footer_action(
+                        UiButton::new(
+                            "df-delete",
+                            if en { "Delete" } else { "删除" },
+                            pal,
+                        )
+                        .tone(ButtonTone::Danger)
+                        .on_click(cx.listener(move |wb, _, window, cx| {
+                            wb.overlay = OverlayKind::None;
+                            wb.confirm_delete_workspace_file(&del_path, window, cx);
+                        })),
+                    ),
                 )
             }
             OverlayKind::PendingImages { .. } => root.child(self.render_pending_images(pal, cx)),
