@@ -1,5 +1,6 @@
 //! Inline span extraction, inline/block math rendering, syntax-highlighted code spans, and callouts.
 
+use super::layout::VirtualMarker;
 use super::text_element::{StyledSpan, TextBlockElement};
 use crate::desktop::assets::icon;
 use crate::desktop::theme::Palette;
@@ -37,6 +38,7 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 highlight: false,
                 link: false,
                 color_override: None,
@@ -116,6 +118,7 @@ pub(super) fn collect_inline_spans(node: &Node) -> (String, Vec<StyledSpan>) {
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 highlight: false,
                 link: false,
                 color_override: None,
@@ -589,6 +592,7 @@ pub(super) fn render_math_editor_card(
                     content_start,
                     content_end,
                     text,
+                    virtual_markers: Vec::new(),
                     runs_spec,
                     placeholder: None,
                     font_size,
@@ -629,6 +633,7 @@ pub(super) fn collect_code_spans(
             code: false,
             math: false,
             math_delim: false,
+            syntax_delim: false,
             highlight: false,
             link: false,
             color_override: None,
@@ -648,6 +653,7 @@ pub(super) fn collect_code_spans(
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 highlight: false,
                 link: false,
                 color_override: None,
@@ -664,6 +670,7 @@ pub(super) fn collect_code_spans(
                 code: false,
                 math: false,
                 math_delim: false,
+                syntax_delim: false,
                 highlight: false,
                 link: false,
                 color_override: Some(tok.rgb),
@@ -682,6 +689,7 @@ pub(super) fn collect_code_spans(
             code: false,
             math: false,
             math_delim: false,
+            syntax_delim: false,
             highlight: false,
             link: false,
             color_override: None,
@@ -745,4 +753,284 @@ pub(super) fn trim_leading_spans(text: &mut String, spans: &mut Vec<StyledSpan>,
         }
     }
     *spans = out;
+}
+
+pub(super) struct ActiveInlineSyntax {
+    pub(super) caret_rel_u16: usize,
+    pub(super) active_mark_names: Vec<String>,
+    pub(super) heading_level: Option<u8>,
+}
+
+fn truncate_syntax_url(url: &str, max_chars: usize) -> String {
+    let mut chars = url.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn canonical_mark_key(name: &str) -> &str {
+    match name {
+        "strong" => "bold",
+        "em" => "italic",
+        other => other,
+    }
+}
+
+fn insert_styled_span(spans: &mut Vec<StyledSpan>, byte_at: usize, new_span: StyledSpan) {
+    if new_span.len == 0 {
+        return;
+    }
+    let mut off = 0usize;
+    for i in 0..spans.len() {
+        let len = spans[i].len;
+        if byte_at == off {
+            spans.insert(i, new_span);
+            return;
+        }
+        if byte_at > off && byte_at < off + len {
+            let left_len = byte_at - off;
+            let right_len = len - left_len;
+            let mut right = spans[i].clone();
+            right.len = right_len;
+            spans[i].len = left_len;
+            spans.insert(i + 1, new_span);
+            spans.insert(i + 2, right);
+            return;
+        }
+        off += len;
+    }
+    spans.push(new_span);
+}
+
+#[derive(Clone)]
+struct ChildMarkRun {
+    byte_start: usize,
+    byte_end: usize,
+    u16_start: usize,
+    u16_end: usize,
+    marks: Vec<(String, Option<String>)>,
+}
+
+/// Inject lightweight visual-only Markdown syntax delimiters around the active
+/// inline marks and heading prefix at the collapsed caret without mutating the document.
+pub(super) fn inject_active_syntax_markers(
+    node: &Node,
+    text: &mut String,
+    spans: &mut Vec<StyledSpan>,
+    hide_prefix_bytes: usize,
+    ctx: &ActiveInlineSyntax,
+) -> Vec<VirtualMarker> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    // (orig_byte, doc_u16, caret_after, order, text, inherit_code, inherit_highlight)
+    // At the same orig_byte: closing markers (caret_after = false) come BEFORE opening markers
+    // (caret_after = true). Among closes: inner-to-outer (descending depth). Among opens:
+    // outer-to-inner (ascending depth, heading prefix outermost at 0).
+    let mut ops: Vec<(usize, usize, bool, u8, String, bool, bool)> = Vec::new();
+
+    if let Some(level) = ctx.heading_level
+        && (1..=6).contains(&level)
+    {
+        ops.push((
+            0,
+            0,
+            true,
+            0,
+            format!("{} ", "#".repeat(level as usize)),
+            false,
+            false,
+        ));
+    }
+
+    if !ctx.active_mark_names.is_empty() {
+        let mut child_runs: Vec<ChildMarkRun> = Vec::new();
+        let mut raw_byte = 0usize;
+        let mut vis_byte = 0usize;
+        let mut vis_u16 = 0usize;
+        for i in 0..node.child_count() {
+            let child = node.child(i);
+            if child.is_text() {
+                let s = child.text().unwrap_or("");
+                let s_len = s.len();
+                let next_raw = raw_byte + s_len;
+                let kept_slice = if next_raw <= hide_prefix_bytes {
+                    raw_byte = next_raw;
+                    continue;
+                } else if raw_byte < hide_prefix_bytes {
+                    let skip = hide_prefix_bytes - raw_byte;
+                    if !s.is_char_boundary(skip) {
+                        raw_byte = next_raw;
+                        continue;
+                    }
+                    &s[skip..]
+                } else {
+                    s
+                };
+                if !kept_slice.is_empty() {
+                    let b_start = vis_byte;
+                    let b_end = b_start + kept_slice.len();
+                    let u_start = vis_u16;
+                    let u_end = u_start + crate::rich_editor::model::utf16_len(kept_slice);
+                    let marks = child
+                        .marks()
+                        .iter()
+                        .map(|m| {
+                            let key = canonical_mark_key(m.ty().name()).to_owned();
+                            let href = (key == "link").then(|| {
+                                m.attrs()
+                                    .get("href")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned()
+                            });
+                            (key, href)
+                        })
+                        .collect();
+                    child_runs.push(ChildMarkRun {
+                        byte_start: b_start,
+                        byte_end: b_end,
+                        u16_start: u_start,
+                        u16_end: u_end,
+                        marks,
+                    });
+                    vis_byte = b_end;
+                    vis_u16 = u_end;
+                }
+                raw_byte = next_raw;
+            } else {
+                let inc_bytes = if child.ty().name() == "hardBreak" {
+                    1
+                } else {
+                    "\u{2002}".len() * child.node_size()
+                };
+                let inc_u16 = child.node_size();
+                if raw_byte >= hide_prefix_bytes {
+                    vis_byte += inc_bytes;
+                    vis_u16 += inc_u16;
+                }
+                raw_byte += inc_bytes;
+            }
+        }
+
+        // Nesting order (outer -> inner)
+        const NESTING: &[(&str, u8)] = &[
+            ("link", 1),
+            ("bold", 2),
+            ("italic", 3),
+            ("strike", 4),
+            ("highlight", 5),
+            ("code", 6),
+        ];
+
+        for &(target, depth) in NESTING {
+            let is_active = ctx
+                .active_mark_names
+                .iter()
+                .any(|m| canonical_mark_key(m) == target);
+            if !is_active {
+                continue;
+            }
+            // Merge contiguous child runs carrying this mark (and same href for links)
+            let mut merged: Vec<(usize, usize, usize, usize, Option<String>)> = Vec::new();
+            for run in &child_runs {
+                let Some((_, href_opt)) = run.marks.iter().find(|(k, _)| k == target) else {
+                    continue;
+                };
+                if let Some(last) = merged.last_mut()
+                    && last.1 == run.byte_start
+                    && last.4 == *href_opt
+                {
+                    last.1 = run.byte_end;
+                    last.3 = run.u16_end;
+                } else {
+                    merged.push((
+                        run.byte_start,
+                        run.byte_end,
+                        run.u16_start,
+                        run.u16_end,
+                        href_opt.clone(),
+                    ));
+                }
+            }
+            let Some((bs, be, us, ue, href_opt)) = merged.into_iter().find(|&(_, _, us, ue, _)| {
+                us <= ctx.caret_rel_u16 && ctx.caret_rel_u16 <= ue && ue > us
+            }) else {
+                continue;
+            };
+            let (open, close, inherit_code, inherit_highlight) = match target {
+                "link" => {
+                    let href = href_opt.unwrap_or_default();
+                    let shown = truncate_syntax_url(&href, 44);
+                    ("[".to_owned(), format!("]({shown})"), false, false)
+                }
+                "bold" => ("**".to_owned(), "**".to_owned(), false, false),
+                "italic" => ("*".to_owned(), "*".to_owned(), false, false),
+                "strike" => ("~~".to_owned(), "~~".to_owned(), false, false),
+                "highlight" => ("==".to_owned(), "==".to_owned(), false, true),
+                "code" => ("`".to_owned(), "`".to_owned(), true, false),
+                _ => continue,
+            };
+            ops.push((bs, us, true, depth, open, inherit_code, inherit_highlight));
+            ops.push((be, ue, false, depth, close, inherit_code, inherit_highlight));
+        }
+    }
+
+    if ops.is_empty() {
+        return Vec::new();
+    }
+
+    ops.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.cmp(&b.2)) // closes (false) before opens (true)
+            .then_with(|| {
+                if a.2 {
+                    a.3.cmp(&b.3) // opens: outer to inner
+                } else {
+                    b.3.cmp(&a.3) // closes: inner to outer
+                }
+            })
+    });
+
+    let mut markers = Vec::with_capacity(ops.len());
+    let mut byte_delta = 0usize;
+    for (orig_byte, doc_u16, caret_after, _, delim, inherit_code, inherit_highlight) in ops {
+        let disp_at = orig_byte + byte_delta;
+        if disp_at > text.len() || !text.is_char_boundary(disp_at) {
+            continue;
+        }
+        let d_len = delim.len();
+        text.insert_str(disp_at, &delim);
+        insert_styled_span(
+            spans,
+            disp_at,
+            StyledSpan {
+                len: d_len,
+                bold: false,
+                italic: false,
+                strike: false,
+                underline: false,
+                code: inherit_code,
+                math: false,
+                math_delim: false,
+                syntax_delim: true,
+                highlight: inherit_highlight,
+                link: false,
+                color_override: None,
+                bg_override: None,
+            },
+        );
+        markers.push(VirtualMarker {
+            doc_u16,
+            disp_byte_start: disp_at,
+            disp_byte_len: d_len,
+            caret_after,
+        });
+        byte_delta += d_len;
+    }
+    markers
 }

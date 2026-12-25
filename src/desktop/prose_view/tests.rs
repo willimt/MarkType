@@ -174,3 +174,80 @@ fn reconcile_measured_heights_preserves_untouched_blocks_on_insert_and_delete() 
     layout.reconcile_measured_heights((18.0, 720.0), 1000, 500);
     assert!(layout.measured_heights.iter().all(|&h| h == 0.0));
 }
+
+#[::core::prelude::v1::test]
+fn virtual_syntax_markers_wrap_active_code_bold_italic_link_and_heading() {
+    use super::inline::{ActiveInlineSyntax, collect_inline_spans, inject_active_syntax_markers};
+    use super::layout::{DocToDispBias, disp_byte_to_doc_u16, doc_u16_to_disp_byte};
+
+    // Only the active inline code span gets backticks; sibling code span stays clean.
+    let engine = crate::prose_engine::ProseEngine::from_markdown("如 `zt` / `sz` )");
+    let node = engine.doc().child(0);
+    let (mut text, mut spans) = collect_inline_spans(node);
+    let ctx = ActiveInlineSyntax {
+        caret_rel_u16: 3, // inside `zt` (after "如 ")
+        active_mark_names: vec!["code".into()],
+        heading_level: None,
+    };
+    let markers = inject_active_syntax_markers(node, &mut text, &mut spans, 0, &ctx);
+    assert_eq!(text, "如 `zt` / sz )");
+    assert_eq!(spans.iter().map(|s| s.len).sum::<usize>(), text.len());
+    assert_eq!(markers.len(), 2);
+    // Doc u16 offset 2 ("如 ") sits AFTER opening backtick (byte 5); offset 4 sits BEFORE closing backtick (byte 7).
+    let open_after = doc_u16_to_disp_byte(&text, 0, 0, &markers, 2, DocToDispBias::AfterOpen);
+    let open_before = doc_u16_to_disp_byte(&text, 0, 0, &markers, 2, DocToDispBias::BeforeAll);
+    assert_eq!(&text[open_before..open_after], "`");
+    let close_at = doc_u16_to_disp_byte(&text, 0, 0, &markers, 4, DocToDispBias::AfterOpen);
+    assert_eq!(&text[open_after..close_at], "zt");
+    assert_eq!(disp_byte_to_doc_u16(&text, 0, &markers, open_after), 2);
+    assert_eq!(disp_byte_to_doc_u16(&text, 0, &markers, close_at), 4);
+    assert_eq!(
+        disp_byte_to_doc_u16(&text, 0, &markers, text.len()),
+        "如 zt / sz )".encode_utf16().count()
+    );
+
+    // Exiting marks (empty active_mark_names) suppresses markers even if caret sits at edge.
+    let (mut text_exited, mut spans_exited) = collect_inline_spans(node);
+    let ctx_exited = ActiveInlineSyntax {
+        caret_rel_u16: 4,
+        active_mark_names: Vec::new(),
+        heading_level: None,
+    };
+    assert!(
+        inject_active_syntax_markers(node, &mut text_exited, &mut spans_exited, 0, &ctx_exited)
+            .is_empty()
+    );
+    assert_eq!(text_exited, "如 zt / sz )");
+
+    // Nested bold + italic wraps symmetrically (outer **, inner *).
+    let nested = crate::prose_engine::ProseEngine::from_markdown("***hi***");
+    let nnode = nested.doc().child(0);
+    let (mut ntext, mut nspans) = collect_inline_spans(nnode);
+    let nctx = ActiveInlineSyntax {
+        caret_rel_u16: 1,
+        active_mark_names: vec!["bold".into(), "italic".into()],
+        heading_level: None,
+    };
+    let nmarkers = inject_active_syntax_markers(nnode, &mut ntext, &mut nspans, 0, &nctx);
+    assert_eq!(ntext, "***hi***");
+    assert_eq!(nspans.iter().map(|s| s.len).sum::<usize>(), ntext.len());
+    assert_eq!(nmarkers.len(), 4);
+
+    // Heading prefix `# ` is prepended only when heading text is non-empty, with UTF-8 safe URL truncation on links.
+    let link_url = format!("https://example.com/{}", "中文".repeat(30));
+    let heading = crate::prose_engine::ProseEngine::from_markdown(&format!("## [go]({link_url})"));
+    let hnode = heading.doc().child(0);
+    let (mut htext, mut hspans) = collect_inline_spans(hnode);
+    let hctx = ActiveInlineSyntax {
+        caret_rel_u16: 1,
+        active_mark_names: vec!["link".into()],
+        heading_level: Some(2),
+    };
+    let hmarkers = inject_active_syntax_markers(hnode, &mut htext, &mut hspans, 0, &hctx);
+    assert!(htext.starts_with("## [go](https://example.com/"));
+    assert!(htext.ends_with("…)"));
+    assert_eq!(hspans.iter().map(|s| s.len).sum::<usize>(), htext.len());
+    assert_eq!(hmarkers.len(), 3);
+    assert_eq!(disp_byte_to_doc_u16(&htext, 0, &hmarkers, 4), 0); // inside "## ["
+    assert_eq!(disp_byte_to_doc_u16(&htext, 0, &hmarkers, 6), 2); // after "go"
+}

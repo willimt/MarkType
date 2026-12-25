@@ -2,7 +2,16 @@
 
 use super::tabs::{ClosedTab, Reference};
 use super::*;
-use crate::desktop::ui::ButtonScale;
+use crate::preferences::ColumnTier;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ToolboxSubmenu {
+    ColumnWidth,
+    Write,
+    Workspace,
+    Documents,
+    Export,
+}
 
 #[derive(Default)]
 pub(super) struct ToolState {
@@ -10,6 +19,7 @@ pub(super) struct ToolState {
     pub(super) closed: Vec<ClosedTab>,
     pub(super) reference: Option<Reference>,
     pub(super) reference_ticket: Option<std::sync::Arc<()>>,
+    pub(super) submenu: Option<ToolboxSubmenu>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -129,47 +139,787 @@ impl Workbench {
         }
     }
 
-    pub(super) fn render_toolbox(&self, pal: Palette, cx: &Context<Self>) -> UiDialog {
-        let host = cx.entity();
-        let mut dlg = UiDialog::new("tools", self.tool_text("写作工具", "Writing tools"), pal)
-            .width(720.)
-            .on_dismiss(move |w, c| host.update(c, |wb, c| wb.close_tools(w, c)));
-        for group in GROUPS {
-            let mut buttons = div().w_full().flex().flex_wrap().gap(px(6.));
-            for &(tool, zh, en, binding) in group.2 {
-                buttons = buttons.child(
-                    UiButton::new(("tool", tool as usize), self.tool_text(zh, en), pal)
-                        .scale(ButtonScale::Sm)
-                        .tone(ButtonTone::Secondary)
-                        .when(!binding.is_empty(), |b| {
-                            b.tooltip(format_shortcut_display(binding))
-                        })
-                        .on_click(cx.listener(move |wb, _, w, c| wb.run_tool(tool, w, c))),
-                );
+    fn copy_active_markdown(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let md = tab.writer.read(cx).markdown_source().to_owned();
+            cx.write_to_clipboard(ClipboardItem::new_string(md));
+            let msg = self.tool_text("已复制 Markdown 内容", "Copied Markdown");
+            self.show_toast(FeedbackTone::Success, msg, cx);
+        }
+    }
+
+    fn copy_active_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.as_deref())
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(display_path(path)));
+            let msg = self.tool_text("已复制文件路径", "Copied file path");
+            self.show_toast(FeedbackTone::Success, msg, cx);
+        }
+    }
+
+    fn build_toolbox_submenu(
+        &self,
+        sub: ToolboxSubmenu,
+        width: f32,
+        max_h: f32,
+        include_back: bool,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> UiMenu {
+        let lang = self.prefs.language;
+        let active_tab = self.tabs.get(self.active_tab);
+        let read_only = active_tab.is_some_and(|t| t.writer.read(cx).read_only);
+        let is_pinned = self.is_pinned(self.active_tab);
+        let has_closed = !self.tools.closed.is_empty();
+        let has_reference = self.tools.reference.is_some();
+
+        let ent = cx.entity();
+        let tool_row = |id: &'static str,
+                        zh: &'static str,
+                        en: &'static str,
+                        tool: Tool,
+                        binding: &'static str,
+                        icon_name: Option<&'static str>| {
+            let ent = ent.clone();
+            let mut row = UiMenuRow::new(id, self.tool_text(zh, en), pal);
+            row = match icon_name {
+                Some(name) => row.editor_icon(name),
+                None => row.icon_spacer(),
+            };
+            if !binding.is_empty() {
+                row = row.shortcut(format_shortcut_display(binding));
             }
-            dlg = dlg.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(pal.accent))
-                            .child(self.tool_text(group.0, group.1)),
+            row.on_click(move |w, cx| {
+                ent.update(cx, |wb, cx| wb.run_tool(tool, w, cx));
+            })
+        };
+
+        let mut menu = UiMenu::new("toolbox-submenu", pal)
+            .width(width)
+            .max_height(max_h);
+        if include_back {
+            let ent_back = ent.clone();
+            menu = menu
+                .item(
+                    UiMenuRow::new("tb-back", self.tool_text("返回", "Back"), pal)
+                        .editor_icon("arrow-left")
+                        .on_click(move |_, cx| {
+                            ent_back.update(cx, |wb, cx| {
+                                wb.tools.submenu = None;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .separator();
+        }
+
+        match sub {
+            ToolboxSubmenu::ColumnWidth => {
+                for tier in [
+                    ColumnTier::Narrow,
+                    ColumnTier::Standard,
+                    ColumnTier::Wide,
+                    ColumnTier::Full,
+                ] {
+                    let ent = ent.clone();
+                    menu = menu.item(
+                        UiMenuRow::new(("tb-col", tier as usize), tier.label(lang), pal)
+                            .checked(self.prefs.column_tier == tier)
+                            .on_click(move |w, cx| {
+                                ent.update(cx, |wb, cx| {
+                                    wb.prefs.column_tier = tier;
+                                    wb.persist_prefs();
+                                    wb.apply_prefs_to_tabs(cx);
+                                    wb.close_tools(w, cx);
+                                });
+                            }),
+                    );
+                }
+            }
+            ToolboxSubmenu::Write => {
+                let ent_fm = ent.clone();
+                menu = menu
+                    .item(tool_row(
+                        "tb-w-template",
+                        "从模板新建",
+                        "New from template",
+                        Template,
+                        "ctrl-shift-n",
+                        Some("file"),
+                    ))
+                    .item(tool_row(
+                        "tb-w-snippet",
+                        "文本片段",
+                        "Snippets",
+                        Snippet,
+                        "ctrl-alt-j",
+                        None,
+                    ))
+                    .item(tool_row(
+                        "tb-w-typeset",
+                        "中英文排版",
+                        "CJK typography",
+                        Typeset,
+                        "",
+                        Some("wand"),
+                    ))
+                    .item(tool_row(
+                        "tb-w-table",
+                        "表格与排序",
+                        "Table and sort",
+                        Table,
+                        "",
+                        Some("table"),
+                    ))
+                    .item(
+                        tool_row("tb-w-paste", "智能粘贴", "Smart paste", Paste, "", None)
+                            .checked(self.prefs.smart_paste),
                     )
-                    .child(buttons),
+                    .item(tool_row(
+                        "tb-w-stats",
+                        "写作统计",
+                        "Writing statistics",
+                        Stats,
+                        "",
+                        None,
+                    ))
+                    .separator()
+                    .item(
+                        UiMenuRow::new(
+                            "tb-w-frontmatter",
+                            self.tool_text("添加文档属性", "Add Frontmatter"),
+                            pal,
+                        )
+                        .icon_spacer()
+                        .disabled(read_only)
+                        .on_click(move |w, cx| {
+                            ent_fm.update(cx, |wb, cx| {
+                                wb.close_tools(w, cx);
+                                if let Some(tab) = wb.tabs.get(wb.active_tab) {
+                                    tab.writer.update(cx, |v, cx| v.insert_frontmatter(w, cx));
+                                }
+                            });
+                        }),
+                    );
+            }
+            ToolboxSubmenu::Workspace => {
+                menu = menu
+                    .item(tool_row(
+                        "tb-ws-search",
+                        "工作区全文搜索",
+                        "Search in files",
+                        Search,
+                        "ctrl-shift-f",
+                        Some("search"),
+                    ))
+                    .item(tool_row(
+                        "tb-ws-links",
+                        "链接与反向引用",
+                        "Links and backlinks",
+                        Links,
+                        "",
+                        Some("link"),
+                    ))
+                    .item(tool_row(
+                        "tb-ws-rename",
+                        "重命名并更新引用",
+                        "Rename and update links",
+                        Rename,
+                        "",
+                        Some("edit"),
+                    ))
+                    .separator()
+                    .item(tool_row(
+                        "tb-ws-back",
+                        "返回上一位置",
+                        "Go back",
+                        Back,
+                        "ctrl-alt-left",
+                        Some("arrow-left"),
+                    ))
+                    .item(tool_row(
+                        "tb-ws-forward",
+                        "前往下一位置",
+                        "Go forward",
+                        Forward,
+                        "ctrl-alt-right",
+                        Some("arrow-right"),
+                    ));
+            }
+            ToolboxSubmenu::Documents => {
+                menu = menu
+                    .item(tool_row(
+                        "tb-d-history",
+                        "本地版本历史",
+                        "Local history",
+                        History,
+                        "ctrl-alt-h",
+                        Some("history"),
+                    ))
+                    .item(
+                        tool_row(
+                            "tb-d-compare",
+                            "双栏对照",
+                            "Compare side by side",
+                            Compare,
+                            "",
+                            Some("panel-right"),
+                        )
+                        .checked(has_reference),
+                    )
+                    .separator()
+                    .item(
+                        tool_row(
+                            "tb-d-pin",
+                            if is_pinned {
+                                "取消固定当前标签"
+                            } else {
+                                "固定当前标签"
+                            },
+                            if is_pinned { "Unpin tab" } else { "Pin tab" },
+                            Pin,
+                            "",
+                            Some("pin"),
+                        )
+                        .checked(is_pinned),
+                    )
+                    .item(
+                        tool_row(
+                            "tb-d-reopen",
+                            "重新打开关闭的标签",
+                            "Reopen closed tab",
+                            Reopen,
+                            "ctrl-shift-t",
+                            None,
+                        )
+                        .disabled(!has_closed),
+                    )
+                    .item(tool_row(
+                        "tb-d-close-clean",
+                        "关闭已保存的标签",
+                        "Close saved tabs",
+                        CloseClean,
+                        "",
+                        None,
+                    ));
+            }
+            ToolboxSubmenu::Export => {
+                let ent_pdf = ent.clone();
+                let ent_html = ent.clone();
+                menu = menu
+                    .item(
+                        UiMenuRow::new(
+                            "tb-e-pdf",
+                            self.tool_text("导出 PDF (Typst)", "Export PDF (Typst)"),
+                            pal,
+                        )
+                        .editor_icon("export")
+                        .shortcut(self.format_shortcut_hint("export_typst"))
+                        .on_click(move |w, cx| {
+                            ent_pdf.update(cx, |wb, cx| {
+                                wb.tools.submenu = None;
+                                wb.open_export_dialog(ExportFormat::TypstPdf, cx);
+                                wb.sync_export_inputs(w, cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        UiMenuRow::new(
+                            "tb-e-html",
+                            self.tool_text("导出 HTML", "Export HTML"),
+                            pal,
+                        )
+                        .icon_spacer()
+                        .shortcut(self.format_shortcut_hint("export_html"))
+                        .on_click(move |w, cx| {
+                            ent_html.update(cx, |wb, cx| {
+                                wb.tools.submenu = None;
+                                wb.open_export_dialog(ExportFormat::Html, cx);
+                                wb.sync_export_inputs(w, cx);
+                            });
+                        }),
+                    )
+                    .separator()
+                    .item(tool_row(
+                        "tb-e-images",
+                        "图片管理",
+                        "Manage images",
+                        Images,
+                        "ctrl-alt-i",
+                        Some("image"),
+                    ))
+                    .item(tool_row(
+                        "tb-e-preflight",
+                        "发布前检查",
+                        "Preflight checks",
+                        Preflight,
+                        "",
+                        Some("check"),
+                    ))
+                    .item(tool_row(
+                        "tb-e-merge",
+                        "合并导出 PDF",
+                        "Merge to PDF",
+                        Merge,
+                        "",
+                        None,
+                    ))
+                    .item(tool_row(
+                        "tb-e-bundle",
+                        "打包 Markdown 与图片",
+                        "Bundle Markdown and images",
+                        Bundle,
+                        "",
+                        None,
+                    ));
+            }
+        }
+        menu
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_toolbox(
+        &self,
+        active_mode: ViewMode,
+        wide_canvas: bool,
+        toc_visible: bool,
+        vp_w: f32,
+        vp_h: f32,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let ent = cx.entity();
+        let max_h = (vp_h - 60.0).max(240.0);
+        let active_sub = self.tools.submenu;
+        let has_path = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| t.path.as_ref())
+            .is_some();
+        let has_reference = self.tools.reference.is_some();
+        let narrow = vp_w < 540.0;
+
+        let clear_hover = |ent: &Entity<Self>| {
+            let ent = ent.clone();
+            move |hovered: &bool, _: &mut Window, cx: &mut App| {
+                if *hovered {
+                    ent.update(cx, |wb, cx| {
+                        if wb.tools.submenu.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        };
+        let sub_row = |id: &'static str,
+                       zh: &'static str,
+                       en: &'static str,
+                       sub: ToolboxSubmenu,
+                       icon_name: Option<&'static str>| {
+            let ent_h = ent.clone();
+            let ent_c = ent.clone();
+            let mut row = UiMenuRow::new(id, self.tool_text(zh, en), pal);
+            row = match icon_name {
+                Some(name) => row.editor_icon(name),
+                None => row.icon_spacer(),
+            };
+            row.submenu(true)
+                .active(active_sub == Some(sub))
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered && !narrow {
+                        ent_h.update(cx, |wb, cx| {
+                            if wb.tools.submenu != Some(sub) {
+                                wb.tools.submenu = Some(sub);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .on_click(move |_, cx| {
+                    ent_c.update(cx, |wb, cx| {
+                        wb.tools.submenu = if narrow || wb.tools.submenu != Some(sub) {
+                            Some(sub)
+                        } else {
+                            None
+                        };
+                        cx.notify();
+                    });
+                })
+        };
+
+        let backdrop = div()
+            .id("toolbox-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|wb, _, w, cx| {
+                    wb.close_tools(w, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|wb, _, w, cx| {
+                    wb.close_tools(w, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|wb, _, w, cx| {
+                    wb.close_tools(w, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_scroll(cx.listener(|wb, _, w, cx| {
+                wb.close_tools(w, cx);
+            }));
+
+        if narrow && let Some(sub) = active_sub {
+            let drilled = self.build_toolbox_submenu(sub, 248.0, max_h, true, pal, cx);
+            return backdrop.child(
+                div()
+                    .absolute()
+                    .top(px(42.0))
+                    .right(px(12.0))
+                    .child(drilled),
             );
         }
-        dlg.footer_action(
-            UiButton::new("done", self.tool_text("关闭", "Close"), pal)
-                .tone(ButtonTone::Ghost)
-                .on_click(cx.listener(|wb, _, w, c| wb.close_tools(w, c))),
-        )
+
+        let main_menu = UiMenu::new("toolbox-menu", pal)
+            .width(248.0)
+            .max_height(max_h)
+            .item(
+                UiMenuRow::new(
+                    "tb-compare",
+                    self.tool_text("双栏对照", "Compare side by side"),
+                    pal,
+                )
+                .editor_icon("panel-right")
+                .checked(has_reference)
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| ent.update(cx, |wb, cx| wb.run_tool(Tool::Compare, w, cx))
+                }),
+            )
+            .item(sub_row(
+                "tb-col-width",
+                "正文宽度",
+                "Column Width",
+                ToolboxSubmenu::ColumnWidth,
+                None,
+            ))
+            .separator()
+            .item(
+                UiMenuRow::new("tb-source", self.tool_text("源码模式", "Source Mode"), pal)
+                    .editor_icon("code")
+                    .shortcut(self.format_shortcut_hint("toggle_source"))
+                    .checked(active_mode == ViewMode::Source)
+                    .on_hover(clear_hover(&ent))
+                    .on_click({
+                        let ent = ent.clone();
+                        move |w, cx| {
+                            ent.update(cx, |wb, cx| {
+                                let next = if active_mode == ViewMode::Source {
+                                    ViewMode::LivePreview
+                                } else {
+                                    ViewMode::Source
+                                };
+                                wb.close_tools(w, cx);
+                                wb.toggle_view_mode(next, cx);
+                            });
+                        }
+                    }),
+            )
+            .item(
+                UiMenuRow::new(
+                    "tb-hide-syntax",
+                    self.tool_text("隐藏 Markdown 语法标记", "Hide Markdown Syntax"),
+                    pal,
+                )
+                .icon_spacer()
+                .checked(self.prefs.hide_syntax_markers)
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.toggle_hide_syntax_markers_pref(cx);
+                            wb.close_tools(w, cx);
+                        });
+                    }
+                }),
+            )
+            .item(
+                UiMenuRow::new("tb-zen", self.tool_text("专注模式", "Zen Mode"), pal)
+                    .editor_icon("focus")
+                    .shortcut(format_shortcut_display("f11"))
+                    .checked(self.zen_mode)
+                    .on_hover(clear_hover(&ent))
+                    .on_click({
+                        let ent = ent.clone();
+                        move |w, cx| {
+                            ent.update(cx, |wb, cx| {
+                                wb.close_tools(w, cx);
+                                wb.toggle_zen_mode(cx);
+                            });
+                        }
+                    }),
+            )
+            .item(
+                UiMenuRow::new(
+                    "tb-para-focus",
+                    self.tool_text("段落聚焦", "Paragraph Focus"),
+                    pal,
+                )
+                .icon_spacer()
+                .shortcut(self.format_shortcut_hint("paragraph_focus"))
+                .checked(self.prefs.paragraph_focus)
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.toggle_paragraph_focus_pref(cx);
+                            wb.close_tools(w, cx);
+                        });
+                    }
+                }),
+            )
+            .item(
+                UiMenuRow::new(
+                    "tb-typewriter",
+                    self.tool_text("打字机模式", "Typewriter Mode"),
+                    pal,
+                )
+                .icon_spacer()
+                .shortcut(self.format_shortcut_hint("typewriter"))
+                .checked(self.prefs.typewriter)
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.toggle_typewriter_pref(cx);
+                            wb.close_tools(w, cx);
+                        });
+                    }
+                }),
+            )
+            .item(
+                UiMenuRow::new(
+                    "tb-reading",
+                    self.tool_text("只读模式", "Reading Mode"),
+                    pal,
+                )
+                .editor_icon("read")
+                .shortcut(format_shortcut_display("ctrl-shift-r"))
+                .checked(active_mode == ViewMode::Reading)
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.close_tools(w, cx);
+                            wb.toggle_reading_mode(cx);
+                        });
+                    }
+                }),
+            )
+            .separator()
+            .item(
+                UiMenuRow::new(
+                    "tb-find",
+                    self.tool_text("查找与替换", "Find & Replace"),
+                    pal,
+                )
+                .icon(IconName::Search)
+                .shortcut(self.format_shortcut_hint("find_replace"))
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.close_tools(w, cx);
+                            wb.open_find(false, w, cx);
+                        });
+                    }
+                }),
+            )
+            .item(
+                UiMenuRow::new("tb-toc", self.tool_text("显示大纲", "Show Outline"), pal)
+                    .editor_icon("outline")
+                    .shortcut(format_shortcut_display("ctrl-shift-l"))
+                    .checked(toc_visible)
+                    .on_hover(clear_hover(&ent))
+                    .on_click({
+                        let ent = ent.clone();
+                        move |w, cx| {
+                            ent.update(cx, |wb, cx| {
+                                wb.close_tools(w, cx);
+                                wb.toggle_toc(wide_canvas, cx);
+                            });
+                        }
+                    }),
+            )
+            .item(
+                UiMenuRow::new("tb-status", self.tool_text("状态栏", "Status Bar"), pal)
+                    .icon_spacer()
+                    .checked(self.prefs.show_status_bar)
+                    .on_hover(clear_hover(&ent))
+                    .on_click({
+                        let ent = ent.clone();
+                        move |w, cx| {
+                            ent.update(cx, |wb, cx| {
+                                wb.toggle_status_bar_pref(cx);
+                                wb.close_tools(w, cx);
+                            });
+                        }
+                    }),
+            )
+            .item(
+                UiMenuRow::new(
+                    "tb-code-wrap",
+                    self.tool_text("代码块自动换行", "Wrap Code Lines"),
+                    pal,
+                )
+                .editor_icon("wrap-text")
+                .checked(self.prefs.code_wrap)
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    let next = !self.prefs.code_wrap;
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.set_code_wrap_pref(next, cx);
+                            wb.close_tools(w, cx);
+                        });
+                    }
+                }),
+            )
+            .separator()
+            .item(sub_row(
+                "tb-grp-write",
+                "写作工具",
+                "Writing Tools",
+                ToolboxSubmenu::Write,
+                Some("sparkles"),
+            ))
+            .item(sub_row(
+                "tb-grp-workspace",
+                "工作区与导航",
+                "Workspace & Navigation",
+                ToolboxSubmenu::Workspace,
+                Some("folder"),
+            ))
+            .item(sub_row(
+                "tb-grp-docs",
+                "文稿与标签",
+                "Documents & Tabs",
+                ToolboxSubmenu::Documents,
+                Some("history"),
+            ))
+            .separator()
+            .item(sub_row(
+                "tb-grp-export",
+                "导出与发布",
+                "Export & Publish",
+                ToolboxSubmenu::Export,
+                Some("export"),
+            ))
+            .item(
+                UiMenuRow::new(
+                    "tb-copy-md",
+                    self.tool_text("复制为 Markdown", "Copy as Markdown"),
+                    pal,
+                )
+                .editor_icon("copy")
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.copy_active_markdown(cx);
+                            wb.close_tools(w, cx);
+                        });
+                    }
+                }),
+            )
+            .item(
+                UiMenuRow::new(
+                    "tb-copy-path",
+                    self.tool_text("复制文件路径", "Copy File Path"),
+                    pal,
+                )
+                .icon_spacer()
+                .disabled(!has_path)
+                .on_hover(clear_hover(&ent))
+                .on_click({
+                    let ent = ent.clone();
+                    move |w, cx| {
+                        ent.update(cx, |wb, cx| {
+                            wb.copy_active_path(cx);
+                            wb.close_tools(w, cx);
+                        });
+                    }
+                }),
+            )
+            .separator()
+            .item(
+                UiMenuRow::new("tb-settings", self.tool_text("设置…", "Settings…"), pal)
+                    .icon(IconName::Settings)
+                    .shortcut(self.format_shortcut_hint("settings"))
+                    .on_hover(clear_hover(&ent))
+                    .on_click({
+                        let ent = ent.clone();
+                        move |_, cx| {
+                            ent.update(cx, |wb, cx| {
+                                wb.tools.submenu = None;
+                                wb.sync_export_templates();
+                                wb.open_font_picker = None;
+                                wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
+
+        let mut container = backdrop.child(
+            div()
+                .absolute()
+                .top(px(42.0))
+                .right(px(12.0))
+                .child(main_menu),
+        );
+        if let Some(sub) = active_sub {
+            let (raw_top, est_h): (f32, f32) = match sub {
+                ToolboxSubmenu::ColumnWidth => (76.0, 152.0),
+                ToolboxSubmenu::Write => (388.0, 278.0),
+                ToolboxSubmenu::Workspace => (422.0, 206.0),
+                ToolboxSubmenu::Documents => (456.0, 206.0),
+                ToolboxSubmenu::Export => (498.0, 240.0),
+            };
+            let sub_top = raw_top.clamp(42.0, (vp_h - est_h - 12.0).max(42.0));
+            let submenu = self.build_toolbox_submenu(sub, 236.0, max_h, false, pal, cx);
+            container = container.child(
+                div()
+                    .absolute()
+                    .top(px(sub_top))
+                    .right(px(266.0))
+                    .child(submenu),
+            );
+        }
+        container
     }
 
     pub(super) fn close_tools(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.tools.submenu = None;
         self.overlay = OverlayKind::None;
         self.focus_tab(self.active_tab, w, cx);
         cx.notify();
@@ -185,6 +935,11 @@ impl Workbench {
         {
             return;
         }
+        if tool == Hub && self.overlay == OverlayKind::Toolbox {
+            self.close_tools(w, cx);
+            return;
+        }
+        self.tools.submenu = None;
         self.overlay = OverlayKind::None;
         self.pending_open = None;
         self.focus_tab(self.active_tab, w, cx);

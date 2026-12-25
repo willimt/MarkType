@@ -471,8 +471,11 @@ impl<'a> Reader<'a> {
                 out.push(self.heading(h.depth, inline)?);
             }
             mdast::Node::Blockquote(q) => {
-                let inner = self.blocks(&q.children)?;
+                let mut inner = self.blocks(&q.children)?;
                 if self.has_node(&n.blockquote) {
+                    if inner.is_empty() {
+                        inner.push(self.paragraph(Vec::new())?);
+                    }
                     out.push(self.node(&n.blockquote, Attrs::new(), inner)?);
                 } else {
                     out.extend(inner);
@@ -551,7 +554,7 @@ impl<'a> Reader<'a> {
                             _ => None,
                         };
                         let checked = task_state.filter(|_| tasks);
-                        if run.is_some_and(|task| task != checked.is_some()) {
+                        if run.is_some_and(|task| task != checked.is_some()) && !items.is_empty() {
                             let list = if run == Some(true) {
                                 &n.task_list
                             } else {
@@ -580,8 +583,11 @@ impl<'a> Reader<'a> {
                             } else {
                                 inner.insert(0, self.paragraph(marker)?);
                             }
-                        } else if inner.is_empty() {
-                            inner.push(self.paragraph(Vec::new())?);
+                        } else if inner
+                            .first()
+                            .is_none_or(|first| first.ty().name() != n.paragraph)
+                        {
+                            inner.insert(0, self.paragraph(Vec::new())?);
                         }
                         items.push(match checked {
                             Some(done) => {
@@ -592,12 +598,14 @@ impl<'a> Reader<'a> {
                             None => self.node(&n.list_item, Attrs::new(), inner)?,
                         });
                     }
-                    let list = if run == Some(true) {
-                        &n.task_list
-                    } else {
-                        name
-                    };
-                    out.push(self.node(list, attrs, items)?);
+                    if !items.is_empty() {
+                        let list = if run == Some(true) {
+                            &n.task_list
+                        } else {
+                            name
+                        };
+                        out.push(self.node(list, attrs, items)?);
+                    }
                 } else {
                     for item in &l.children {
                         out.extend(self.blocks(item.children().map(Vec::as_slice).unwrap_or(&[]))?);
@@ -605,19 +613,19 @@ impl<'a> Reader<'a> {
                 }
             }
             mdast::Node::Table(t) if table_node_types(self.schema).is_some() => {
-                out.push(self.table(t)?);
+                if t.children.is_empty() {
+                    out.push(self.paragraph(Vec::new())?);
+                } else {
+                    out.push(self.table(t)?);
+                }
             }
             mdast::Node::Html(h)
                 if !h.value.contains('\n')
                     && is_html_table(&h.value)
-                    && table_node_types(self.schema).is_some() =>
+                    && table_node_types(self.schema).is_some()
+                    && let Some(nodes) = self.parse_valid_html_table(&h.value) =>
             {
-                // A table written as HTML: read with the schema's rules.
-                let parsed =
-                    DomParser::from_schema(self.schema).parse(&h.value, &ParseOptions::default());
-                for i in 0..parsed.child_count() {
-                    out.push(parsed.child(i).clone());
-                }
+                out.extend(nodes);
             }
             mdast::Node::Html(h)
                 if self.has_node(&n.image)
@@ -676,6 +684,18 @@ impl<'a> Reader<'a> {
             },
         }
         Ok(())
+    }
+
+    fn parse_valid_html_table(&self, html: &str) -> Option<Vec<Node>> {
+        let parsed = DomParser::from_schema(self.schema).parse(html, &ParseOptions::default());
+        if parsed.child_count() == 0 || parsed.check().is_err() {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(parsed.child_count());
+        for i in 0..parsed.child_count() {
+            nodes.push(parsed.child(i).clone());
+        }
+        Some(nodes)
     }
 
     // A GFM table: its first row of header cells, each cell a paragraph,

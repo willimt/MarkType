@@ -6,8 +6,9 @@ use super::images::{
     ImageLocation, parse_frontmatter_entries, render_image_card, render_inline_badge_image,
 };
 use super::inline::{
-    collect_code_spans, collect_inline_spans, detect_callout, is_standalone_math_paragraph,
-    render_inline_math_paragraph, render_math_editor_card, trim_leading_spans,
+    ActiveInlineSyntax, collect_code_spans, collect_inline_spans, detect_callout,
+    inject_active_syntax_markers, is_standalone_math_paragraph, render_inline_math_paragraph,
+    render_math_editor_card, trim_leading_spans,
 };
 use super::preview::compute_table_col_shares;
 use super::text_element::TextBlockElement;
@@ -117,6 +118,29 @@ pub(super) fn render_block_node(
             } else {
                 None
             };
+            let sel = writer.prose.selection();
+            let virtual_markers = if !writer.hide_syntax_markers
+                && !writer.read_only
+                && writer.caret_placed
+                && sel.empty()
+                && sel.head() >= content_start
+                && sel.head() <= content_end
+            {
+                let ctx = ActiveInlineSyntax {
+                    caret_rel_u16: sel.head() - content_start,
+                    active_mark_names: writer.prose.active_mark_names(),
+                    heading_level: Some(level),
+                };
+                inject_active_syntax_markers(
+                    node,
+                    &mut text,
+                    &mut runs_spec,
+                    bctx.hide_prefix_bytes,
+                    &ctx,
+                )
+            } else {
+                Vec::new()
+            };
             div()
                 .w_full()
                 .when(bctx.in_quote, |d| {
@@ -134,6 +158,7 @@ pub(super) fn render_block_node(
                     content_start,
                     content_end,
                     text,
+                    virtual_markers,
                     runs_spec,
                     placeholder,
                     font_size,
@@ -264,6 +289,28 @@ pub(super) fn render_block_node(
                     cx,
                 );
             }
+            let virtual_markers = if !writer.hide_syntax_markers
+                && !writer.read_only
+                && writer.caret_placed
+                && sel.empty()
+                && sel.head() >= content_start
+                && sel.head() <= content_end
+            {
+                let ctx = ActiveInlineSyntax {
+                    caret_rel_u16: sel.head() - content_start,
+                    active_mark_names: writer.prose.active_mark_names(),
+                    heading_level: None,
+                };
+                inject_active_syntax_markers(
+                    node,
+                    &mut text,
+                    &mut runs_spec,
+                    bctx.hide_prefix_bytes,
+                    &ctx,
+                )
+            } else {
+                Vec::new()
+            };
             let mut para_box = div()
                 .w_full()
                 .py(px(if bctx.in_table { 0. } else { 1. }))
@@ -275,6 +322,7 @@ pub(super) fn render_block_node(
                     content_start,
                     content_end,
                     text,
+                    virtual_markers,
                     runs_spec,
                     placeholder,
                     font_size,
@@ -886,7 +934,8 @@ pub(super) fn render_block_node(
                 );
             }
 
-            let soft_wrap = raw_kind.is_some();
+            let code_wrap = raw_kind.is_none() && writer.code_wrap;
+            let soft_wrap = raw_kind.is_some() || code_wrap;
             let code_group = SharedString::from(format!("code-card-{block_id}"));
             let sel_head = writer.prose.selection().head();
             let caret_in_code = sel_head >= content_start && sel_head <= content_end;
@@ -948,11 +997,20 @@ pub(super) fn render_block_node(
                                 .text_size(px(11.5))
                                 .text_color(rgb(p.muted))
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .label(label)
                                 .tooltip(crate::desktop::editor_i18n::current().code_set_language)
-                                .on_click(
-                                    cx.listener(move |_, _, _, c| c.emit(Changed::Code(node_pos))),
+                                .child(
+                                    div().flex().items_center().gap(px(4.)).child(label).child(
+                                        div()
+                                            .opacity(0.62)
+                                            .child(icon("chevron").with_size(px(10.))),
+                                    ),
                                 )
+                                .on_click(cx.listener(move |_, ev: &ClickEvent, _, c| {
+                                    c.emit(Changed::Code {
+                                        node_pos,
+                                        anchor: ev.position(),
+                                    })
+                                }))
                                 .into_any_element()
                         })
                         .child(
@@ -962,6 +1020,59 @@ pub(super) fn render_block_node(
                                 .gap(px(2.))
                                 .opacity(if show_code_actions { 1. } else { 0. })
                                 .group_hover(code_group, |s| s.opacity(1.))
+                                .when(raw_kind.is_none(), |d| {
+                                    d.child(
+                                        Button::new(("wrap-code", block_id))
+                                            .ghost()
+                                            .h(px(24.))
+                                            .px(px(7.))
+                                            .rounded(px(5.))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(if code_wrap {
+                                                p.accent
+                                            } else {
+                                                p.muted
+                                            }))
+                                            .when(code_wrap, |b| {
+                                                b.bg(p.accent_soft_alpha(if p.dark {
+                                                    0.18
+                                                } else {
+                                                    0.12
+                                                }))
+                                            })
+                                            .tooltip(if code_wrap {
+                                                crate::desktop::editor_i18n::current()
+                                                    .code_wrap_disable_tip
+                                            } else {
+                                                crate::desktop::editor_i18n::current()
+                                                    .code_wrap_enable_tip
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(icon("wrap-text").with_size(px(12.5)))
+                                                    .child(
+                                                        crate::desktop::editor_i18n::current()
+                                                            .code_wrap,
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |s, _, w, c| {
+                                                let next = !code_wrap;
+                                                s.code_wrap = next;
+                                                s.prose_layout
+                                                    .borrow_mut()
+                                                    .measured_heights
+                                                    .clear();
+                                                c.emit(Changed::SetCodeWrap(next));
+                                                c.notify();
+                                                if !s.read_only {
+                                                    s.focus(w, c);
+                                                }
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new(("copy-code", block_id))
                                         .ghost()
@@ -1039,6 +1150,7 @@ pub(super) fn render_block_node(
                                     content_start,
                                     content_end,
                                     text,
+                                    virtual_markers: Vec::new(),
                                     runs_spec,
                                     placeholder: Some(
                                         crate::desktop::editor_i18n::current().ph_code_empty.into(),
@@ -1048,7 +1160,11 @@ pub(super) fn render_block_node(
                                     base_weight: FontWeight::NORMAL,
                                     is_code: true,
                                     soft_wrap: true,
-                                    gutter_width: px(0.),
+                                    gutter_width: if raw_kind.is_none() {
+                                        px(gutter_w)
+                                    } else {
+                                        px(0.)
+                                    },
                                     dimmed,
                                     align: TextAlign::Left,
                                     text_color: rgb(p.ink).into(),
@@ -1063,6 +1179,7 @@ pub(super) fn render_block_node(
                                     content_start,
                                     content_end,
                                     text,
+                                    virtual_markers: Vec::new(),
                                     runs_spec,
                                     placeholder: Some(
                                         crate::desktop::editor_i18n::current().ph_code_empty.into(),

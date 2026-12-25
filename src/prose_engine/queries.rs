@@ -112,6 +112,27 @@ impl ProseEngine {
         self.state.doc().range_has_mark(sel.from(), sel.to(), &ty)
     }
 
+    /// Names of marks active at a collapsed caret (honoring `stored_marks`).
+    pub fn active_mark_names(&self) -> Vec<String> {
+        let sel = self.state.selection();
+        if !sel.empty() {
+            return Vec::new();
+        }
+        if let Some(stored) = self.state.stored_marks() {
+            return stored.iter().map(|m| m.ty().name().to_owned()).collect();
+        }
+        self.state
+            .doc()
+            .resolve(sel.from())
+            .map(|rpos| {
+                rpos.marks()
+                    .iter()
+                    .map(|m| m.ty().name().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn active_heading_level(&self) -> Option<u8> {
         let rpos = self
             .state

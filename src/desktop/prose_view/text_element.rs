@@ -1,11 +1,12 @@
 //! Custom GPUI `Element` that shapes, lays out, and paints a single ProseMirror textblock.
 
 use super::layout::{
-    PillKind, ProseLayout, ShapedSegment, TextBlockLayout, caret_position_for_index, u16_to_byte,
+    DocToDispBias, PillKind, ProseLayout, ShapedSegment, TextBlockLayout, VirtualMarker,
+    caret_position_for_index, disp_byte_to_doc_u16, doc_u16_to_disp_byte, u16_to_byte,
 };
 use crate::desktop::writer::Writer;
 use crate::rich_editor::model::utf16_len;
-use gpui_kit::*;
+use gpui_kit::{component::ActiveTheme, *};
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 /// Custom GPUI Element that shapes, lays out, and paints a single ProseMirror
@@ -17,6 +18,7 @@ pub(super) struct TextBlockElement {
     pub(super) content_start: usize,
     pub(super) content_end: usize,
     pub(super) text: String,
+    pub(super) virtual_markers: Vec<VirtualMarker>,
     pub(super) runs_spec: Vec<StyledSpan>,
     pub(super) placeholder: Option<SharedString>,
     pub(super) font_size: Pixels,
@@ -40,6 +42,7 @@ pub(super) struct StyledSpan {
     pub(super) code: bool,
     pub(super) math: bool,
     pub(super) math_delim: bool,
+    pub(super) syntax_delim: bool,
     pub(super) highlight: bool,
     pub(super) link: bool,
     pub(super) color_override: Option<u32>,
@@ -107,6 +110,54 @@ impl TextBlockElement {
             }
             let text = &self.text[seg.byte_range.clone()];
             let shape = &seg.shape;
+            if !self.virtual_markers.is_empty() {
+                for hit in hits[first_hit..].iter().take_while(|hit| hit.start < end) {
+                    let s_doc = hit.start.max(start) - self.content_start;
+                    let e_doc = hit.end.min(end) - self.content_start;
+                    let a = caret_position_for_index(
+                        shape,
+                        doc_u16_to_disp_byte(
+                            text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &self.virtual_markers,
+                            s_doc,
+                            DocToDispBias::AfterOpen,
+                        ),
+                        self.line_height,
+                        true,
+                    );
+                    let b = caret_position_for_index(
+                        shape,
+                        doc_u16_to_disp_byte(
+                            text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &self.virtual_markers,
+                            e_doc,
+                            DocToDispBias::BeforeAll,
+                        ),
+                        self.line_height,
+                        false,
+                    );
+                    let color = if writer.active_search_match.as_ref() == Some(hit) {
+                        active
+                    } else {
+                        normal
+                    };
+                    crate::desktop::ui::paint_wrapped_line_range_selection(
+                        shape,
+                        seg.origin,
+                        a,
+                        b,
+                        self.font_size,
+                        self.line_height,
+                        color,
+                        window,
+                    );
+                }
+                continue;
+            }
             let layout = &shape.unwrapped_layout;
             // Wrap boundaries are the first glyphs on subsequent visual rows.
             let boundary = |row: usize| {
@@ -268,6 +319,7 @@ impl Element for TextBlockElement {
         let segs_out = Rc::new(RefCell::new(Vec::new()));
         let out_clone = segs_out.clone();
         let text = self.text.clone();
+        let virtual_markers = self.virtual_markers.clone();
         let runs_spec = self.runs_spec.clone();
         let placeholder = self.placeholder.clone();
         let font_size = self.font_size;
@@ -344,6 +396,7 @@ impl Element for TextBlockElement {
             let mut segments = Vec::new();
             let mut top = px(0.);
             let mut max_line_w = width;
+            let show_gutter_numbers = is_code && gutter_width > px(0.);
 
             if text.is_empty() {
                 let shown = placeholder.clone().unwrap_or_else(|| " ".into());
@@ -377,6 +430,7 @@ impl Element for TextBlockElement {
                         shape: Rc::new(shape),
                         origin: point(gutter_width, top),
                         height: h,
+                        line_number: show_gutter_numbers.then_some(1),
                     });
                     top += h;
                 }
@@ -387,9 +441,10 @@ impl Element for TextBlockElement {
                 let mut span_idx = 0usize;
                 let mut span_consumed = 0usize;
 
-                for line in text.split('\n') {
+                for (line_idx, line) in text.split('\n').enumerate() {
                     let line_bytes = line.len();
-                    let line_u16 = utf16_len(line);
+                    let line_u16 =
+                        disp_byte_to_doc_u16(line, byte_cursor, &virtual_markers, line.len());
                     let mut line_runs = Vec::new();
                     let mut line_pills: Vec<(Range<usize>, PillKind)> = Vec::new();
                     let mut remaining = line_bytes;
@@ -411,18 +466,34 @@ impl Element for TextBlockElement {
                         } else {
                             base_font.clone()
                         };
-                        if sp.bold {
-                            r_font.weight = FontWeight::BOLD;
+                        if sp.syntax_delim {
+                            r_font.weight = FontWeight::NORMAL;
+                            r_font.style = FontStyle::Normal;
+                        } else {
+                            if sp.bold {
+                                r_font.weight = FontWeight::BOLD;
+                            }
+                            if sp.italic {
+                                r_font.style = FontStyle::Italic;
+                            }
+                            if sp.math {
+                                r_font = font(mono_font.clone());
+                                r_font.fallbacks = code_fallbacks.clone();
+                                r_font.style = FontStyle::Italic;
+                            }
                         }
-                        if sp.italic {
-                            r_font.style = FontStyle::Italic;
-                        }
-                        if sp.math {
-                            r_font = font(mono_font.clone());
-                            r_font.fallbacks = code_fallbacks.clone();
-                            r_font.style = FontStyle::Italic;
-                        }
-                        let mut color: Hsla = if let Some(rgb_val) = sp.color_override {
+                        let mut color: Hsla = if sp.syntax_delim {
+                            Hsla {
+                                a: if dimmed {
+                                    0.14
+                                } else if p.dark {
+                                    0.44
+                                } else {
+                                    0.42
+                                },
+                                ..rgb(p.muted).into()
+                            }
+                        } else if let Some(rgb_val) = sp.color_override {
                             rgb(p.adapt_inline_fg(rgb_val)).into()
                         } else if sp.math_delim {
                             Hsla {
@@ -441,7 +512,7 @@ impl Element for TextBlockElement {
                         } else {
                             text_color
                         };
-                        if dimmed {
+                        if dimmed && !sp.syntax_delim {
                             color.a *= 0.26;
                         }
                         // Record compact rounded pill ranges (painted at glyph height in `paint()`,
@@ -484,7 +555,9 @@ impl Element for TextBlockElement {
                                 line_pills.push((line_off..line_off + take, PillKind::Code));
                             }
                         }
-                        let underline = if sp.link {
+                        let underline = if sp.syntax_delim {
+                            None
+                        } else if sp.link {
                             Some(UnderlineStyle {
                                 thickness: px(1.),
                                 color: Some(Hsla {
@@ -502,7 +575,7 @@ impl Element for TextBlockElement {
                         } else {
                             None
                         };
-                        let strikethrough = if sp.strike {
+                        let strikethrough = if !sp.syntax_delim && sp.strike {
                             Some(StrikethroughStyle {
                                 thickness: px(1.),
                                 color: Some(color),
@@ -551,7 +624,7 @@ impl Element for TextBlockElement {
                         .text_system()
                         .shape_text(shown, font_size, &line_runs, wrap_width, None)
                     {
-                        for shape in shaped_lines {
+                        for (sub_idx, shape) in shaped_lines.into_iter().enumerate() {
                             let sz = shape.size(line_height);
                             let h = sz.height.max(line_height);
                             if is_code {
@@ -564,6 +637,8 @@ impl Element for TextBlockElement {
                                 shape: Rc::new(shape),
                                 origin: point(gutter_width, top),
                                 height: h,
+                                line_number: (show_gutter_numbers && sub_idx == 0)
+                                    .then_some(line_idx + 1),
                             });
                             top += h;
                         }
@@ -621,6 +696,7 @@ impl Element for TextBlockElement {
             content_start: self.content_start,
             content_end: self.content_end,
             text: self.text.clone(),
+            virtual_markers: self.virtual_markers.clone(),
             lines: segs.clone(),
             bounds,
             font_size: self.font_size,
@@ -633,7 +709,7 @@ impl Element for TextBlockElement {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         segs: &mut Vec<ShapedSegment>,
         window: &mut Window,
@@ -719,14 +795,21 @@ impl Element for TextBlockElement {
                     continue;
                 }
                 let seg_text = &self.text[seg.byte_range.clone()];
-                let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
-                let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
+                let s_doc = b_from.max(seg.u16_range.start);
+                let e_doc = b_to.min(seg.u16_range.end);
                 let a = if seg_text.is_empty() {
                     point(px(0.), px(0.))
                 } else {
                     caret_position_for_index(
                         &seg.shape,
-                        u16_to_byte(seg_text, s_u16),
+                        doc_u16_to_disp_byte(
+                            seg_text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &self.virtual_markers,
+                            s_doc,
+                            DocToDispBias::AfterOpen,
+                        ),
                         self.line_height,
                         true,
                     )
@@ -736,7 +819,14 @@ impl Element for TextBlockElement {
                 } else {
                     caret_position_for_index(
                         &seg.shape,
-                        u16_to_byte(seg_text, e_u16),
+                        doc_u16_to_disp_byte(
+                            seg_text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &self.virtual_markers,
+                            e_doc,
+                            DocToDispBias::BeforeAll,
+                        ),
                         self.line_height,
                         false,
                     )
@@ -761,6 +851,51 @@ impl Element for TextBlockElement {
                 .paint(seg.origin, self.line_height, self.align, None, window, cx);
         }
 
+        // Paint aligned logical line numbers in the left gutter for soft-wrapped code blocks.
+        if self.is_code && self.gutter_width > px(0.) {
+            let clip = window.content_mask().bounds;
+            let gutter_font = font(cx.theme().mono_font_family.clone());
+            let gutter_size = self.font_size * 0.88;
+            let gutter_color = Hsla {
+                a: if self.dimmed { 0.18 } else { 0.52 },
+                ..rgb(p.muted).into()
+            };
+            let num_box_w = (self.gutter_width - px(10.)).max(px(12.));
+            for seg in segs.iter() {
+                if seg.origin.y + self.line_height < clip.top() || seg.origin.y > clip.bottom() {
+                    continue;
+                }
+                let Some(no) = seg.line_number else {
+                    continue;
+                };
+                let label: SharedString = no.to_string().into();
+                let run = TextRun {
+                    len: label.len(),
+                    font: gutter_font.clone(),
+                    color: gutter_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                if let Ok(shaped) =
+                    window
+                        .text_system()
+                        .shape_text(label, gutter_size, &[run], None, None)
+                    && let Some(line_shape) = shaped.into_iter().next()
+                {
+                    let x = bounds.left() + (num_box_w - line_shape.width()).max(px(0.));
+                    let _ = line_shape.paint(
+                        point(x, seg.origin.y),
+                        self.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+
         // 3. Paint IME preedit underline if active inside this block
         if let Some(pre) = preedit
             && pre.to > self.content_start
@@ -773,15 +908,35 @@ impl Element for TextBlockElement {
                     continue;
                 }
                 let seg_text = &self.text[seg.byte_range.clone()];
-                let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
-                let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
+                let s_doc = b_from.max(seg.u16_range.start);
+                let e_doc = b_to.min(seg.u16_range.end);
                 let a = seg
                     .shape
-                    .position_for_index(u16_to_byte(seg_text, s_u16), self.line_height)
+                    .position_for_index(
+                        doc_u16_to_disp_byte(
+                            seg_text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &self.virtual_markers,
+                            s_doc,
+                            DocToDispBias::AfterOpen,
+                        ),
+                        self.line_height,
+                    )
                     .unwrap_or_default();
                 let b = seg
                     .shape
-                    .position_for_index(u16_to_byte(seg_text, e_u16), self.line_height)
+                    .position_for_index(
+                        doc_u16_to_disp_byte(
+                            seg_text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &self.virtual_markers,
+                            e_doc,
+                            DocToDispBias::BeforeAll,
+                        ),
+                        self.line_height,
+                    )
                     .unwrap_or_default();
                 window.paint_quad(fill(
                     Bounds::new(
@@ -802,13 +957,19 @@ impl Element for TextBlockElement {
                 .or_else(|| segs.last())
             {
                 let seg_text = &self.text[seg.byte_range.clone()];
-                let local_u16 = rel_u16.saturating_sub(seg.u16_range.start);
                 let local_pt = if seg_text.is_empty() {
                     point(px(0.), px(0.))
                 } else {
                     caret_position_for_index(
                         &seg.shape,
-                        u16_to_byte(seg_text, local_u16),
+                        doc_u16_to_disp_byte(
+                            seg_text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &self.virtual_markers,
+                            rel_u16,
+                            DocToDispBias::AfterOpen,
+                        ),
                         self.line_height,
                         caret_downstream,
                     )

@@ -106,7 +106,8 @@ impl AssetSource for Assets {
             "window-close",
             "window-maximize",
             "window-minimize",
-            "window-restore"
+            "window-restore",
+            "wrap-text"
         );
         if let Some(svg) = ExtraIcons.load(path)? {
             return Ok(Some(svg));
@@ -156,4 +157,10 @@ fn application_icons_resolve_in_the_reduced_bundle() {
         assert!(Assets.load(&path).unwrap().is_some(), "{path}");
     }
     assert!(Assets.load("marktype/editor/bold.svg").unwrap().is_some());
+    assert!(
+        Assets
+            .load("marktype/editor/wrap-text.svg")
+            .unwrap()
+            .is_some()
+    );
 }

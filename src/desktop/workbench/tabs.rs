@@ -47,7 +47,7 @@ impl ClosedTab {
 
 pub(super) struct Reference {
     id: usize,
-    writer: Entity<Writer>,
+    pub(super) writer: Entity<Writer>,
     sync_scroll: bool,
     last_synced_ratio: Option<f32>,
     sync_ticket: Option<std::sync::Arc<()>>,
@@ -394,6 +394,7 @@ impl Workbench {
                         v.code_font_family.clone_from(&main.code_font_family);
                         v.prose_size = main.prose_size;
                         v.code_size = main.code_size;
+                        v.code_wrap = main.code_wrap;
                         v.line_height_ratio = main.line_height_ratio;
                         v.set_english(main.english);
                         v.set_view_mode_cx(ViewMode::Reading, c);
@@ -433,6 +434,9 @@ impl Workbench {
                                     {
                                         wb.switch_to_tab(i, window, c);
                                     }
+                                }
+                                Changed::SetCodeWrap(wrap) => {
+                                    wb.set_code_wrap_pref(*wrap, c);
                                 }
                                 _ => {}
                             },

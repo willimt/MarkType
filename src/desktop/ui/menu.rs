@@ -110,6 +110,8 @@ impl RenderOnce for UiMenu {
     }
 }
 
+type HoverCb = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+
 #[derive(IntoElement)]
 pub(crate) struct UiMenuRow {
     id: ElementId,
@@ -120,8 +122,12 @@ pub(crate) struct UiMenuRow {
     reserve_icon: bool,
     active: bool,
     danger: bool,
+    checked: bool,
+    submenu: bool,
+    disabled: bool,
     palette: Palette,
     on_click: Option<UiCb>,
+    on_hover: Option<HoverCb>,
 }
 
 impl UiMenuRow {
@@ -135,8 +141,12 @@ impl UiMenuRow {
             reserve_icon: false,
             active: false,
             danger: false,
+            checked: false,
+            submenu: false,
+            disabled: false,
             palette,
             on_click: None,
+            on_hover: None,
         }
     }
 
@@ -170,8 +180,28 @@ impl UiMenuRow {
         self
     }
 
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    pub fn submenu(mut self, submenu: bool) -> Self {
+        self.submenu = submenu;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
     pub fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_hover(mut self, f: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_hover = Some(Rc::new(f));
         self
     }
 }
@@ -180,6 +210,7 @@ impl RenderOnce for UiMenuRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let fp = self.palette.floating();
         let cb = self.on_click;
+        let hover_cb = self.on_hover;
         let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
         let active_bg = fp.accent_soft_alpha(if fp.dark { 0.18 } else { 0.10 });
         let hover_bg = if self.danger {
@@ -212,13 +243,21 @@ impl RenderOnce for UiMenuRow {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .cursor_pointer()
-            .when(self.active && !self.danger, |d| d.bg(active_bg))
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(pressed_bg));
+            .when(self.disabled, |d| d.opacity(0.45))
+            .when(!self.disabled, |d| {
+                d.cursor_pointer()
+                    .when(self.active && !self.danger, |d| d.bg(active_bg))
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(pressed_bg))
+            });
 
-        if let Some(cb) = cb {
+        if !self.disabled
+            && let Some(cb) = cb
+        {
             row = row.on_click(move |_, w, cx| cb(w, cx));
+        }
+        if let Some(hover_cb) = hover_cb {
+            row = row.on_hover(move |hovered, w, cx| hover_cb(hovered, w, cx));
         }
 
         let mut left = div().min_w_0().flex().items_center().gap(px(8.0));
@@ -247,13 +286,30 @@ impl RenderOnce for UiMenuRow {
         );
 
         row = row.child(left);
-        if let Some(sc) = self.shortcut {
-            row = row.child(
-                div()
-                    .text_size(px((ui_sz - 1.5).max(11.0)))
-                    .text_color(Palette::hsla_alpha(fp.muted, 0.85))
-                    .child(sc),
-            );
+        if self.shortcut.is_some() || self.checked || self.submenu {
+            let mut right = div().flex_shrink_0().flex().items_center().gap(px(6.0));
+            if let Some(sc) = self.shortcut {
+                right = right.child(
+                    div()
+                        .text_size(px((ui_sz - 1.5).max(11.0)))
+                        .text_color(Palette::hsla_alpha(fp.muted, 0.85))
+                        .child(sc),
+                );
+            }
+            if self.checked {
+                right = right.child(
+                    crate::desktop::assets::icon("check")
+                        .with_size(px(13.0))
+                        .text_color(Palette::hsla(fp.accent)),
+                );
+            } else if self.submenu {
+                right = right.child(
+                    crate::desktop::assets::icon("chevron-right")
+                        .with_size(px(13.0))
+                        .text_color(Palette::hsla_alpha(fp.muted, 0.78)),
+                );
+            }
+            row = row.child(right);
         }
         row
     }

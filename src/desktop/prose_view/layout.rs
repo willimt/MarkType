@@ -5,6 +5,20 @@ use crate::rich_editor::model::utf16_len;
 use gpui_kit::*;
 use std::{ops::Range, rc::Rc};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::desktop) struct VirtualMarker {
+    pub doc_u16: usize,
+    pub disp_byte_start: usize,
+    pub disp_byte_len: usize,
+    pub caret_after: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DocToDispBias {
+    AfterOpen,
+    BeforeAll,
+}
+
 /// Measured layout entry for one rendered ProseMirror textblock (paragraph,
 /// heading, code block, or paragraph inside a table cell / list item).
 #[derive(Clone)]
@@ -15,6 +29,8 @@ pub(in crate::desktop) struct TextBlockLayout {
     pub content_end: usize,
     /// Rendered plain UTF-8 text of this textblock.
     pub text: String,
+    /// Virtual syntax delimiter byte ranges overlaid at the caret (0 document length).
+    pub virtual_markers: Vec<VirtualMarker>,
     /// Shaped wrapped lines from GPUI's text system (one entry per `\n`-separated line).
     pub lines: Vec<ShapedSegment>,
     pub bounds: Bounds<Pixels>,
@@ -41,6 +57,7 @@ pub(in crate::desktop) struct ShapedSegment {
     pub shape: Rc<WrappedLine>,
     pub origin: Point<Pixels>,
     pub height: Pixels,
+    pub line_number: Option<usize>,
 }
 
 /// Active drag-and-drop state for reordering top-level blocks via the `⋮⋮` grip.
@@ -348,7 +365,12 @@ impl ProseLayout {
         } else {
             boundary_index(row_ix) != Some(safe_byte)
         };
-        let u16_off = utf16_len(&seg_text[..safe_byte]);
+        let u16_off = disp_byte_to_doc_u16(
+            seg_text,
+            seg.byte_range.start,
+            &best.virtual_markers,
+            safe_byte,
+        );
         let pos = (best.content_start + seg.u16_range.start + u16_off).min(best.content_end);
         Some((pos, downstream))
     }
@@ -377,8 +399,14 @@ impl ProseLayout {
             .find(|s| rel_u16 >= s.u16_range.start && rel_u16 <= s.u16_range.end)
             .or_else(|| block.lines.last())?;
         let seg_text = &block.text[seg.byte_range.clone()];
-        let local_u16 = rel_u16.saturating_sub(seg.u16_range.start);
-        let byte_idx = u16_to_byte(seg_text, local_u16);
+        let byte_idx = doc_u16_to_disp_byte(
+            seg_text,
+            seg.byte_range.start,
+            seg.u16_range.start,
+            &block.virtual_markers,
+            rel_u16,
+            DocToDispBias::AfterOpen,
+        );
         let local_pt = if seg_text.is_empty() {
             point(px(0.), px(0.))
         } else {
@@ -409,14 +437,21 @@ impl ProseLayout {
                     continue;
                 }
                 let seg_text = &block.text[seg.byte_range.clone()];
-                let s_u16 = b_from.max(seg.u16_range.start) - seg.u16_range.start;
-                let e_u16 = b_to.min(seg.u16_range.end) - seg.u16_range.start;
+                let s_doc = b_from.max(seg.u16_range.start);
+                let e_doc = b_to.min(seg.u16_range.end);
                 let a = if seg_text.is_empty() {
                     point(px(0.), px(0.))
                 } else {
                     caret_position_for_index(
                         &seg.shape,
-                        u16_to_byte(seg_text, s_u16),
+                        doc_u16_to_disp_byte(
+                            seg_text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &block.virtual_markers,
+                            s_doc,
+                            DocToDispBias::AfterOpen,
+                        ),
                         block.line_height,
                         true,
                     )
@@ -426,7 +461,14 @@ impl ProseLayout {
                 } else {
                     caret_position_for_index(
                         &seg.shape,
-                        u16_to_byte(seg_text, e_u16),
+                        doc_u16_to_disp_byte(
+                            seg_text,
+                            seg.byte_range.start,
+                            seg.u16_range.start,
+                            &block.virtual_markers,
+                            e_doc,
+                            DocToDispBias::BeforeAll,
+                        ),
                         block.line_height,
                         false,
                     )
@@ -536,4 +578,113 @@ pub(super) fn u16_to_byte(text: &str, u16_offset: usize) -> usize {
         acc += ch.len_utf16();
     }
     text.len()
+}
+
+/// Convert a display byte offset within `seg_text` (starting at `seg_byte_start` in the block text)
+/// to a real document UTF-16 offset relative to `seg_byte_start`, skipping virtual syntax markers.
+pub(super) fn disp_byte_to_doc_u16(
+    seg_text: &str,
+    seg_byte_start: usize,
+    markers: &[VirtualMarker],
+    rel_byte: usize,
+) -> usize {
+    let clamped = seg_text.floor_char_boundary(rel_byte.min(seg_text.len()));
+    if markers.is_empty() {
+        return utf16_len(&seg_text[..clamped]);
+    }
+    let mut u16_acc = 0usize;
+    let mut pos = 0usize;
+    for m in markers {
+        let m_start = m.disp_byte_start.saturating_sub(seg_byte_start);
+        let m_end = (m.disp_byte_start + m.disp_byte_len).saturating_sub(seg_byte_start);
+        if m.disp_byte_start + m.disp_byte_len <= seg_byte_start {
+            continue;
+        }
+        if m_start >= clamped {
+            break;
+        }
+        if m_start > pos {
+            u16_acc += utf16_len(&seg_text[pos..m_start.min(clamped)]);
+        }
+        pos = pos.max(m_end.min(clamped));
+    }
+    if pos < clamped {
+        u16_acc += utf16_len(&seg_text[pos..clamped]);
+    }
+    u16_acc
+}
+
+/// Convert a real document UTF-16 offset (`target_u16`, relative to block `content_start`)
+/// into a display byte offset inside `seg_text` (starting at `seg_byte_start` / `seg_u16_start`).
+pub(super) fn doc_u16_to_disp_byte(
+    seg_text: &str,
+    seg_byte_start: usize,
+    seg_u16_start: usize,
+    markers: &[VirtualMarker],
+    target_u16: usize,
+    bias: DocToDispBias,
+) -> usize {
+    if markers.is_empty() {
+        return u16_to_byte(seg_text, target_u16.saturating_sub(seg_u16_start));
+    }
+    let seg_end = seg_byte_start + seg_text.len();
+    let local_markers: Vec<(usize, usize, bool)> = markers
+        .iter()
+        .filter_map(|m| {
+            let ms = m.disp_byte_start;
+            let me = ms + m.disp_byte_len;
+            if me <= seg_byte_start || ms >= seg_end {
+                return None;
+            }
+            let s = ms.saturating_sub(seg_byte_start).min(seg_text.len());
+            let e = me.saturating_sub(seg_byte_start).min(seg_text.len());
+            Some((s, e, m.caret_after))
+        })
+        .collect();
+
+    let mut cur_u16 = seg_u16_start;
+    let mut byte = 0usize;
+    let mut m_idx = 0usize;
+
+    loop {
+        if cur_u16 >= target_u16 {
+            if bias == DocToDispBias::AfterOpen {
+                while m_idx < local_markers.len() {
+                    let (ms, me, caret_after) = local_markers[m_idx];
+                    if ms == byte && caret_after {
+                        byte = me;
+                        m_idx += 1;
+                    } else if ms < byte {
+                        m_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            return byte;
+        }
+        while m_idx < local_markers.len() && local_markers[m_idx].1 <= byte {
+            m_idx += 1;
+        }
+        if m_idx < local_markers.len() && local_markers[m_idx].0 <= byte {
+            byte = local_markers[m_idx].1;
+            m_idx += 1;
+            continue;
+        }
+        let next_m_start = local_markers
+            .get(m_idx)
+            .map_or(seg_text.len(), |(ms, _, _)| *ms);
+        if byte >= seg_text.len() {
+            return seg_text.len();
+        }
+        let ch = seg_text[byte..next_m_start.min(seg_text.len())]
+            .chars()
+            .next();
+        if let Some(c) = ch {
+            cur_u16 += c.len_utf16();
+            byte += c.len_utf8();
+        } else {
+            byte = next_m_start.min(seg_text.len());
+        }
+    }
 }

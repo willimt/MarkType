@@ -736,9 +736,12 @@ impl Render for Writer {
                                         crate::desktop::editor_i18n::strings(self.english)
                                             .code_set_language,
                                     )
-                                    .on_click(
-                                        cx.listener(move |_, _, _, c| c.emit(Changed::Code(index))),
-                                    ),
+                                    .on_click(cx.listener(move |_, ev: &ClickEvent, _, c| {
+                                        c.emit(Changed::Code {
+                                            node_pos: index,
+                                            anchor: ev.position(),
+                                        })
+                                    })),
                             )
                             .child(
                                 div()

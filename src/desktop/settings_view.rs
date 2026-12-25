@@ -716,6 +716,8 @@ pub(crate) fn render_settings_dialog(
             let lh3 = on_update_prefs.clone();
             let c_dec = on_update_prefs.clone();
             let c_inc = on_update_prefs.clone();
+            let u_cw = on_update_prefs.clone();
+            let u_hs = on_update_prefs.clone();
             let tbl_auto = on_update_prefs.clone();
             let tbl_eq = on_update_prefs.clone();
 
@@ -946,6 +948,26 @@ pub(crate) fn render_settings_dialog(
                                 cx,
                             );
                         }),
+                    ))
+                    .child(setting_row(
+                        tr(lang, "settings.code_wrap"),
+                        tr(lang, "settings.code_wrap_desc"),
+                        fp,
+                        UiSwitch::new("set-code-wrap", prefs.code_wrap).on_toggle(
+                            move |v, w, cx| {
+                                u_cw(Box::new(move |p| p.code_wrap = v), w, cx);
+                            },
+                        ),
+                    ))
+                    .child(setting_row(
+                        tr(lang, "settings.hide_syntax_markers"),
+                        tr(lang, "settings.hide_syntax_markers_desc"),
+                        fp,
+                        UiSwitch::new("set-hide-syntax", prefs.hide_syntax_markers).on_toggle(
+                            move |v, w, cx| {
+                                u_hs(Box::new(move |p| p.hide_syntax_markers = v), w, cx);
+                            },
+                        ),
                     ))
                     .child(setting_row(
                         tr(lang, "settings.column_width"),

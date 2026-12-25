@@ -1893,3 +1893,47 @@ fn inline_markdown_converts_on_cursor_exit_prepaired_delimiters_and_ime() {
     assert!(code_blk.move_line_edge(true, false));
     assert!(code_blk.doc().child(0).text_content().contains("**a**"));
 }
+
+#[test]
+fn valid_gfm_container_edge_cases_open_without_load_error() {
+    let cases = [
+        ("empty blockquote", ">\n\nBody\n"),
+        ("list starting with code", "- ```sh\n  echo hi\n  ```\n"),
+        ("list starting with heading", "- #### Title\n"),
+        ("list starting with blockquote", "- > quote\n"),
+        ("list starting with nested list", "- - nested\n"),
+        ("task starting with code", "- [x] ```sh\n  ok\n  ```\n"),
+        ("malformed single-line html table", "<table></table>\n"),
+        (
+            "screenshot excerpt",
+            concat!(
+                "> - 目标主机：`platform07` **(**`192.168.52.73`**)**，仅在安全主机浏览器访问。\n",
+                "> - 服务器已收紧 `docker` 用户组，**只有** `docker_mgr` **账号可执行 Docker 命令**\n",
+                "> - **第 1~4 步**用个人账号完成，**无需 Docker 权限**。\n",
+                "\n",
+                "---\n",
+                "\n",
+                "#### 1\\. 拉取离线模板到自己目录（普通账号执行）\n",
+                "\n",
+                "```sh\n",
+                "mkdir -p ~/my-todo-ui/releases\n",
+                "```\n",
+                "\n",
+                "#### 2\\. 启动 Harness 改代码（普通账号执行）\n",
+                "\n",
+                "```text\n",
+                "请先阅读当前目录的 README.md。\n",
+                "```\n",
+            ),
+        ),
+    ];
+
+    for (name, md) in cases {
+        let engine = ProseEngine::from_markdown(md);
+        assert!(
+            engine.load_error().is_none(),
+            "case {name:?} unexpectedly failed to load: {:?}",
+            engine.load_error()
+        );
+    }
+}

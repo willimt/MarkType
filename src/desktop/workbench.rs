@@ -343,6 +343,7 @@ pub(crate) struct NewTabArgs {
     pub recovered: bool,
 }
 
+mod code_lang;
 mod find;
 mod image_drop;
 mod image_properties;
@@ -527,6 +528,12 @@ pub(crate) enum OverlayKind {
     Settings(SettingsTab),
     Export,
     LinkDialog,
+    CodeLanguage {
+        writer_id: gpui_kit::EntityId,
+        node_pos: usize,
+        anchor: Point<Pixels>,
+        current: String,
+    },
     ImageProperties(image_properties::ImageProperties),
     S3Config(Box<s3_form::S3Form>),
     ImageDrop(Rc<image_drop::DroppedImages>),
@@ -653,6 +660,10 @@ pub struct Workbench {
     image_drops: image_drop::ImageDrops,
     link_input: Entity<InputState>,
     link_input_needs_focus: bool,
+    code_lang_input: Entity<InputState>,
+    code_lang_input_needs_focus: bool,
+    code_lang_selected: usize,
+    code_lang_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     toc_scroll: ScrollHandle,
     tab_scroll: ScrollHandle,
@@ -755,6 +766,13 @@ impl Workbench {
                 "https://example.com or #heading"
             } else {
                 "https://example.com 或 #标题锚点"
+            })
+        });
+        let code_lang_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if prefs.language.is_english() {
+                "Search or type language…"
+            } else {
+                "搜索或输入语言…"
             })
         });
 
@@ -885,6 +903,10 @@ impl Workbench {
             image_drops: Default::default(),
             link_input,
             link_input_needs_focus: false,
+            code_lang_input,
+            code_lang_input_needs_focus: false,
+            code_lang_selected: 0,
+            code_lang_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             toc_scroll: ScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
@@ -1159,6 +1181,13 @@ impl Workbench {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&self.code_lang_input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.code_lang_selected = 0;
+                    this.code_lang_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+            }),
         ]
     }
 
@@ -1169,6 +1198,7 @@ impl Workbench {
         let cp_val = self.cmd_palette_input.read(cx).value().to_string();
         let ws_val = self.ws_switcher_input.read(cx).value().to_string();
         let fs_val = self.font_search_input.read(cx).value().to_string();
+        let cl_val = self.code_lang_input.read(cx).value().to_string();
 
         self.find_query_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1201,6 +1231,15 @@ impl Workbench {
                     "Search system fonts..."
                 } else {
                     "搜索系统字体..."
+                })
+        });
+        self.code_lang_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(cl_val)
+                .placeholder(if lang.is_english() {
+                    "Search or type language…"
+                } else {
+                    "搜索或输入语言…"
                 })
         });
         self.localized_subs = self.subscribe_localized_inputs(cx);
@@ -1404,6 +1443,27 @@ impl Workbench {
         self.apply_prefs_to_tabs(cx);
     }
 
+    pub(super) fn toggle_status_bar_pref(&mut self, cx: &mut Context<Self>) {
+        self.prefs.show_status_bar = !self.prefs.show_status_bar;
+        self.persist_prefs();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_hide_syntax_markers_pref(&mut self, cx: &mut App) {
+        self.prefs.hide_syntax_markers = !self.prefs.hide_syntax_markers;
+        self.persist_prefs();
+        self.apply_prefs_to_tabs(cx);
+    }
+
+    pub(super) fn set_code_wrap_pref(&mut self, wrap: bool, cx: &mut App) {
+        if self.prefs.code_wrap == wrap {
+            return;
+        }
+        self.prefs.code_wrap = wrap;
+        self.persist_prefs();
+        self.apply_prefs_to_tabs(cx);
+    }
+
     pub(super) fn toggle_zen_mode(&mut self, cx: &mut Context<Self>) {
         self.zen_mode = !self.zen_mode;
         self.zen_exit_hover = false;
@@ -1451,6 +1511,14 @@ impl Workbench {
                 v.prose_size = self.prefs.font_size;
                 v.line_height_ratio = f32::from(self.prefs.line_height_x100) / 100.0;
                 v.code_size = f32::from(self.prefs.code_size);
+                if v.code_wrap != self.prefs.code_wrap {
+                    v.prose_layout.borrow_mut().measured_heights.clear();
+                }
+                v.code_wrap = self.prefs.code_wrap;
+                if v.hide_syntax_markers != self.prefs.hide_syntax_markers {
+                    v.prose_layout.borrow_mut().measured_heights.clear();
+                }
+                v.hide_syntax_markers = self.prefs.hide_syntax_markers;
                 v.table_auto_width = self.prefs.table_auto_width;
                 v.auto_pairs = self.prefs.auto_pairs;
                 v.smart_paste = self.prefs.smart_paste;
@@ -1460,6 +1528,15 @@ impl Workbench {
                 v.column = self.prefs.column_tier.width_px();
                 v.load_remote_images = self.prefs.allow_remote_images;
                 v.set_english(english);
+                cx.notify();
+            });
+        }
+        if let Some(reference) = &self.tools.reference {
+            reference.writer.update(cx, |v, cx| {
+                if v.code_wrap != self.prefs.code_wrap {
+                    v.prose_layout.borrow_mut().measured_heights.clear();
+                }
+                v.code_wrap = self.prefs.code_wrap;
                 cx.notify();
             });
         }
@@ -1526,6 +1603,8 @@ impl Workbench {
             v.prose_size = self.prefs.font_size;
             v.line_height_ratio = f32::from(self.prefs.line_height_x100) / 100.0;
             v.code_size = f32::from(self.prefs.code_size);
+            v.code_wrap = self.prefs.code_wrap;
+            v.hide_syntax_markers = self.prefs.hide_syntax_markers;
             v.table_auto_width = self.prefs.table_auto_width;
             v.auto_pairs = self.prefs.auto_pairs;
             v.smart_paste = self.prefs.smart_paste;
@@ -1556,9 +1635,15 @@ impl Workbench {
                     }
                     cx.notify();
                 }
-                Changed::Selection | Changed::Code(_) => {
+                Changed::Selection => {
                     this.sync_reference_scroll(cx);
                     cx.notify();
+                }
+                Changed::Code { node_pos, anchor } => {
+                    this.open_code_language_picker(tab_writer_id, *node_pos, *anchor, window, cx);
+                }
+                Changed::SetCodeWrap(wrap) => {
+                    this.set_code_wrap_pref(*wrap, cx);
                 }
                 Changed::Link => {
                     let cur = this
@@ -1620,6 +1705,7 @@ impl Workbench {
             },
         );
 
+        let writer_load_error = writer.read(cx).prose.load_error().map(str::to_owned);
         self.writing.counts.start(id, writer.read(cx));
         self.tabs.push(TabState {
             id,
@@ -1638,6 +1724,14 @@ impl Workbench {
         self.tab_scroll.scroll_to_item(self.active_tab);
         self.on_active_tab_changed(cx);
         self.sync_wiki_targets_to_tabs(cx);
+        if let Some(err) = writer_load_error {
+            let msg = if self.prefs.language.is_english() {
+                format!("Opened in Source Mode: {err}")
+            } else {
+                format!("文档已以源码模式打开：{err}")
+            };
+            self.show_toast(FeedbackTone::Warning, msg, cx);
+        }
     }
 
     pub(super) fn sync_wiki_targets_to_tabs(&self, cx: &mut App) {
@@ -3885,8 +3979,19 @@ impl Workbench {
             tab.writer.update(cx, |v, cx| {
                 v.set_view_mode_cx(mode, cx);
             });
+            let load_error = (mode != ViewMode::Source)
+                .then(|| tab.writer.read(cx).prose.load_error().map(str::to_owned))
+                .flatten();
             if self.find.open {
                 self.refresh_find_matches(cx);
+            }
+            if let Some(err) = load_error {
+                let msg = if self.prefs.language.is_english() {
+                    format!("Could not switch to visual view: {err}")
+                } else {
+                    format!("无法切换到实时渲染：{err}")
+                };
+                self.show_toast(FeedbackTone::Warning, msg, cx);
             }
             cx.notify();
         }
@@ -3930,6 +4035,7 @@ impl Workbench {
             OverlayKind::Writing => self.writing.composing(cx),
             OverlayKind::CommandPalette => self.cmd_palette_input.read(cx).is_composing(),
             OverlayKind::WorkspaceSwitcher => self.ws_switcher_input.read(cx).is_composing(),
+            OverlayKind::CodeLanguage { .. } => self.code_lang_input.read(cx).is_composing(),
             OverlayKind::Knowledge => self.knowledge.composing(cx),
             _ => false,
         };
@@ -3947,6 +4053,16 @@ impl Workbench {
         }
         if self.overlay == OverlayKind::Knowledge {
             self.knowledge_key(ev, window, cx);
+            return;
+        }
+        if let OverlayKind::CodeLanguage {
+            writer_id,
+            node_pos,
+            current,
+            ..
+        } = self.overlay.clone()
+        {
+            self.handle_code_lang_key(ev, writer_id, node_pos, &current, window, cx);
             return;
         }
         if matches!(
@@ -4218,6 +4334,7 @@ impl Workbench {
                 | OverlayKind::TabContextMenu { .. }
                 | OverlayKind::SidebarContextMenu { .. }
                 | OverlayKind::EditorContextMenu(_)
+                | OverlayKind::Toolbox
         )
     }
 
@@ -4265,7 +4382,6 @@ impl Workbench {
                 | OverlayKind::WorkspaceSwitcher
                 | OverlayKind::Knowledge
                 | OverlayKind::ImageTools
-                | OverlayKind::Toolbox
                 | OverlayKind::ChooseReference
                 | OverlayKind::Writing
                 | OverlayKind::Publish
@@ -4274,6 +4390,7 @@ impl Workbench {
                 | OverlayKind::Settings(_)
                 | OverlayKind::Export
                 | OverlayKind::LinkDialog
+                | OverlayKind::CodeLanguage { .. }
                 | OverlayKind::ImageProperties(_)
                 | OverlayKind::S3Config(_)
                 | OverlayKind::ImageDrop(_)
@@ -4318,6 +4435,7 @@ impl Workbench {
             &self.font_search_input,
             &self.set_assets_input,
             &self.link_input,
+            &self.code_lang_input,
         ];
         if inputs
             .iter()
@@ -4379,6 +4497,10 @@ impl Render for Workbench {
         if self.link_input_needs_focus {
             self.link_input_needs_focus = false;
             Self::focus_input(&self.link_input, window, cx);
+        }
+        if self.code_lang_input_needs_focus {
+            self.code_lang_input_needs_focus = false;
+            Self::focus_input(&self.code_lang_input, window, cx);
         }
         let pal = self.current_palette(window);
         let lang = self.prefs.language;
@@ -6449,7 +6571,7 @@ impl Render for Workbench {
         } else if entered_non_palette_modal
             && !matches!(
                 self.overlay,
-                OverlayKind::LinkDialog | OverlayKind::Knowledge
+                OverlayKind::LinkDialog | OverlayKind::CodeLanguage { .. } | OverlayKind::Knowledge
             )
             && !self.any_modal_input_focused(window, cx)
         {
@@ -6818,7 +6940,9 @@ impl Render for Workbench {
                                             })
                                     })
                                     .child(center_row)
-                                    .when(!zen, |d| d.child(status_bar)),
+                                    .when(!zen && self.prefs.show_status_bar, |d| {
+                                        d.child(status_bar)
+                                    }),
                             ),
                     )
                     // Layer 2 (on top): Transparent 38px TitleBar spanning y = 0..38px so the
@@ -7449,7 +7573,15 @@ impl Render for Workbench {
             OverlayKind::Knowledge => root.child(self.render_knowledge(pal, window, cx)),
             OverlayKind::ImageTools => root.child(self.render_image_tools(pal, window, cx)),
             OverlayKind::Publish => root.child(self.render_publish(pal, window, cx)),
-            OverlayKind::Toolbox => root.child(self.render_toolbox(pal, cx)),
+            OverlayKind::Toolbox => root.child(self.render_toolbox(
+                active_mode,
+                wide_canvas,
+                toc_open,
+                vp_w,
+                vp_h,
+                pal,
+                cx,
+            )),
             OverlayKind::ChooseReference => root.child(self.render_reference_picker(pal, cx)),
             OverlayKind::Writing => root.child(self.render_writing(pal, window, cx)),
             OverlayKind::Revisions => root.child(self.render_revisions(pal, window, cx)),
@@ -7951,6 +8083,14 @@ impl Render for Workbench {
             OverlayKind::ImageProperties(form) => {
                 root.child(self.render_image_properties(&form, pal, cx))
             }
+            OverlayKind::CodeLanguage {
+                writer_id,
+                node_pos,
+                anchor,
+                current,
+            } => root.child(self.render_code_language_picker(
+                writer_id, node_pos, anchor, &current, vp_w, vp_h, pal, cx,
+            )),
             OverlayKind::S3Config(form) => root.child(self.render_s3_config(&form, pal, cx)),
             OverlayKind::ImageDrop(request) => {
                 root.child(self.render_drop_choice(request, pal, cx))

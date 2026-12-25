@@ -134,10 +134,23 @@ pub enum LightboxContent {
     },
 }
 
+/// Keep only the first token line and strip fence-breaking backticks.
+pub fn sanitize_code_language(raw: &str) -> String {
+    raw.split(['\r', '\n', '`'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
 pub enum Changed {
     Text,
     Selection,
-    Code(usize),
+    Code {
+        node_pos: usize,
+        anchor: Point<Pixels>,
+    },
+    SetCodeWrap(bool),
     Link,
     OpenTarget(String),
     ContextMenu(Point<Pixels>),
@@ -295,6 +308,8 @@ pub struct Writer {
     pub prose_size: f32,
     pub line_height_ratio: f32,
     pub code_size: f32,
+    pub code_wrap: bool,
+    pub hide_syntax_markers: bool,
     pub column: f32,
     pub(super) viewport: WriterViewport,
     pub table_auto_width: bool,
@@ -580,6 +595,8 @@ impl Writer {
             prose_size: 16.,
             line_height_ratio: 1.68,
             code_size: 14.,
+            code_wrap: false,
+            hide_syntax_markers: false,
             column: 720.,
             viewport: WriterViewport::default(),
             table_auto_width: true,
@@ -1096,7 +1113,11 @@ impl Writer {
             self.sync_prose_to_editor();
             self.editor.reproject();
         }
-        if !source && was_source && self.editor.document.revision() != self.synced_doc_revision {
+        if !source
+            && was_source
+            && (self.prose.load_error().is_some()
+                || self.editor.document.revision() != self.synced_doc_revision)
+        {
             self.sync_from_source();
         }
         let source = source || self.prose.load_error().is_some();
@@ -1327,6 +1348,53 @@ impl Writer {
         }
         self.focus(window, cx);
         true
+    }
+
+    pub fn code_language_at(&self, node_pos: usize) -> Option<String> {
+        if self.uses_prose_canvas() {
+            self.prose.code_language_at(node_pos)
+        } else {
+            self.editor
+                .projection()
+                .syntax
+                .codes
+                .get(node_pos)
+                .map(|c| c.language.clone())
+        }
+    }
+
+    pub fn set_code_language(
+        &mut self,
+        node_pos: usize,
+        language: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let clean = sanitize_code_language(language);
+        let ok = if self.is_prose_mode() {
+            if self.prose.set_code_language(node_pos, &clean) {
+                self.after_prose_edit(window, cx);
+                true
+            } else {
+                false
+            }
+        } else if self.editor.code_language(node_pos, &clean).is_ok() {
+            self.changed(window, cx);
+            true
+        } else {
+            false
+        };
+        self.focus(window, cx);
+        ok
+    }
+
+    pub fn insert_frontmatter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.read_only {
+            self.block(18, window, cx);
+        }
     }
 
     pub fn current_link_href(&self) -> Option<String> {

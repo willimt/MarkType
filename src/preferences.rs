@@ -280,12 +280,15 @@ pub struct Preferences {
     pub ui_scale: u8,
     pub line_height_x100: u16,
     pub code_size: u8,
+    pub code_wrap: bool,
+    pub hide_syntax_markers: bool,
     pub table_auto_width: bool,
     pub auto_pairs: bool,
     pub tab_size: u8,
     pub paragraph_focus: bool,
     pub typewriter: bool,
     pub multi_tab: bool,
+    pub show_status_bar: bool,
     pub toc_auto_open: bool,
     pub toc_position: TocPosition,
     pub toc_width: f32,
@@ -338,12 +341,15 @@ impl Default for Preferences {
             ui_scale: 13,
             line_height_x100: 168,
             code_size: 14,
+            code_wrap: false,
+            hide_syntax_markers: false,
             table_auto_width: true,
             auto_pairs: true,
             tab_size: 2,
             paragraph_focus: false,
             typewriter: false,
             multi_tab: true,
+            show_status_bar: true,
             toc_auto_open: true,
             toc_position: TocPosition::Right,
             toc_width: DEFAULT_TOC_WIDTH,
@@ -1067,12 +1073,15 @@ mod tests {
         assert_eq!(loaded.ui_scale, 13);
         assert_eq!(loaded.line_height_x100, 168);
         assert_eq!(loaded.code_size, 14);
+        assert!(!loaded.code_wrap);
+        assert!(!loaded.hide_syntax_markers);
         assert!(loaded.table_auto_width);
         assert!(loaded.auto_pairs);
         assert_eq!(loaded.tab_size, 2);
         assert!(!loaded.paragraph_focus);
         assert!(!loaded.typewriter);
         assert!(loaded.multi_tab);
+        assert!(loaded.show_status_bar);
         assert!(loaded.toc_auto_open);
         assert_eq!(loaded.toc_position, TocPosition::Right);
         assert!((loaded.toc_width - DEFAULT_TOC_WIDTH).abs() < f32::EPSILON);
@@ -1180,12 +1189,15 @@ mod tests {
             ui_scale: 99,
             line_height_x100: 999,
             code_size: 4,
+            code_wrap: true,
+            hide_syntax_markers: true,
             tab_size: 8,
             table_auto_width: false,
             auto_pairs: false,
             paragraph_focus: true,
             typewriter: true,
             multi_tab: false,
+            show_status_bar: false,
             toc_auto_open: false,
             toc_position: TocPosition::Left,
             toc_width: 999.0,
@@ -1197,12 +1209,15 @@ mod tests {
         assert_eq!(loaded.ui_scale, 14);
         assert_eq!(loaded.line_height_x100, 210);
         assert_eq!(loaded.code_size, 11);
+        assert!(loaded.code_wrap);
+        assert!(loaded.hide_syntax_markers);
         assert_eq!(loaded.tab_size, 4);
         assert!(!loaded.table_auto_width);
         assert!(!loaded.auto_pairs);
         assert!(loaded.paragraph_focus);
         assert!(loaded.typewriter);
         assert!(!loaded.multi_tab);
+        assert!(!loaded.show_status_bar);
         assert!(!loaded.toc_auto_open);
         assert_eq!(loaded.toc_position, TocPosition::Left);
         assert!((loaded.toc_width - MAX_TOC_WIDTH).abs() < f32::EPSILON);
