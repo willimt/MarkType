@@ -22,12 +22,16 @@ fn status(panel: &Panel, results: &search::Results) -> String {
     let mut parts = vec![match panel.page {
         Page::Links { outgoing: true } => label(
             en,
-            format!("{count} outgoing links"),
+            en_count(count, "outgoing link", "outgoing links"),
             format!("本文链接 · {count} 处"),
         ),
         _ => label(
             en,
-            format!("{groups} files · {count} matches"),
+            format!(
+                "{} · {}",
+                en_count(groups, "file", "files"),
+                en_count(count, "match", "matches")
+            ),
             format!("{groups} 篇文稿 · {count} 处匹配"),
         ),
     }];
@@ -378,7 +382,7 @@ impl Workbench {
                                     .child(muted(
                                         label(
                                             en,
-                                            format!("{count} links"),
+                                            en_count(count, "link", "links"),
                                             format!("{count} 处链接"),
                                         ),
                                         pal,
@@ -660,7 +664,11 @@ impl Workbench {
                 let name = panel.workspace.short_path(&plan.new);
                 let summary = label(
                     en,
-                    format!("Rename to {name} · {files} files · {changed} link destinations"),
+                    format!(
+                        "Rename to {name} · {} · {}",
+                        en_count(files, "file", "files"),
+                        en_count(changed, "link destination", "link destinations")
+                    ),
                     format!("重命名为 {name} · 涉及 {files} 篇文稿 · 更新 {changed} 处链接"),
                 );
                 dialog = dialog.child(UiInlineNotice::new(FeedbackTone::Info, summary, pal));
@@ -714,7 +722,11 @@ impl Workbench {
                                         )),
                                 )
                                 .child(muted(
-                                    label(en, format!("{c_cnt} links"), format!("{c_cnt} 处链接")),
+                                    label(
+                                        en,
+                                        en_count(c_cnt, "link", "links"),
+                                        format!("{c_cnt} 处链接"),
+                                    ),
                                     pal,
                                 )),
                         );

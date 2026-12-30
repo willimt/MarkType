@@ -943,8 +943,9 @@ impl Workbench {
                 };
                 let summary = if self.prefs.language.is_english() {
                     format!(
-                        "Net today  {daily}     ·     {} words     ·     {} min read",
-                        stats.words, stats.read_minutes
+                        "Net today  {daily}     ·     {}     ·     {} min read",
+                        word_count(self.prefs.language, stats.words),
+                        stats.read_minutes
                     )
                 } else {
                     format!(

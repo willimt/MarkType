@@ -496,17 +496,21 @@ impl Workbench {
                         self.publish.note = Some(if skipped > 0 {
                             if en {
                                 format!(
-                                    "Loaded {loaded} chapters from {BOOK_MANIFEST_FILE} ({skipped} skipped)."
+                                    "Loaded {} from {BOOK_MANIFEST_FILE} ({skipped} skipped).",
+                                    en_count(loaded, "chapter", "chapters")
                                 )
                             } else {
                                 format!(
-                                    "已从 {BOOK_MANIFEST_FILE} 载入 {loaded} 篇章节（跳过 {skipped} 项）。"
+                                    "已从 {BOOK_MANIFEST_FILE} 载入 {loaded} 章（跳过 {skipped} 项）。"
                                 )
                             }
                         } else if en {
-                            format!("Loaded {loaded} chapters from {BOOK_MANIFEST_FILE}.")
+                            format!(
+                                "Loaded {} from {BOOK_MANIFEST_FILE}.",
+                                en_count(loaded, "chapter", "chapters")
+                            )
                         } else {
-                            format!("已从 {BOOK_MANIFEST_FILE} 载入 {loaded} 篇章节。")
+                            format!("已从 {BOOK_MANIFEST_FILE} 载入 {loaded} 章。")
                         });
                         cx.notify();
                     }
@@ -1063,14 +1067,17 @@ impl Workbench {
                         Ok((loaded, skipped)) => {
                             wb.publish.note = Some(if skipped > 0 {
                                 if en {
-                                    format!("Loaded {loaded} chapters ({skipped} skipped).")
+                                    format!(
+                                        "Loaded {} ({skipped} skipped).",
+                                        en_count(loaded, "chapter", "chapters")
+                                    )
                                 } else {
-                                    format!("已载入 {loaded} 篇章节（跳过 {skipped} 项）。")
+                                    format!("已载入 {loaded} 章（跳过 {skipped} 项）。")
                                 }
                             } else if en {
-                                format!("Loaded {loaded} chapters.")
+                                format!("Loaded {}.", en_count(loaded, "chapter", "chapters"))
                             } else {
-                                format!("已载入 {loaded} 篇章节。")
+                                format!("已载入 {loaded} 章。")
                             });
                         }
                         Err(err) => wb.publish.error = Some(err),

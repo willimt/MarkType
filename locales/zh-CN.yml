@@ -466,7 +466,8 @@ chrome:
   zen_exit: "退出专注模式 (F11)"
   zen_mode: "专注模式"
   read_time_min: "约 %{count} 分钟"
-  words_unit: "字"
+  one_word: "1 字"
+  word_count: "%{count} 字"
 update:
   dialog_title: "检查与安装更新"
   menu_available: "发现新版本 v%{name}"
@@ -521,6 +522,6 @@ workspace:
   switched_toast: "已切换工作区：%{name}"
   switched_kept_dirty: "已切换工作区：%{name}（保留 %{count} 篇未保存文档）"
   closed_toast: "已关闭当前工作区"
-  tabs_count: "%{count} 篇标签"
-  one_tab: "1 篇标签"
+  tabs_count: "%{count} 个标签页"
+  one_tab: "1 个标签页"
   switch_prefix: "切换工作区："

@@ -361,7 +361,7 @@ impl Workbench {
             self.reveal_find_match(cx);
         } else if replaced_n > 0 {
             let msg = if self.prefs.language.is_english() {
-                format!("Replaced {replaced_n} matches")
+                format!("Replaced {}", en_count(replaced_n, "match", "matches"))
             } else {
                 format!("已替换 {replaced_n} 处")
             };

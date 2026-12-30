@@ -192,7 +192,10 @@ impl Workbench {
                 if let Some((path, report)) = &state.bundle {
                     let n = report.images;
                     let summary = if l.0 {
-                        format!("ZIP saved · Markdown and {n} images")
+                        format!(
+                            "ZIP saved · Markdown and {}",
+                            en_count(n, "image", "images")
+                        )
                     } else {
                         format!("ZIP 已保存 · 文稿和 {n} 张图片")
                     };
@@ -293,8 +296,14 @@ impl Workbench {
     fn warning_list(&self, warnings: &[String], l: Labels, pal: Palette, merge: bool) -> Div {
         let n = warnings.len();
         let title = match (merge, l.0) {
-            (true, true) => format!("{n} images may be missing from the PDF."),
+            (true, true) => format!(
+                "{} may be missing from the PDF.",
+                en_count(n, "image", "images")
+            ),
             (true, false) => format!("有 {n} 张图片可能未嵌入 PDF，请核对后继续。"),
+            (false, true) if n == 1 => {
+                "1 image kept its original link. It may be unavailable offline.".into()
+            }
             (false, true) => {
                 format!("{n} images kept their original links. They may be unavailable offline.")
             }
@@ -362,7 +371,10 @@ impl Workbench {
         list = list.child(hint(
             pal,
             if l.0 {
-                format!("{count} documents · Open tabs include your unsaved edits.")
+                format!(
+                    "{} · Open tabs include your unsaved edits.",
+                    en_count(count, "document", "documents")
+                )
             } else {
                 format!("共 {count} 篇 · 已打开文稿会使用当前编辑内容，含未保存的更改。")
             },
@@ -440,8 +452,11 @@ impl Workbench {
             let count = r.issues.len();
             let summary = if l.0 {
                 format!(
-                    "{} headings · {} images · {} links · {} formulas",
-                    r.headings, r.images, r.links, r.formulas
+                    "{} · {} · {} · {}",
+                    en_count(r.headings, "heading", "headings"),
+                    en_count(r.images, "image", "images"),
+                    en_count(r.links, "link", "links"),
+                    en_count(r.formulas, "formula", "formulas")
                 )
             } else {
                 format!(
@@ -459,7 +474,10 @@ impl Workbench {
                 list = list.child(UiInlineNotice::new(FeedbackTone::Success, msg, pal));
             } else {
                 let msg = if l.0 {
-                    format!("{count} items to review · Click to locate in source mode.")
+                    format!(
+                        "{} to review · Click to locate in source mode.",
+                        en_count(count, "item", "items")
+                    )
                 } else {
                     format!("{count} 处需核对 · 点击可在源码模式中定位。")
                 };

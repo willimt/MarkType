@@ -40,7 +40,7 @@ use crate::export::typst::{
     run_selected_export,
     templates::{scan_templates, user_templates_dir},
 };
-use crate::i18n::{tr, tr_count, tr_name};
+use crate::i18n::{en_count, tr, tr_count, tr_name, word_count};
 use crate::mv_core::document::DocumentStats;
 use crate::preferences::{
     AppearanceMode, CUSTOMIZABLE_SHORTCUTS, DEFAULT_SIDEBAR_WIDTH, DEFAULT_TOC_WIDTH,
@@ -1043,7 +1043,14 @@ impl Workbench {
             wb.show_toast(FeedbackTone::Info, msg, cx);
         } else if missing_clean_files > 0 {
             let msg = if wb.prefs.language.is_english() {
-                format!("Skipped {missing_clean_files} moved or deleted file(s)")
+                format!(
+                    "Skipped {}",
+                    en_count(
+                        missing_clean_files,
+                        "moved or deleted file",
+                        "moved or deleted files"
+                    )
+                )
             } else {
                 format!("已跳过 {missing_clean_files} 个已移动或删除的历史文件")
             };
@@ -2418,7 +2425,10 @@ impl Workbench {
         self.dirty_since = Some(Instant::now());
         if skipped_dirty > 0 {
             let msg = if self.prefs.language.is_english() {
-                format!("Kept {skipped_dirty} unsaved tab(s)")
+                format!(
+                    "Kept {}",
+                    en_count(skipped_dirty, "unsaved tab", "unsaved tabs")
+                )
             } else {
                 format!("已保留 {skipped_dirty} 篇未保存文档")
             };
@@ -3752,14 +3762,21 @@ impl Workbench {
                         return false;
                     }
                     if export_overwrites_document(
-                        &dest, source.path(), wb.tabs.iter().filter_map(|t| t.path.as_deref()).chain(source.inputs()),
+                        &dest,
+                        source.path(),
+                        wb.tabs
+                            .iter()
+                            .filter_map(|t| t.path.as_deref())
+                            .chain(source.inputs()),
                     ) {
-                        wb.export.set_form_error(tr(wb.prefs.language, "export.destination_open"));
+                        wb.export
+                            .set_form_error(tr(wb.prefs.language, "export.destination_open"));
                         cx.notify();
                         return false;
                     }
                     if export_targets_template_dir(&dest, &user_templates_dir(&wb.app_data_dir)) {
-                        wb.export.set_form_error(tr(wb.prefs.language, "export.destination_template"));
+                        wb.export
+                            .set_form_error(tr(wb.prefs.language, "export.destination_template"));
                         cx.notify();
                         return false;
                     }
@@ -3790,16 +3807,20 @@ impl Workbench {
                     };
                     match fmt {
                         ExportFormat::Html => html_job.write(&source, &dest_bg),
-                        ExportFormat::TypstPdf => run_selected_export(TypstExportRequest {
-                            markdown: source.markdown(),
-                            source_dir: source.base_dir(),
-                            output_pdf_path: &dest_bg,
-                            output_typ_only: typ_only,
-                            template_id: &template_id,
-                            custom_templates_dir: custom_dir.as_deref(),
-                            metadata: meta,
-                            render_mermaid: Some(&mermaid_cb),
-                        }, english_export, template_path.as_deref())
+                        ExportFormat::TypstPdf => run_selected_export(
+                            TypstExportRequest {
+                                markdown: source.markdown(),
+                                source_dir: source.base_dir(),
+                                output_pdf_path: &dest_bg,
+                                output_typ_only: typ_only,
+                                template_id: &template_id,
+                                custom_templates_dir: custom_dir.as_deref(),
+                                metadata: meta,
+                                render_mermaid: Some(&mermaid_cb),
+                            },
+                            english_export,
+                            template_path.as_deref(),
+                        )
                         .map(|r| (r.logs, r.warning_count)),
                     }
                 })
@@ -3814,9 +3835,14 @@ impl Workbench {
                             wb.export.last_output = Some(dest.clone());
                             if warnings > 0 {
                                 let msg = if english_export {
-                                    format!("Exported with {warnings} warning(s). See Export for details.")
+                                    format!(
+                                        "Exported with {}. See Export for details.",
+                                        en_count(warnings, "warning", "warnings")
+                                    )
                                 } else {
-                                    format!("导出完成，有 {warnings} 条警告。请在导出窗口查看详情。")
+                                    format!(
+                                        "导出完成，有 {warnings} 条警告。请在导出窗口查看详情。"
+                                    )
                                 };
                                 wb.export.warning = Some(format!("{}\n{}", dest.display(), msg));
                                 wb.show_toast(FeedbackTone::Warning, msg, cx);
@@ -5960,9 +5986,8 @@ impl Render for Workbench {
             .to_owned()
         } else {
             let base = format!(
-                "{} {}  ·  {}",
-                doc_stats.words,
-                tr(lang, "chrome.words_unit"),
+                "{}  ·  {}",
+                word_count(lang, doc_stats.words),
                 tr_count(lang, "chrome.read_time_min", doc_stats.read_minutes)
             );
             if sel_words > 0 {
@@ -5978,11 +6003,11 @@ impl Render for Workbench {
         };
         let word_tooltip = if english {
             format!(
-                "{} words ({} CJK, {} Latin)\n{} chars (no spaces)\n~{} min read",
-                doc_stats.words,
+                "{} ({} CJK, {} Latin)\n{} (no spaces)\n~{} min read",
+                word_count(lang, doc_stats.words),
                 doc_stats.cjk_chars,
                 doc_stats.latin_words,
-                doc_stats.chars_no_space,
+                en_count(doc_stats.chars_no_space, "character", "characters"),
                 doc_stats.read_minutes
             )
         } else {

@@ -824,7 +824,7 @@ impl Workbench {
                     ),
             )
             .child(if english {
-                format!("{total_rows} items")
+                en_count(total_rows, "item", "items")
             } else {
                 format!("{total_rows} 项")
             });

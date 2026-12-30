@@ -428,7 +428,9 @@ impl Workbench {
                             let docs = result.documents;
                             panel.inventory = Some(result);
                             (FeedbackTone::Info, if en {
-                                format!("Checked {docs} files and all open tabs. Found {count} unreferenced images.")
+                                format!("Checked {} and all open tabs. Found {}.",
+                                    en_count(docs, "file", "files"),
+                                    en_count(count, "unreferenced image", "unreferenced images"))
                             } else {
                                 format!("已核对 {docs} 个文件和所有已打开标签页，发现 {count} 张未引用图片。")
                             })

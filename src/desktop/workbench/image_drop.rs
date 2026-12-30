@@ -1008,7 +1008,7 @@ impl Workbench {
         let title = if request.pasted {
             label(en, "保存剪贴板图片", "Save clipboard image").to_string()
         } else if en {
-            format!("Save {total} image(s)")
+            format!("Save {}", en_count(total, "image", "images"))
         } else {
             format!("保存 {total} 张图片")
         };
