@@ -58,18 +58,24 @@ struct MarkdownCache {
     verified: Option<VerifiedBlock>,
 }
 
+// Keep a small record for each whole-document replacement still reachable
+// in undo/redo. Auto-save protection must outlive the optional source cache.
+struct ReplacementBoundary {
+    depth: usize,
+    history_marker: u64,
+    source: Option<Box<ReplacementSource>>,
+}
+
 // ProseMirror's history restores nodes, not the Markdown spelling used to
 // create them. A whole-document replacement (for example relinking images)
 // also changes the source baseline. Exchange it at that exact undo boundary,
 // including when two spellings have identical nodes. Ordinary typing does
 // not allocate a checkpoint or retain another copy of the Markdown.
 struct ReplacementSource {
-    depth: usize,
     before: Node,
     after: Node,
     baseline: Baseline,
     crlf: bool,
-    history_marker: u64,
     bytes: usize,
 }
 
@@ -100,7 +106,7 @@ pub struct ProseEngine {
     last_op_was_delete: bool,
     /// The source the document was last read from, by top-level block.
     baseline: Baseline,
-    replacements: Vec<ReplacementSource>,
+    replacements: Vec<ReplacementBoundary>,
     /// The source editor's checkpoint for this whole-document baseline.
     pub(crate) history_marker: u64,
     /// The source used CRLF line endings; written back with them.
@@ -461,14 +467,16 @@ impl ProseEngine {
             let old = std::mem::replace(&mut self.baseline, baseline);
             let old_crlf = std::mem::replace(&mut self.crlf, crlf);
             if depth > 0 {
-                self.replacements.push(ReplacementSource {
+                self.replacements.push(ReplacementBoundary {
                     depth,
-                    before,
-                    after: self.state.doc().clone(),
-                    bytes: baseline_bytes(&old),
-                    baseline: old,
-                    crlf: old_crlf,
                     history_marker: self.history_marker,
+                    source: Some(Box::new(ReplacementSource {
+                        before,
+                        after: self.state.doc().clone(),
+                        bytes: baseline_bytes(&old),
+                        baseline: old,
+                        crlf: old_crlf,
+                    })),
                 });
                 self.limit_replacements(depth);
             }
@@ -482,19 +490,25 @@ impl ProseEngine {
     fn limit_replacements(&mut self, active: usize) {
         // Keep one large-document boundary even when its baseline alone is
         // larger than the small-document budget.
-        let mut bytes: usize = self.replacements.iter().map(|r| r.bytes).sum();
-        while self.replacements.len() > 1
-            && (self.replacements.len() > MAX_REPLACEMENTS || bytes > MAX_REPLACEMENT_BYTES)
-        {
-            let last = self.replacements.len() - 1;
-            let far = if self.replacements[0].depth.abs_diff(active)
-                >= self.replacements[last].depth.abs_diff(active)
-            {
-                0
-            } else {
-                last
+        let (mut count, mut bytes) = self
+            .replacements
+            .iter()
+            .filter_map(|r| r.source.as_ref())
+            .fold((0, 0), |(n, bytes), source| (n + 1, bytes + source.bytes));
+        while count > 1 && (count > MAX_REPLACEMENTS || bytes > MAX_REPLACEMENT_BYTES) {
+            // On a tie prefer keeping the newer source.
+            let Some(removed) = self
+                .replacements
+                .iter_mut()
+                .rev()
+                .filter(|r| r.source.is_some())
+                .max_by_key(|r| r.depth.abs_diff(active))
+                .and_then(|r| r.source.take())
+            else {
+                break;
             };
-            bytes -= self.replacements.remove(far).bytes;
+            count -= 1;
+            bytes -= removed.bytes;
         }
     }
 
@@ -515,12 +529,21 @@ impl ProseEngine {
             });
             return;
         }
+        if old.abs_diff(new) != 1 {
+            return;
+        }
         let depth = old.max(new);
-        let Some(item) = self
+        let Some(boundary) = self
             .replacements
             .iter_mut()
             .find(|item| item.depth == depth)
         else {
+            return;
+        };
+        // The undo event identifies the boundary even when the exact
+        // Markdown spelling was evicted or a plugin remapped its nodes.
+        std::mem::swap(&mut self.history_marker, &mut boundary.history_marker);
+        let Some(item) = &mut boundary.source else {
             return;
         };
         let (from, to) = if new < old {
@@ -528,12 +551,11 @@ impl ProseEngine {
         } else {
             (&item.before, &item.after)
         };
-        if old.abs_diff(new) != 1 || self.state.doc() != from || next.doc() != to {
+        if self.state.doc() != from || next.doc() != to {
             return;
         }
         std::mem::swap(&mut self.baseline, &mut item.baseline);
         std::mem::swap(&mut self.crlf, &mut item.crlf);
-        std::mem::swap(&mut self.history_marker, &mut item.history_marker);
         self.cached_markdown = None;
         item.bytes = baseline_bytes(&item.baseline);
         self.limit_replacements(depth);
@@ -695,19 +717,94 @@ mod replacement_tests {
     }
 
     #[test]
+    fn evicting_a_large_source_cannot_unprotect_a_redone_restore() {
+        let mut engine = ProseEngine::from_markdown("A");
+        assert!(engine.replace_markdown("B"));
+        engine.history_marker = 1; // First restore, then explicitly saved.
+        assert!(engine.replace_markdown("C"));
+        engine.history_marker = 2; // New, unsaved restore.
+        assert!(engine.undo());
+        assert_eq!(engine.history_marker, 1);
+        // The second undo needs room for B and evicts the cached C spelling.
+        let latest = engine.replacements.last_mut().unwrap();
+        latest.source.as_mut().unwrap().bytes = MAX_REPLACEMENT_BYTES + 1;
+        assert!(engine.undo());
+        assert!(engine.replacements.last().unwrap().source.is_none());
+        assert_eq!(engine.history_marker, 0);
+        assert!(engine.redo());
+        assert_eq!(engine.history_marker, 1);
+        assert!(engine.redo());
+        assert_eq!(engine.to_markdown().trim_end(), "C");
+        assert_eq!(engine.history_marker, 2);
+    }
+
+    #[test]
+    fn restore_markers_follow_the_undo_branch_past_the_source_cache_limit() {
+        let mut engine = ProseEngine::from_markdown("Original");
+        for version in 1..=MAX_REPLACEMENTS + 1 {
+            assert!(engine.replace_markdown(&format!("Version {version}")));
+            // Multiple restores before a save share the first boundary.
+            engine.history_marker = 1;
+        }
+        for _ in 0..MAX_REPLACEMENTS {
+            assert!(engine.undo());
+            assert_eq!(engine.history_marker, 1);
+        }
+        assert!(engine.undo());
+        assert_eq!(engine.history_marker, 0);
+        assert!(engine.redo());
+        assert_eq!(engine.history_marker, 1);
+        assert!(engine.undo());
+        assert!(engine.insert_text("New branch"));
+        assert!(!engine.redo());
+        assert!(engine.undo());
+        assert!(engine.redo());
+        assert_eq!(engine.history_marker, 0);
+    }
+
+    #[test]
+    fn restore_markers_follow_history_when_the_oldest_events_are_trimmed() {
+        let mut engine = ProseEngine::from_markdown("Original");
+        let total = 160;
+        for version in 1..=total {
+            assert!(engine.replace_markdown(&format!("Version {version}")));
+            engine.history_marker = version;
+        }
+        let retained = undo_depth(&engine.state) as u64;
+        assert!(retained > 0 && retained < total);
+        for version in (total - retained..total).rev() {
+            assert!(engine.undo());
+            assert_eq!(engine.history_marker, version);
+        }
+        assert!(!engine.undo());
+        for version in total - retained + 1..=total {
+            assert!(engine.redo());
+            assert_eq!(engine.history_marker, version);
+        }
+        assert!(!engine.redo());
+    }
+
+    #[test]
     fn checkpoints_are_bounded_and_never_reused_after_load_errors_or_reopening() {
         let mut engine = ProseEngine::from_markdown("start");
         for version in 0..MAX_REPLACEMENTS + 2 {
             assert!(engine.replace_markdown(&format!("Version {version}\n")));
         }
-        assert_eq!(engine.replacements.len(), MAX_REPLACEMENTS);
+        let cached = |engine: &ProseEngine| {
+            engine
+                .replacements
+                .iter()
+                .filter(|r| r.source.is_some())
+                .count()
+        };
+        assert_eq!(cached(&engine), MAX_REPLACEMENTS);
         // Simulate an over-budget last document without allocating a huge
         // string on every test run. Its immediate undo is still retained.
         let entry = engine.replacements.last_mut().unwrap();
-        entry.bytes = MAX_REPLACEMENT_BYTES + 1;
+        entry.source.as_mut().unwrap().bytes = MAX_REPLACEMENT_BYTES + 1;
         let active = entry.depth;
         engine.limit_replacements(active);
-        assert_eq!(engine.replacements.len(), 1);
+        assert_eq!(cached(&engine), 1);
         assert!(engine.undo());
         assert_eq!(
             engine.to_markdown(),
