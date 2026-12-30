@@ -371,16 +371,15 @@ impl Workbench {
             return;
         }
         if let Some(old) = self.revisions.old.take() {
-            let tab = &self.tabs[self.active_tab];
-            // Preserve the first boundary across consecutive restores.
-            let start_guard = !tab.needs_manual_save(cx);
             if self.apply_tool_edit(old.clone(), w, cx) {
-                if start_guard {
-                    let tab = &mut self.tabs[self.active_tab];
-                    tab.restore_guard = Some(tab.writer.update(cx, |v, _| {
-                        save::RestoreGuard::after_restore(&mut v.editor.document, &mut v.prose)
-                    }));
-                }
+                let tab = &mut self.tabs[self.active_tab];
+                tab.restore_guard = Some(tab.writer.update(cx, |v, _| {
+                    save::RestoreGuard::after_restore(
+                        tab.restore_guard.as_ref(),
+                        &mut v.editor.document,
+                        &mut v.prose,
+                    )
+                }));
                 self.revisions = Revisions::default();
                 self.close_tools(w, cx);
                 self.show_toast(

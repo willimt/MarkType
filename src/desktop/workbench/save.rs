@@ -16,9 +16,15 @@ const AUTO_SAVE_HISTORY_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) struct RestoreGuard(u64);
 
 impl RestoreGuard {
-    pub(super) fn after_restore(doc: &mut Document, prose: &mut ProseEngine) -> Self {
-        // The source revision increases on every edit, including undo/redo.
-        let marker = doc.revision();
+    pub(super) fn after_restore(
+        previous: Option<&Self>,
+        doc: &mut Document,
+        prose: &mut ProseEngine,
+    ) -> Self {
+        // A visual undo is also an edit in the source history. Even when
+        // the visual redo branch is gone, source undo can reach that earlier
+        // restore. All restores since the last explicit save share a marker.
+        let marker = previous.map_or_else(|| doc.revision(), |guard| guard.0);
         doc.history_marker = marker;
         prose.history_marker = marker;
         Self(marker)
@@ -590,7 +596,7 @@ mod tests {
         let mut prose = ProseEngine::from_markdown("AB");
         doc.replace(0..2, "A").unwrap();
         assert!(prose.replace_markdown("A"));
-        let guard = RestoreGuard::after_restore(&mut doc, &mut prose);
+        let guard = RestoreGuard::after_restore(None, &mut doc, &mut prose);
         doc.replace(1..1, "B").unwrap();
         assert_eq!(doc.source(), "AB");
         assert!(guard.paused(&doc));
@@ -619,9 +625,10 @@ mod tests {
         let mut prose = ProseEngine::from_markdown(doc.source());
         doc.replace(0..doc.source().len(), "历史版本一").unwrap();
         assert!(prose.replace_markdown(doc.source()));
-        let guard = RestoreGuard::after_restore(&mut doc, &mut prose);
+        let guard = RestoreGuard::after_restore(None, &mut doc, &mut prose);
         doc.replace(0..doc.source().len(), "历史版本二").unwrap();
         assert!(prose.replace_markdown(doc.source()));
+        let guard = RestoreGuard::after_restore(Some(&guard), &mut doc, &mut prose);
         for (redo, paused) in [(false, true), (false, false), (true, true), (true, true)] {
             if redo {
                 assert!(doc.redo() && prose.redo());
@@ -634,12 +641,43 @@ mod tests {
     }
 
     #[test]
+    fn source_undo_keeps_both_restores_protected_after_a_visual_branch() {
+        let mut doc = Document::new("A");
+        let mut prose = ProseEngine::from_markdown("A");
+        doc.replace(0..1, "B").unwrap();
+        assert!(prose.replace_markdown("B"));
+        let guard = RestoreGuard::after_restore(None, &mut doc, &mut prose);
+
+        // Writer mirrors visual undo as a fresh source change, B -> A.
+        assert!(prose.undo());
+        doc.replace(0..1, prose.markdown()).unwrap();
+        doc.history_marker = prose.history_marker;
+        assert!(!guard.paused(&doc));
+        doc.replace(0..1, "C").unwrap();
+        assert!(prose.replace_markdown("C"));
+        let guard = RestoreGuard::after_restore(Some(&guard), &mut doc, &mut prose);
+        assert!(!prose.redo());
+        assert!(guard.paused(&doc));
+
+        for (text, paused) in [("A", false), ("B", true), ("A", false)] {
+            assert!(doc.undo());
+            assert_eq!(doc.source(), text);
+            assert_eq!(guard.paused(&doc), paused);
+        }
+        for (text, paused) in [("B", true), ("A", false), ("C", true)] {
+            assert!(doc.redo());
+            assert_eq!(doc.source(), text);
+            assert_eq!(guard.paused(&doc), paused);
+        }
+    }
+
+    #[test]
     fn a_new_restore_after_manual_save_uses_a_fresh_boundary() {
         let mut doc = Document::new("");
         let mut prose = ProseEngine::from_markdown("");
         doc.replace(0..0, "A").unwrap();
         assert!(prose.replace_markdown("A"));
-        let _previous = RestoreGuard::after_restore(&mut doc, &mut prose);
+        let _previous = RestoreGuard::after_restore(None, &mut doc, &mut prose);
         doc.replace(1..1, "B").unwrap();
         doc.coalesce_typing();
         assert!(doc.undo());
@@ -647,7 +685,7 @@ mod tests {
         // Manual save retires the old guard. The next restore is independent.
         doc.replace(0..1, "X").unwrap();
         assert!(prose.replace_markdown("X"));
-        let guard = RestoreGuard::after_restore(&mut doc, &mut prose);
+        let guard = RestoreGuard::after_restore(None, &mut doc, &mut prose);
         assert!(guard.paused(&doc));
         assert!(doc.undo());
         assert!(!guard.paused(&doc));
