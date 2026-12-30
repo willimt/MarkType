@@ -2,7 +2,7 @@
 
 **MarkType 是一款面向 Windows 的本地 Markdown 编辑器。** 打开已有的文件夹，就能在原稿里排图、写公式、整理章节。写完后，可以发给读者一页 HTML，把原稿和图片打包给合作者，或用 Typst 排成 PDF。
 
-[下载安装版](https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64-setup.exe) · [下载便携版](https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64.zip) · [v0.8.0 更新说明](https://github.com/willimt/MarkType/releases/tag/v0.8.0) · [写作工具指南](docs/WRITING_TOOLS.md) · [PDF 排版指南](docs/PDF_EXPORT.md)
+[下载安装版](https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64-setup.exe) · [下载便携版](https://github.com/willimt/MarkType/releases/latest/download/MarkType-windows-x64.zip) · [v0.8.1 更新说明](https://github.com/willimt/MarkType/releases/tag/v0.8.1) · [写作工具指南](docs/WRITING_TOOLS.md) · [PDF 排版指南](docs/PDF_EXPORT.md)
 
 ![青瓷主题的写作界面与同一篇文稿的「墨韵随笔」PDF 封面示意](docs/images/workbench-overview.svg)
 

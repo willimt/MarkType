@@ -21,6 +21,12 @@
    - `writer/` and `prose_view/` implement GPUI `EntityInputHandler` for native Windows IME composition, per-line `TextLayout` hit-testing, and interactive inline widgets (`math_preview`, `mermaid_preview`, `html_preview`, link popover, bubble menu).
    - `workbench.rs` and `workbench/{save,workspace,toc,palette,find}.rs` coordinate multi-tab state, paged folder navigation, workspace switching (`Ctrl+Alt+O`), outline, find and replace, export and settings, command palette (`Ctrl+P`), recovery and updates. Background searches share immutable match ranges with the active writer. The window checks tab, view, document revision and request identity before applying results.
 
+## Dialog focus
+
+The workbench mounts its own modal group. GPUI's `focus_trap` keeps root-level Tab actions inside it. When a focused control disappears, `on_focus_lost` returns focus to the group while the dialog stays open. Closing the dialog returns focus to the active writer.
+
+To check this in a desktop build, open HTML export, toggle the table of contents, switch to PDF and press `Esc`. Repeat in the other direction after toggling the PDF cover. One press should close the dialog and typing should edit the original selection. In each direction, also check that `Tab` and `Shift+Tab` stay inside the dialog before closing it.
+
 ## Writing and publishing
 
 - `workbench/toolbox.rs` supplies commands for the tools dialog and command palette. `writing/` handles section metrics and Markdown-aware typography. The source document maintains exact word counts and CRLF counts across edits, undo and redo. Only the daily net change is written to the counter file.

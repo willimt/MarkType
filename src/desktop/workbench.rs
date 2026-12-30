@@ -59,6 +59,7 @@ use crate::updater::{
     CURRENT_VERSION, GITHUB_REPO, InstallKind, RELEASES_PAGE_URL, ReleaseInfo, should_auto_check,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{IndentInline, InputEvent, InputState, OutdentInline};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -785,6 +786,15 @@ impl Workbench {
         });
 
         let subs = vec![
+            // Switching panes can remove the focused control (for example,
+            // the HTML contents switch). Keep Esc and Tab in the open dialog.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if Self::is_blocking_overlay(&this.overlay) {
+                    window.focus(&this.modal_focus, cx);
+                    // Focus changed during drawing. Rebuild the keyboard route.
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            }),
             cx.subscribe(&set_assets_input, |this, state, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let val = state.read(cx).value().to_string();
@@ -6683,7 +6693,7 @@ impl Render for Workbench {
         if matches!(self.overlay, OverlayKind::PendingImages { .. }) {
             // Esc must reach the confirmation even when a hidden form had focus.
             if !self.modal_focus.contains_focused(window, cx) {
-                window.focus(&self.wb_focus, cx);
+                window.focus(&self.modal_focus, cx);
             }
         } else if entered_non_palette_modal
             && !matches!(
@@ -6695,8 +6705,11 @@ impl Render for Workbench {
             if let OverlayKind::ImageProperties(form) = &self.overlay {
                 Self::focus_input(&form.src, window, cx);
             } else {
-                window.focus(&self.wb_focus, cx);
+                window.focus(&self.modal_focus, cx);
             }
+        } else if blocking_modal && self.wb_focus.is_focused(window) {
+            // A nested pane can return focus to the workbench while the dialog stays open.
+            window.focus(&self.modal_focus, cx);
         }
         self.modal_was_palette = is_palette;
         self.modal_was_settings = is_settings;
@@ -8741,7 +8754,11 @@ impl Render for Workbench {
         };
 
         let mut root = if let Some(base) = underlay {
-            base.child(root.child(div().track_focus(&self.modal_end).tab_stop(false)))
+            // GPUI's root Tab actions can run before our raw key handler.
+            base.child(
+                root.child(div().track_focus(&self.modal_end).tab_stop(false))
+                    .focus_trap("marktype-modal", &self.modal_focus),
+            )
         } else {
             root
         };
