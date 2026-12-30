@@ -55,6 +55,8 @@ sidebar:
   empty_outline: "暂无标题大纲"
 status:
   manual_save: "待手动保存"
+  review_source: "核对后保存"
+  review_source_tip: "无法确认旧版的原始格式，已暂停自动保存。请核对源码后手动保存，或另存一份。"
   chars: "字数"
   lines: "行数"
   saved: "已保存"

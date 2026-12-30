@@ -37,11 +37,13 @@ impl RestoreGuard {
 
 impl TabState {
     pub(super) fn needs_manual_save(&self, cx: &App) -> bool {
+        let writer = self.writer.read(cx);
         self.recovered
+            || writer.prose.unverified_history
             || self
                 .restore_guard
                 .as_ref()
-                .is_some_and(|guard| guard.paused(&self.writer.read(cx).editor.document))
+                .is_some_and(|guard| guard.paused(&writer.editor.document))
     }
 }
 

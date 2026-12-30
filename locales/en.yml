@@ -55,6 +55,8 @@ sidebar:
   empty_outline: "No headings yet"
 status:
   manual_save: "Save manually"
+  review_source: "Review & save"
+  review_source_tip: "Auto-save paused. The original formatting could not be verified. Review the source, then save or save a copy."
   chars: "Chars"
   lines: "Lines"
   saved: "Saved"

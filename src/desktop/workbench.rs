@@ -474,6 +474,7 @@ impl TabState {
 
     fn mark_saved(&mut self, snap: FileSnapshot, content: String, cx: &mut App) {
         self.writer.update(cx, |v, cx| {
+            v.prose.unverified_history = false;
             v.draft_assets
                 .retain(|rel| !crate::storage::draft_image_referenced(&content, rel));
             if v.accept_saved_markdown(&content) {
@@ -2326,6 +2327,7 @@ impl Workbench {
                 if let Some(t) = self.tabs.get_mut(idx) {
                     t.writer.update(cx, |v, cx| {
                         v.replace_document_markdown_cx(&loaded.text, cx);
+                        v.prose.unverified_history = false;
                     });
                     t.file = Some(loaded.snapshot);
                     self.writing.counts.start(t.id, t.writer.read(cx));
@@ -6215,10 +6217,15 @@ impl Render for Workbench {
         let retry_backup = active_dirty
             && !cur_tab.is_some_and(|t| t.conflict)
             && self.recovery.as_ref().is_some_and(|r| r.failed);
+        let review_source = active_dirty
+            && !retry_backup
+            && cur_tab.is_some_and(|t| !t.conflict && t.writer.read(cx).prose.unverified_history);
         let status_notice: Option<(String, u32)> = if cur_tab.is_some_and(|t| t.conflict) {
             Some((tr(lang, "status.conflict"), pal.danger))
         } else if retry_backup {
             Some((tr(lang, "status.backup_failed"), pal.danger))
+        } else if review_source {
+            Some((tr(lang, "status.review_source"), pal.warning))
         } else if active_dirty && cur_tab.is_some_and(|tab| tab.needs_manual_save(cx)) {
             Some((tr(lang, "status.manual_save"), pal.warning))
         } else if read_only {
@@ -6469,6 +6476,15 @@ impl Render for Workbench {
             footer_right = footer_right.child(
                 div()
                     .id("backup-status")
+                    .when(review_source, |d| {
+                        d.tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tr(
+                                lang,
+                                "status.review_source_tip",
+                            ))
+                            .build(w, cx)
+                        })
+                    })
                     .when(retry_backup, |d| {
                         d.cursor_pointer().on_click(cx.listener(|wb, _, _, cx| {
                             wb.enqueue_checkpoint(cx);

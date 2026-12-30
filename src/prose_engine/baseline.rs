@@ -2,7 +2,7 @@
 
 use crate::rich_editor::{
     formats::{BlockSpan, MarkdownFormat},
-    model::Node,
+    model::{Node, Schema},
 };
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
@@ -23,12 +23,44 @@ pub(super) struct BaselineEntry {
 }
 
 impl Baseline {
+    /// Rebuild a cold index from the original source. Its document may
+    /// differ from the current nodes if there were edits before the restore.
+    pub(super) fn rebuild(
+        markdown: &MarkdownFormat,
+        schema: &Schema,
+        source: String,
+    ) -> Option<Self> {
+        let (normalized, offsets, _) = normalize_line_endings_with_map(&source);
+        if normalized.trim().is_empty() {
+            return Some(Self {
+                source,
+                ..Self::default()
+            });
+        }
+        let (doc, spans) = markdown.parse_for_open(schema, &normalized).ok()?;
+        let mut index = Self::index(markdown, &doc, &spans, &normalized, &offsets);
+        index.source = source;
+        Some(index)
+    }
+
     pub(super) fn new(
         markdown: &MarkdownFormat,
         doc: &Node,
         spans: &[BlockSpan],
         normalized: &str,
         raw_source: String,
+        norm_to_orig: &OriginalOffsets,
+    ) -> Self {
+        let mut index = Self::index(markdown, doc, spans, normalized, norm_to_orig);
+        index.source = raw_source;
+        index
+    }
+
+    fn index(
+        markdown: &MarkdownFormat,
+        doc: &Node,
+        spans: &[BlockSpan],
+        normalized: &str,
         norm_to_orig: &OriginalOffsets,
     ) -> Self {
         let map = |idx: usize| norm_to_orig.original(idx.min(normalized.len()));
@@ -58,9 +90,9 @@ impl Baseline {
             index += span.nodes;
             prev_end = end;
         }
-        let trailing = map(prev_end)..raw_source.len();
+        let trailing = map(prev_end)..map(normalized.len());
         Self {
-            source: raw_source,
+            source: String::new(),
             entries,
             by_key,
             trailing,
