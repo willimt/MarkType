@@ -853,7 +853,7 @@ fn apply_toml_overrides(mut base: Palette, ov: &CustomPaletteToml) -> Palette {
     base
 }
 
-fn relative_luminance(hex: u32) -> f32 {
+pub(super) fn relative_luminance(hex: u32) -> f32 {
     fn channel(v: u32) -> f32 {
         let c = (v & 0xff) as f32 / 255.0;
         if c <= 0.04045 {

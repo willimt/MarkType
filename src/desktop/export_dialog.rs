@@ -3,7 +3,7 @@
 use crate::desktop::theme::Palette;
 use crate::desktop::ui::{
     BoolCb, ButtonScale, ButtonTone, FeedbackTone, PathCb, UiButton, UiCb, UiDialog,
-    UiInlineNotice, UiSegmented, UiSwitch, UiTextField,
+    UiInlineNotice, UiSegmented, UiSwitch, UiTextField, ui_icon,
 };
 use crate::export::typst::frontmatter::{DocumentMetadata, FrontmatterData};
 use crate::export::typst::runner::TypstAvailability;
@@ -235,6 +235,20 @@ pub(crate) fn render_export_dialog(
     let f2 = on_format;
     let c1 = on_close.clone();
 
+    let source_label = |id: &'static str, text: String| {
+        let tip = text.clone();
+        div()
+            .id(id)
+            .w_full()
+            .truncate()
+            .text_ellipsis_middle()
+            .text_size(px(13.0))
+            .text_color(Palette::hsla(palette.muted))
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+            })
+            .child(text)
+    };
     let mut dlg = UiDialog::new("export-dialog", tr(lang, "export.title"), palette)
         .width(if state.format == ExportFormat::TypstPdf {
             760.0
@@ -242,12 +256,7 @@ pub(crate) fn render_export_dialog(
             680.0
         })
         .on_dismiss(move |w, cx| c1(w, cx))
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(Palette::hsla(palette.muted))
-                .child(state.source_label.clone()),
-        );
+        .child(source_label("exp-source", state.source_label.clone()));
     if state.running {
         return dlg
             .child(UiInlineNotice::new(
@@ -296,8 +305,13 @@ pub(crate) fn render_export_dialog(
     if state.previous_source.is_none() {
         dlg = with_notice(dlg);
     }
-    dlg = dlg.child(
-        div().flex().items_center().justify_between().child(
+    let mut formats = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
             UiSegmented::new("export-fmt-seg", palette)
                 .item(
                     tr(lang, "export.format_typst"),
@@ -309,8 +323,26 @@ pub(crate) fn render_export_dialog(
                     state.format == ExportFormat::Html,
                     move |w, cx| f2(ExportFormat::Html, w, cx),
                 ),
-        ),
-    );
+        );
+    // Readiness is routine. Keep it in the format row so the title and layout
+    // controls stay visible in a short window. Missing tools need more space.
+    if state.format == ExportFormat::TypstPdf
+        && let TypstAvailability::Found { version, .. } = &state.typst_status
+    {
+        let version = version.strip_prefix("typst ").unwrap_or(version);
+        let msg = tr(lang, "export.typst_ready").replace("%{version}", version);
+        formats = formats.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.5))
+                .text_color(Palette::hsla(palette.muted))
+                .child(ui_icon(IconName::CircleCheck, 15.0, palette.success))
+                .child(msg),
+        );
+    }
+    dlg = dlg.child(formats);
 
     if state.format == ExportFormat::TypstPdf {
         // Typst availability notice
@@ -322,10 +354,7 @@ pub(crate) fn render_export_dialog(
                     palette,
                 ));
             }
-            TypstAvailability::Found { version, .. } => {
-                let msg = tr(lang, "export.typst_ready").replace("%{version}", version);
-                dlg = dlg.child(UiInlineNotice::new(FeedbackTone::Info, msg, palette));
-            }
+            TypstAvailability::Found { .. } => {}
             TypstAvailability::Missing => {
                 let browse_cb = on_browse_typst.clone();
                 let redetect_cb = on_redetect_typst.clone();
@@ -516,12 +545,10 @@ pub(crate) fn render_export_dialog(
         } else {
             "上次导出"
         };
-        dlg = dlg.child(
-            div()
-                .text_size(px(13.0))
-                .text_color(Palette::hsla(palette.muted))
-                .child(format!("{title} · {previous}")),
-        );
+        dlg = dlg.child(source_label(
+            "exp-previous",
+            format!("{title} · {previous}"),
+        ));
         dlg = with_notice(dlg);
     }
     if !state.logs.is_empty() {
