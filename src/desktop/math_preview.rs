@@ -15,6 +15,7 @@ use super::{
     theme::{Palette, RADIUS_MD},
     writer::Writer,
 };
+use crate::latex::AccentKind;
 use gpui_kit::{
     component::{ActiveTheme, Sizable, scroll::ScrollableElement},
     prelude::*,
@@ -119,18 +120,6 @@ pub(super) enum MathNode {
         body: Box<MathNode>,
     },
     Space(f32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AccentKind {
-    Hat,
-    Bar,
-    Overline,
-    Underline,
-    Vec,
-    Tilde,
-    Dot,
-    Ddot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +535,12 @@ impl<'a> Parser<'a> {
         }
         let cmd: String = self.chars[start..self.pos].iter().collect();
 
+        if let Some(kind) = AccentKind::from_command(&cmd) {
+            return MathNode::Accent {
+                kind,
+                body: Box::new(self.parse_brace_group()),
+            };
+        }
         match cmd.as_str() {
             // Fractions
             "frac" | "dfrac" | "tfrac" | "cfrac" => {
@@ -619,39 +614,6 @@ impl<'a> Parser<'a> {
             }
             // Environments
             "begin" => self.parse_environment(),
-            // Accents
-            "hat" | "widehat" => MathNode::Accent {
-                kind: AccentKind::Hat,
-                body: Box::new(self.parse_brace_group()),
-            },
-            "bar" => MathNode::Accent {
-                kind: AccentKind::Bar,
-                body: Box::new(self.parse_brace_group()),
-            },
-            "overline" => MathNode::Accent {
-                kind: AccentKind::Overline,
-                body: Box::new(self.parse_brace_group()),
-            },
-            "underline" => MathNode::Accent {
-                kind: AccentKind::Underline,
-                body: Box::new(self.parse_brace_group()),
-            },
-            "vec" | "overrightarrow" => MathNode::Accent {
-                kind: AccentKind::Vec,
-                body: Box::new(self.parse_brace_group()),
-            },
-            "tilde" | "widetilde" => MathNode::Accent {
-                kind: AccentKind::Tilde,
-                body: Box::new(self.parse_brace_group()),
-            },
-            "dot" => MathNode::Accent {
-                kind: AccentKind::Dot,
-                body: Box::new(self.parse_brace_group()),
-            },
-            "ddot" => MathNode::Accent {
-                kind: AccentKind::Ddot,
-                body: Box::new(self.parse_brace_group()),
-            },
             // Font styles / text
             "text" | "textrm" | "mbox" => {
                 let raw = self.read_raw_brace_text();
@@ -2734,6 +2696,26 @@ pub(super) fn rasterize_math_png(raw: &str, p: Palette) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{parse_latex_inline, parse_latex_lines};
+
+    #[test]
+    fn nested_accents_keep_their_inner_expression() {
+        use super::{AccentKind, MathNode};
+        let MathNode::Accent {
+            kind: AccentKind::Vec,
+            body,
+        } = parse_latex_inline(r"$\overrightarrow{\ddot{x}}$")
+        else {
+            panic!("missing vector");
+        };
+        let MathNode::Accent {
+            kind: AccentKind::Ddot,
+            body,
+        } = *body
+        else {
+            panic!("missing second derivative");
+        };
+        assert!(matches!(*body, MathNode::Ident(ref text) if text == "x"));
+    }
 
     #[test]
     fn parses_lagrange_interpolation_and_remainder() {

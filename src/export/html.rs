@@ -2,6 +2,7 @@
 
 use super::raw_html::{Disclosures, InlineTags, Target, coalesce_html};
 use super::{ExportImage, ExportPalette, Footnotes, HighlightHook, MermaidHook, hex_color};
+use crate::latex::AccentKind;
 use crate::mv_core::markdown::github_heading_slug;
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd,
@@ -130,7 +131,7 @@ fn read_sup_or_sub(chars: &[char], mut i: usize) -> Option<(bool, String, usize)
 fn convert_latex_tokens(input: &str, depth: usize) -> String {
     // Preserve unusually deep input as readable text instead of recursing
     // indefinitely on a malformed formula.
-    if depth >= 48 {
+    if depth >= crate::latex::MAX_EXPORT_DEPTH {
         return format!("<mtext>{}</mtext>", escape_html(input));
     }
     let nested = |s: &str| convert_latex_tokens(s, depth + 1);
@@ -151,6 +152,35 @@ fn convert_latex_tokens(input: &str, depth: usize) -> String {
                 i += 1;
             }
             let cmd: String = chars[start..i].iter().collect();
+            if let Some(kind) = AccentKind::from_command(&cmd) {
+                let (arg, next) = read_braced(&chars, i);
+                i = next;
+                let body = nested(&arg);
+                let mark = match kind {
+                    AccentKind::Bar | AccentKind::Overline => "¯",
+                    AccentKind::Vec => "→",
+                    AccentKind::Hat => "^",
+                    AccentKind::Tilde => "˜",
+                    AccentKind::Dot => "˙",
+                    AccentKind::Ddot => "¨",
+                    AccentKind::Underline => "_",
+                };
+                let (tag, attr) = if kind == AccentKind::Underline {
+                    ("munder", "accentunder")
+                } else {
+                    ("mover", "accent")
+                };
+                let class = match cmd.as_str() {
+                    "bar" | "overline" | "underline" => r#" class="math-rule""#,
+                    "widehat" => r#" class="wide-hat""#,
+                    "widetilde" => r#" class="wide-tilde""#,
+                    _ => "",
+                };
+                atoms.push(format!(
+                    r#"<{tag} {attr}="true"{class}><mrow>{body}</mrow><mo>{mark}</mo></{tag}>"#
+                ));
+                continue;
+            }
             let node = match cmd.as_str() {
                 "frac" | "dfrac" | "tfrac" => {
                     let (num, ni) = read_braced(&chars, i);
@@ -173,21 +203,6 @@ fn convert_latex_tokens(input: &str, depth: usize) -> String {
                     } else {
                         format!("<msqrt><mrow>{body}</mrow></msqrt>")
                     }
-                }
-                "bar" | "overline" | "vec" | "hat" | "dot" | "ddot" => {
-                    let accent = match cmd.as_str() {
-                        "vec" => "→",
-                        "hat" => "^",
-                        "dot" => "˙",
-                        "ddot" => "¨",
-                        _ => "¯",
-                    };
-                    let (arg, end) = read_braced(&chars, i);
-                    i = end;
-                    format!(
-                        "<mover accent=\"true\"><mrow>{}</mrow><mo>{accent}</mo></mover>",
-                        nested(&arg)
-                    )
                 }
                 "text" | "textrm" | "mbox" | "mathrm" | "operatorname" => {
                     let (arg, end) = read_braced(&chars, i);
@@ -302,47 +317,9 @@ fn convert_latex_tokens(input: &str, depth: usize) -> String {
     atoms.concat()
 }
 
-fn read_braced(chars: &[char], mut i: usize) -> (String, usize) {
-    while i < chars.len() && chars[i].is_whitespace() {
-        i += 1;
-    }
-    if i >= chars.len() {
-        return (String::new(), i);
-    }
-    if chars[i] == '\\' {
-        let start = i;
-        i += 1;
-        while i < chars.len() && chars[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        if i == start + 1 && i < chars.len() {
-            i += 1;
-        }
-        return (chars[start..i].iter().collect(), i);
-    }
-    if chars[i] != '{' {
-        return (chars[i].to_string(), i + 1);
-    }
-    i += 1;
-    let start = i;
-    let mut depth = 1usize;
-    while i < chars.len() && depth > 0 {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 2;
-            continue;
-        }
-        if chars[i] == '{' {
-            depth += 1;
-        } else if chars[i] == '}' {
-            depth -= 1;
-            if depth == 0 {
-                let s: String = chars[start..i].iter().collect();
-                return (s, i + 1);
-            }
-        }
-        i += 1;
-    }
-    (chars[start..i].iter().collect(), i)
+fn read_braced(chars: &[char], i: usize) -> (String, usize) {
+    let (value, next) = crate::latex::argument(chars, i);
+    (value.iter().collect(), next)
 }
 
 fn append_base64(out: &mut String, bytes: &[u8]) {
@@ -1255,7 +1232,9 @@ mod tests {
     #[test]
     fn mathml_keeps_accents_text_and_display_math_inside_its_parent() {
         let html = simple_export(r#"The mean $\bar{x}$ is $$\frac{a+b}{2}\text{ A&B < 3}$$ here."#);
-        assert!(html.contains(r#"<mover accent="true"><mrow><mi>x</mi></mrow><mo>¯</mo></mover>"#));
+        assert!(html.contains(
+            r#"<mover accent="true" class="math-rule"><mrow><mi>x</mi></mrow><mo>¯</mo></mover>"#
+        ));
         assert!(html.contains(r#"<span class="math-block"><math"#));
         assert!(html.contains("<mtext> A&amp;B &lt; 3</mtext></math></span> here.</p>"));
         assert!(!html.contains("<p><div"));

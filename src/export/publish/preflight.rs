@@ -149,6 +149,7 @@ fn formula_issue(expr: &str, english: bool) -> Option<String> {
                         }
                         needed += 1;
                     }
+                    cmd if crate::latex::AccentKind::from_command(cmd).is_some() => needed += 1,
                     "left" => pairs += 1,
                     "right" if pairs == 0 => return Some(delimiter()),
                     "right" => pairs -= 1,
@@ -464,6 +465,8 @@ mod tests {
             r"\frac{1}{2}",
             r"\frac12",
             r"\sqrt[3]{x}",
+            r"\bar{x} + \vec v + \widehat{\alpha}",
+            r"\frac{\dot{x}}{\overline{a+b}}",
             r"\left\{ a \right\}",
             r"\begin{matrix}a\\b\end{matrix}",
             r"f(x)=x^2 + \alpha_i",
@@ -476,6 +479,8 @@ mod tests {
             r"x}",
             r"x^",
             r"\sqrt[3]",
+            r"\bar",
+            r"\overline{\ddot}",
             r"\begin{a}\end{b}",
             r"\left(a",
         ] {

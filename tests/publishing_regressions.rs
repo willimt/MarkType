@@ -309,6 +309,99 @@ fn editor_marks_are_mapped_without_trusting_arbitrary_css_or_html() {
 }
 
 #[test]
+fn math_accents_have_native_typst_and_mathml_output() {
+    for (command, function, mark) in [
+        ("bar", "macron", "¯"),
+        ("overline", "overline", "¯"),
+        ("underline", "underline", "_"),
+        ("vec", "arrow", "→"),
+        ("overrightarrow", "arrow", "→"),
+        ("hat", "hat", "^"),
+        ("widehat", "hat", "^"),
+        ("tilde", "tilde", "˜"),
+        ("widetilde", "tilde", "˜"),
+        ("dot", "dot", "˙"),
+        ("ddot", "dot.double", "¨"),
+    ] {
+        let latex = format!(r"\{command}{{x}}");
+        let bare = format!(r"\{command} x");
+        assert_eq!(latex_to_typst_math(&latex), format!("{function}(x)"));
+        assert_eq!(latex_to_typst_math(&bare), latex_to_typst_math(&latex));
+        let math = latex_to_mathml(&latex, false);
+        assert_eq!(latex_to_mathml(&bare, false), math);
+        let start = match command {
+            "underline" => r#"<munder accentunder="true" class="math-rule">"#,
+            "bar" | "overline" => r#"<mover accent="true" class="math-rule">"#,
+            "widehat" => r#"<mover accent="true" class="wide-hat">"#,
+            "widetilde" => r#"<mover accent="true" class="wide-tilde">"#,
+            _ => r#"<mover accent="true">"#,
+        };
+        assert!(math.contains(&format!("{start}<mrow><mi>x</mi></mrow><mo>{mark}</mo>")));
+    }
+}
+
+#[test]
+fn nested_math_accents_survive_inline_and_display_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let md = r"Mean $\bar{x}$ and velocity $\vec{\dot{v}}_i$.
+
+$$
+\hat\theta+\frac{\ddot{r}}{\sqrt{\bar{x}}}+\overline{a,b}+\widetilde{y}+\underline{z}
+$$";
+    let html = export_to_html_with_report(md, options(dir), &dir.join("math.html")).html;
+    assert_eq!(html.matches("<mover ").count(), 8);
+    assert_eq!(html.matches("<munder ").count(), 1);
+    assert!(html.contains("<msub><mover "));
+    assert!(html.contains("<msqrt><mrow><mover "));
+    let typ = compile_markdown_to_typst(md, None, dir, false, None);
+    assert!(typ.body.contains("$macron(x)$"));
+    assert!(typ.body.contains("$arrow(dot(v))_i$"));
+    for expr in [
+        "hat(theta)",
+        "frac(dot.double(r),sqrt(macron(x)))",
+        r"overline(a\,b)",
+        "tilde(y)",
+        "underline(z)",
+    ] {
+        assert!(typ.body.contains(expr), "missing {expr} in {}", typ.body);
+    }
+    if let TypstAvailability::Found { .. } = detect_typst() {
+        run_typst_export(request(md, "tech-doc", &dir.join("math.pdf"))).unwrap();
+    }
+}
+
+#[test]
+fn typst_fraction_is_one_atom_without_visible_grouping_parentheses() {
+    for cmd in ["frac", "tfrac", "dfrac"] {
+        let formula = format!(r"\{cmd}{{a+b}}{{c,d}}^2");
+        assert_eq!(latex_to_typst_math(&formula), r"frac(a+b,c\,d)^2");
+    }
+    assert_eq!(
+        latex_to_typst_math(r"\frac{1}{\frac23}"),
+        "frac(1,frac(2,3))"
+    );
+    assert_eq!(latex_to_typst_math(r"\frac{x}{}"), r#"frac(x,"")"#);
+}
+
+#[test]
+fn incomplete_and_deep_accent_arguments_preserve_readable_text() {
+    assert_eq!(latex_to_typst_math(r"\bar"), r#""bar""#);
+    assert_eq!(latex_to_typst_math(r"\hat{}"), r#""hat""#);
+    let input = format!(r"{}x < y{}", r"\bar{".repeat(128), "}".repeat(128));
+    let typ = latex_to_typst_math(&input);
+    assert!(typ.contains("x < y"));
+    assert_eq!(typ.matches("macron(").count(), typ.matches(')').count());
+    assert!(typ.contains(r#""\\bar{"#));
+    let html = latex_to_mathml(&input, false);
+    assert!(html.contains("x &lt; y"));
+    assert_eq!(
+        html.matches("<mover ").count(),
+        html.matches("</mover>").count()
+    );
+}
+
+#[test]
 fn radical_indices_and_nested_roots_preserve_their_arguments() {
     assert_eq!(latex_to_typst_math(r"\sqrt{x}"), "sqrt(x)");
     assert_eq!(latex_to_typst_math(r"\sqrt[3]{x}"), "root(3,x)");

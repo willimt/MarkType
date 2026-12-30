@@ -4,6 +4,7 @@
 use super::frontmatter::strip_frontmatter;
 use crate::export::raw_html::{InlineTags, Target, coalesce_html};
 use crate::export::{ExportImage, Footnotes, MermaidHook};
+use crate::latex::{AccentKind, argument};
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
@@ -77,12 +78,22 @@ pub fn escape_typst_string(s: &str) -> String {
 /// Convert common LaTeX math syntax into clean Typst math syntax.
 pub fn latex_to_typst_math(latex: &str) -> String {
     let chars: Vec<char> = latex.trim().chars().collect();
-    let mut expr = convert_math_tokens(&chars, 0, chars.len());
+    let mut expr = convert_math_tokens(&chars, 0);
     expr.truncate(expr.trim_end().len());
     expr
 }
 
-fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
+fn convert_math_tokens(chars: &[char], depth: usize) -> String {
+    if depth >= crate::latex::MAX_EXPORT_DEPTH {
+        let raw: String = chars.iter().collect();
+        return format!("\"{}\"", escape_typst_string(&raw));
+    }
+    let group = |i| {
+        let (arg, next) = argument(chars, i);
+        (convert_math_tokens(arg, depth + 1), next)
+    };
+    let end = chars.len();
+    let mut i = 0;
     let mut out = String::new();
     while i < end {
         let ch = chars[i];
@@ -97,26 +108,57 @@ fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
             if !cmd.is_empty() && out.ends_with(char::is_alphanumeric) {
                 out.push(' ');
             }
+            if let Some(kind) = AccentKind::from_command(&cmd) {
+                let (arg, next) = group(i);
+                i = next;
+                let function = match kind {
+                    AccentKind::Bar => "macron",
+                    AccentKind::Overline => "overline",
+                    AccentKind::Underline => "underline",
+                    AccentKind::Vec => "arrow",
+                    AccentKind::Hat => "hat",
+                    AccentKind::Tilde => "tilde",
+                    AccentKind::Dot => "dot",
+                    AccentKind::Ddot => "dot.double",
+                };
+                let body = arg.trim();
+                if body.is_empty() {
+                    // Keep an incomplete command readable in a draft.
+                    out.push_str(&format!("\"{cmd}\" "));
+                } else {
+                    out.push_str(&format!("{function}({body})"));
+                }
+                continue;
+            }
             match cmd.as_str() {
                 "frac" | "dfrac" | "tfrac" => {
-                    let (num, ni) = read_math_group(chars, i, end);
-                    let (den, di) = read_math_group(chars, ni, end);
+                    let (num, ni) = group(i);
+                    let (den, di) = group(ni);
                     i = di;
-                    out.push_str(&format!("(({num}) / ({den}))"));
+                    // A slash surrounded by grouping parentheses prints the
+                    // outer pair in Typst. A fraction is already a single atom.
+                    fn operand(s: &str) -> &str {
+                        match s.trim() {
+                            "" => "\"\"",
+                            arg => arg,
+                        }
+                    }
+                    out.push_str(&format!("frac({},{})", operand(&num), operand(&den)));
                 }
                 "sqrt" => {
-                    let degree = crate::export::root_degree(&chars[..end], &mut i);
-                    let (arg, ni) = read_math_group(chars, i, end);
+                    let degree = crate::export::root_degree(chars, &mut i);
+                    let (arg, ni) = group(i);
                     i = ni;
                     if let Some(index) = degree {
-                        let index = convert_math_tokens(index, 0, index.len());
+                        let index = convert_math_tokens(index, depth + 1);
                         out.push_str(&format!("root({index},{arg})"));
                     } else {
                         out.push_str(&format!("sqrt({arg})"));
                     }
                 }
                 "text" | "mathrm" | "mathbf" => {
-                    let (arg, ni) = read_raw_math_group(chars, i, end);
+                    let (raw, ni) = argument(chars, i);
+                    let arg: String = raw.iter().collect();
                     i = ni;
                     out.push('"');
                     out.push_str(&escape_typst_string(&arg));
@@ -177,7 +219,7 @@ fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
             continue;
         }
         if ch == '{' {
-            let (grp, ni) = read_math_group(chars, i, end);
+            let (grp, ni) = group(i);
             i = ni;
             out.push('(');
             out.push_str(&grp);
@@ -231,7 +273,8 @@ fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
             }
             continue;
         }
-        if ch == '#' || ch == '$' {
+        // A comma or semicolon inside a TeX group belongs to one argument.
+        if matches!(ch, '#' | '$') || (depth > 0 && matches!(ch, ',' | ';' | ':')) {
             out.push('\\');
             out.push(ch);
         } else if ch == '/' && i + 1 < end && matches!(chars[i + 1], '/' | '*') {
@@ -246,85 +289,6 @@ fn convert_math_tokens(chars: &[char], mut i: usize, end: usize) -> String {
         i += 1;
     }
     out
-}
-
-fn read_math_group(chars: &[char], mut i: usize, end: usize) -> (String, usize) {
-    while i < end && chars[i].is_whitespace() {
-        i += 1;
-    }
-    if i >= end {
-        return (String::new(), i);
-    }
-    if chars[i] != '{' {
-        let s = if chars[i] == '\\' {
-            let start = i;
-            i += 1;
-            while i < end && chars[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-            convert_math_tokens(chars, start, i)
-        } else {
-            let c = chars[i];
-            i += 1;
-            if c == '#' || c == '$' {
-                format!("\\{c}")
-            } else if c == '/' && i < end && matches!(chars[i], '/' | '*') {
-                "\\/".to_owned()
-            } else if c == '*' && i < end && chars[i] == '/' {
-                "\\*".to_owned()
-            } else if c == '"' {
-                "\"\\\"\"".to_owned()
-            } else {
-                c.to_string()
-            }
-        };
-        return (s, i);
-    }
-    i += 1;
-    let start = i;
-    let mut depth = 1usize;
-    while i < end && depth > 0 {
-        if chars[i] == '{' {
-            depth += 1;
-        } else if chars[i] == '}' {
-            depth -= 1;
-            if depth == 0 {
-                let inner = convert_math_tokens(chars, start, i);
-                return (inner, i + 1);
-            }
-        }
-        i += 1;
-    }
-    (convert_math_tokens(chars, start, end), end)
-}
-
-fn read_raw_math_group(chars: &[char], mut i: usize, end: usize) -> (String, usize) {
-    while i < end && chars[i].is_whitespace() {
-        i += 1;
-    }
-    if i >= end {
-        return (String::new(), i);
-    }
-    if chars[i] != '{' {
-        let c = chars[i];
-        return (c.to_string(), i + 1);
-    }
-    i += 1;
-    let start = i;
-    let mut depth = 1usize;
-    while i < end && depth > 0 {
-        if chars[i] == '{' {
-            depth += 1;
-        } else if chars[i] == '}' {
-            depth -= 1;
-            if depth == 0 {
-                let s: String = chars[start..i].iter().collect();
-                return (s, i + 1);
-            }
-        }
-        i += 1;
-    }
-    (chars[start..end].iter().collect(), end)
 }
 
 struct ListFrame {
