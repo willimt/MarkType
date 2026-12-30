@@ -1440,6 +1440,17 @@ mod tests {
                     }
                 }
                 assert!(contrast_ratio(base.prose_ink(), base.paper) >= 4.5);
+                for bg in [
+                    base.paper,
+                    base.hover,
+                    tint(base.paper, base.accent, 0.22, 0.10),
+                ] {
+                    assert!(
+                        contrast_ratio(base.quiet_text(), bg) >= 4.5,
+                        "{} search line number",
+                        base.id
+                    );
+                }
                 for bg in [base.paper, base.surface, base.hover, fp.paper] {
                     let ring = mix_rgb(bg, base.accent, 0.86);
                     assert!(contrast_ratio(ring, bg) >= 3., "{} focus", base.id);

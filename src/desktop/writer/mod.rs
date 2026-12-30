@@ -750,6 +750,7 @@ impl Writer {
         self.image_resize = None;
         self.selected_card = None;
         self.prose.set_markdown(self.editor.document.source());
+        self.prose.history_marker = self.editor.document.history_marker;
         self.synced_prose_revision = self.prose.revision();
         self.synced_doc_revision = self.editor.document.revision();
         if self.prose.load_error().is_some() {
@@ -761,6 +762,7 @@ impl Writer {
         self.image_resize = None;
         self.selected_card = None;
         self.prose.replace_markdown(self.editor.document.source());
+        self.prose.history_marker = self.editor.document.history_marker;
         self.synced_prose_revision = self.prose.revision();
         self.synced_doc_revision = self.editor.document.revision();
         if self.prose.load_error().is_some() {
@@ -787,6 +789,9 @@ impl Writer {
                 .replace(start..old_end, &md[start..new_end]);
             self.editor.reproject();
         }
+        // A visual undo may cross a history restore. Its source edit needs
+        // the same marker so a later mode switch preserves the boundary.
+        self.editor.document.history_marker = self.prose.history_marker;
         self.synced_doc_revision = self.editor.document.revision();
     }
     pub(in crate::desktop) fn after_prose_edit(

@@ -221,8 +221,7 @@ impl Workbench {
                     self.remember_location(cx);
                 }
                 if replace {
-                    self.remember_closed_tab(self.active_tab, cx);
-                    self.tabs.remove(self.active_tab);
+                    self.remove_tab(self.active_tab, cx);
                 }
                 let path = tab.path.clone().expect("file-backed tab");
                 self.push_prepared_tab(*tab, window, cx);

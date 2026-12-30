@@ -51,4 +51,4 @@ flowchart LR
 
 Press `Ctrl+Shift+P` to open PDF export, then `Alt+T` to browse the templates. Choose **Use template**, then **Page preview**. PDF export requires Typst.
 
-For a single file you can read in a browser, choose **Export HTML** from the main menu.
+To share a single web page, press `Ctrl+Shift+E` to export HTML. Turn on **Embed local images** and choose **Preview in Browser** to check the layout.

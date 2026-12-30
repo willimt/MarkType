@@ -2,6 +2,8 @@
 //! continuation, so cancelling either drops all remaining work, including exit.
 
 use super::*;
+use crate::mv_core::document::Document;
+use crate::prose_engine::ProseEngine;
 use std::collections::VecDeque;
 
 const AUTO_SAVE_IDLE: Duration = Duration::from_millis(800);
@@ -9,55 +11,31 @@ const AUTO_SAVE_MAX_INTERVAL: Duration = Duration::from_secs(5);
 const AUTO_SAVE_HISTORY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A history restore belongs to the editor until the user explicitly saves it.
-/// Track the boundary in both directions so undo resumes auto-save and redo
-/// pauses it again. Retain no additional copies of potentially large drafts.
-pub(super) struct RestoreGuard {
-    before: (usize, String),
-    restored: (usize, String),
-    revision: u64,
-    paused: bool,
-}
+/// Both editors retain this marker in their undo records. Typing the same
+/// bytes as an earlier snapshot never crosses the restore boundary.
+pub(super) struct RestoreGuard(u64);
 
 impl RestoreGuard {
-    pub(super) fn new(before: &str, restored: &str, revision: u64) -> Self {
-        let stamp = |s: &str| (s.len(), crate::storage::sha256_hex(s.as_bytes()));
-        Self {
-            before: stamp(before),
-            restored: stamp(restored),
-            revision,
-            paused: true,
-        }
+    pub(super) fn after_restore(doc: &mut Document, prose: &mut ProseEngine) -> Self {
+        // The source revision increases on every edit, including undo/redo.
+        let marker = doc.revision();
+        doc.history_marker = marker;
+        prose.history_marker = marker;
+        Self(marker)
     }
 
-    pub(super) fn observe(&mut self, doc: &crate::mv_core::document::Document) {
-        if self.revision == doc.revision() {
-            return;
-        }
-        self.revision = doc.revision();
-        let target = if self.paused {
-            &self.before
-        } else {
-            &self.restored
-        };
-        if doc.source().len() == target.0
-            && crate::storage::sha256_hex(doc.source().as_bytes()) == target.1
-        {
-            self.paused = !self.paused;
-        }
-    }
-
-    pub(super) fn paused(&self) -> bool {
-        self.paused
+    fn paused(&self, doc: &Document) -> bool {
+        self.0 == doc.history_marker
     }
 }
 
 impl TabState {
-    pub(super) fn needs_manual_save(&self) -> bool {
+    pub(super) fn needs_manual_save(&self, cx: &App) -> bool {
         self.recovered
             || self
                 .restore_guard
                 .as_ref()
-                .is_some_and(RestoreGuard::paused)
+                .is_some_and(|guard| guard.paused(&self.writer.read(cx).editor.document))
     }
 }
 
@@ -165,7 +143,7 @@ impl Workbench {
             .filter_map(|(idx, tab)| {
                 (tab.path.is_some()
                     && !tab.conflict
-                    && !tab.needs_manual_save()
+                    && !tab.needs_manual_save(cx)
                     && tab.is_dirty(cx))
                 .then_some(idx)
             })
@@ -607,30 +585,74 @@ mod tests {
     }
 
     #[test]
-    fn restore_stays_manual_through_edits_and_redo_but_not_undo() {
-        use crate::mv_core::document::Document;
-        let mut doc = Document::new("当前未保存");
-        let mut guard = RestoreGuard::new(doc.source(), "历史版本一", doc.revision());
-        doc.replace(0..doc.source().len(), "历史版本一").unwrap();
-        guard.observe(&doc);
-        assert!(guard.paused());
-        doc.replace(0..3, "修").unwrap();
-        guard.observe(&doc);
-        assert!(guard.paused(), "same length as the previous document");
+    fn only_undoing_the_restore_resumes_auto_save_even_when_text_matches() {
+        let mut doc = Document::new("AB");
+        let mut prose = ProseEngine::from_markdown("AB");
+        doc.replace(0..2, "A").unwrap();
+        assert!(prose.replace_markdown("A"));
+        let guard = RestoreGuard::after_restore(&mut doc, &mut prose);
+        doc.replace(1..1, "B").unwrap();
+        assert_eq!(doc.source(), "AB");
+        assert!(guard.paused(&doc));
+        doc.replace(2..2, "C").unwrap();
+        assert!(guard.paused(&doc));
         assert!(doc.undo());
-        guard.observe(&doc);
-        assert!(guard.paused());
+        assert!(guard.paused(&doc), "ordinary undo back to the saved bytes");
         assert!(doc.undo());
-        guard.observe(&doc);
-        assert!(!guard.paused());
+        assert!(guard.paused(&doc));
+        assert!(doc.undo());
+        assert!(!guard.paused(&doc));
         assert!(doc.redo());
-        guard.observe(&doc);
-        assert!(guard.paused());
+        assert!(guard.paused(&doc));
         assert!(doc.undo());
-        guard.observe(&doc);
-        doc.replace(0..3, "新").unwrap();
-        guard.observe(&doc);
-        assert!(!guard.paused());
+        doc.replace(0..2, "A").unwrap();
+        assert!(!doc.can_redo());
+        assert!(
+            !guard.paused(&doc),
+            "new branch happens to match the restore"
+        );
+    }
+
+    #[test]
+    fn consecutive_restores_keep_the_first_boundary_in_both_editors() {
+        let mut doc = Document::new("当前未保存");
+        let mut prose = ProseEngine::from_markdown(doc.source());
+        doc.replace(0..doc.source().len(), "历史版本一").unwrap();
+        assert!(prose.replace_markdown(doc.source()));
+        let guard = RestoreGuard::after_restore(&mut doc, &mut prose);
+        doc.replace(0..doc.source().len(), "历史版本二").unwrap();
+        assert!(prose.replace_markdown(doc.source()));
+        for (redo, paused) in [(false, true), (false, false), (true, true), (true, true)] {
+            if redo {
+                assert!(doc.redo() && prose.redo());
+            } else {
+                assert!(doc.undo() && prose.undo());
+            }
+            assert_eq!(doc.history_marker, prose.history_marker);
+            assert_eq!(guard.paused(&doc), paused);
+        }
+    }
+
+    #[test]
+    fn a_new_restore_after_manual_save_uses_a_fresh_boundary() {
+        let mut doc = Document::new("");
+        let mut prose = ProseEngine::from_markdown("");
+        doc.replace(0..0, "A").unwrap();
+        assert!(prose.replace_markdown("A"));
+        let _previous = RestoreGuard::after_restore(&mut doc, &mut prose);
+        doc.replace(1..1, "B").unwrap();
+        doc.coalesce_typing();
+        assert!(doc.undo());
+        assert_eq!(doc.source(), "A", "typing cannot merge into the restore");
+        // Manual save retires the old guard. The next restore is independent.
+        doc.replace(0..1, "X").unwrap();
+        assert!(prose.replace_markdown("X"));
+        let guard = RestoreGuard::after_restore(&mut doc, &mut prose);
+        assert!(guard.paused(&doc));
+        assert!(doc.undo());
+        assert!(!guard.paused(&doc));
+        assert!(doc.redo());
+        assert!(guard.paused(&doc));
     }
 
     #[test]

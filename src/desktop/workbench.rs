@@ -1286,6 +1286,7 @@ impl Workbench {
                 "Ctrl+Shift+O" => prefs.effective_shortcut("open_folder"),
                 "Ctrl+Shift+F" => Some("ctrl-shift-f"),
                 "Ctrl+Shift+P" => prefs.effective_shortcut("export_typst"),
+                "Ctrl+Shift+E" => prefs.effective_shortcut("export_html"),
                 "Ctrl+Shift+M" => prefs.effective_shortcut("toggle_source"),
                 "Ctrl+P" => prefs.effective_shortcut("command_palette"),
                 "Ctrl+Alt+O" => prefs.effective_shortcut("switch_workspace"),
@@ -1657,11 +1658,6 @@ impl Workbench {
             window,
             move |this, _, ev: &Changed, window, cx| match ev {
                 Changed::Text => {
-                    if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id)
-                        && let Some(guard) = &mut tab.restore_guard
-                    {
-                        guard.observe(&tab.writer.read(cx).editor.document);
-                    }
                     this.writing.counts.changed(id);
                     let now = Instant::now();
                     this.dirty_since.get_or_insert(now);
@@ -2193,8 +2189,7 @@ impl Workbench {
                 .get(self.active_tab)
                 .is_some_and(|t| !t.is_dirty(cx))
         {
-            self.remember_closed_tab(self.active_tab, cx);
-            self.tabs.remove(self.active_tab);
+            self.remove_tab(self.active_tab, cx);
         }
         if self.tabs.len() >= MAX_OPEN_TABS {
             let msg = if self.prefs.language.is_english() {
@@ -2387,8 +2382,7 @@ impl Workbench {
         }
         self.pending_open = None;
         let was_active = idx == self.active_tab;
-        self.remember_closed_tab(idx, cx);
-        self.tabs.remove(idx);
+        self.remove_tab(idx, cx);
         if self.tabs.is_empty() {
             self.push_tab_with_content(
                 NewTabArgs {
@@ -2436,8 +2430,7 @@ impl Workbench {
                 skipped_dirty += 1;
                 continue;
             }
-            self.remember_closed_tab(i, cx);
-            self.tabs.remove(i);
+            self.remove_tab(i, cx);
         }
         if matches!(
             self.overlay,
@@ -5612,7 +5605,7 @@ impl Render for Workbench {
                 .child(controls);
             let panel_body: AnyElement = match self.knowledge.dock_tab {
                 knowledge::SidePanelTab::Outline => self
-                    .render_toc_tree(&toc_headings, active_heading, pal, false, cx)
+                    .render_toc_tree(&toc_headings, active_heading, pal, floating_panel, cx)
                     .into_any_element(),
                 knowledge::SidePanelTab::Links | knowledge::SidePanelTab::Search => {
                     self.render_dock_results(pal, cx)
@@ -6226,7 +6219,7 @@ impl Render for Workbench {
             Some((tr(lang, "status.conflict"), pal.danger))
         } else if retry_backup {
             Some((tr(lang, "status.backup_failed"), pal.danger))
-        } else if active_dirty && cur_tab.is_some_and(TabState::needs_manual_save) {
+        } else if active_dirty && cur_tab.is_some_and(|tab| tab.needs_manual_save(cx)) {
             Some((tr(lang, "status.manual_save"), pal.warning))
         } else if read_only {
             Some((tr(lang, "status.readonly"), pal.muted))
@@ -9133,6 +9126,9 @@ mod tests {
             prefs
                 .shortcuts
                 .insert("export_typst".into(), "ctrl-alt-e".into());
+            prefs
+                .shortcuts
+                .insert("export_html".into(), "ctrl-alt-u".into());
             prefs.shortcuts.insert("toggle_source".into(), "f11".into());
             prefs
                 .shortcuts
@@ -9146,6 +9142,7 @@ mod tests {
             let content = Workbench::welcome_content(&prefs);
             for binding in [
                 "ctrl-alt-e",
+                "ctrl-alt-u",
                 "f11",
                 "alt-t",
                 "ctrl-alt-n",
@@ -9155,6 +9152,8 @@ mod tests {
                 assert!(content.contains(&format!("`{}`", format_shortcut_display(binding))));
             }
             assert!(!content.contains(&format_shortcut_display("ctrl-shift-p")));
+            assert!(!content.contains(&format_shortcut_display("ctrl-shift-e")));
+            assert!(content.contains(&tr(language, "export.inline_images")));
             assert!(content.contains(&tr(language, "gallery.apply")));
             assert!(content.contains(&tr(language, "export.preview_open")));
         }

@@ -109,6 +109,7 @@ struct Change {
     inserted: String,
     before: Selection,
     after: Selection,
+    history_marker: u64,
 }
 
 /// Preedit is deliberately separate from source and undo history.
@@ -139,6 +140,9 @@ pub struct Document {
     net_words: i64,
     selection: Selection,
     revision: u64,
+    /// An opaque checkpoint, set by the caller after a whole-document edit.
+    /// It follows the undo branch even when different edits yield equal text.
+    pub(crate) history_marker: u64,
     undo: Vec<Change>,
     redo: Vec<Change>,
     composition: Option<Composition>,
@@ -154,6 +158,7 @@ impl Document {
             net_words: 0,
             selection: Selection::default(),
             revision: 0,
+            history_marker: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             composition: None,
@@ -208,6 +213,8 @@ impl Document {
         let previous = &self.undo[self.undo.len() - 2];
         if !last.removed.is_empty()
             || last.inserted.is_empty()
+            || last.history_marker != previous.history_marker
+            || self.history_marker != last.history_marker
             || previous.inserted.is_empty()
             || last.start != previous.start + previous.inserted.len()
             || last.before != previous.after
@@ -276,6 +283,7 @@ impl Document {
             inserted: text.to_owned(),
             before: self.selection,
             after,
+            history_marker: self.history_marker,
         };
         self.apply_change(range, text);
         self.selection = after;
@@ -395,7 +403,7 @@ impl Document {
         if self.cancel_composition() {
             return true;
         }
-        let Some(change) = self.undo.pop() else {
+        let Some(mut change) = self.undo.pop() else {
             return false;
         };
         self.anchors.clear();
@@ -404,6 +412,7 @@ impl Document {
             &change.removed,
         );
         self.selection = change.before;
+        std::mem::swap(&mut self.history_marker, &mut change.history_marker);
         self.revision += 1;
         self.redo.push(change);
         true
@@ -413,7 +422,7 @@ impl Document {
         if self.cancel_composition() {
             return true;
         }
-        let Some(change) = self.redo.pop() else {
+        let Some(mut change) = self.redo.pop() else {
             return false;
         };
         self.anchors.clear();
@@ -422,6 +431,7 @@ impl Document {
             &change.inserted,
         );
         self.selection = change.after;
+        std::mem::swap(&mut self.history_marker, &mut change.history_marker);
         self.revision += 1;
         self.undo.push(change);
         true

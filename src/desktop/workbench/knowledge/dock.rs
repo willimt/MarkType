@@ -567,7 +567,7 @@ impl Workbench {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_color(rgb(pal.muted))
+                                            .text_color(rgb(pal.quiet_text()))
                                             .child(format!("L{}", hit.line)),
                                     ),
                             )
@@ -750,6 +750,52 @@ mod tests {
         assert!(job.upgrade().is_none());
         assert!(dock.result.is_none() && dock.version.is_none());
         assert_eq!(dock.selected, 0);
+    }
+
+    #[test]
+    fn retiring_background_drafts_drops_stale_hits_but_keeps_the_query() {
+        let mut ws = Workspace {
+            root: None,
+            active: 1,
+            en: true,
+            open: (1..=4)
+                .map(|id| Opened {
+                    id,
+                    title: format!("Draft {id}"),
+                    path: None,
+                    sha: None,
+                    revision: 1,
+                    blocked: true,
+                    buffer: Some(if id == 1 { "active" } else { "background" }.into()),
+                })
+                .collect(),
+        };
+        let mut knowledge = Knowledge::default();
+        let page = Page::Search {
+            case: true,
+            regex: false,
+        };
+        knowledge.dock.set_query(page.clone(), "background".into());
+        for remaining in [3, 1] {
+            let result = search::run(&ws, page.clone(), "background", &|| false).unwrap();
+            assert_eq!(result.hits.len(), ws.open.len() - 1);
+            knowledge.dock.result = Some(Ok(result));
+            knowledge.dock.job = Some(Arc::new(()));
+            let job = Arc::downgrade(knowledge.dock.job.as_ref().unwrap());
+            ws.open.truncate(remaining);
+            knowledge.invalidate_dock();
+            assert!(job.upgrade().is_none());
+            assert!(knowledge.dock.result.is_none());
+            let (saved_page, query) = knowledge.dock.query(SidePanelTab::Search).unwrap();
+            assert!(saved_page == page);
+            assert_eq!(
+                search::run(&ws, saved_page, &query, &|| false)
+                    .unwrap()
+                    .hits
+                    .len(),
+                remaining - 1
+            );
+        }
     }
 
     #[test]

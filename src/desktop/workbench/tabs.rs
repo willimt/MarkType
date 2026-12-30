@@ -92,9 +92,12 @@ impl Workbench {
         self.tab_scroll.scroll_to_item(self.active_tab);
     }
 
-    pub(super) fn remember_closed_tab(&mut self, idx: usize, cx: &App) {
+    pub(super) fn remove_tab(&mut self, idx: usize, cx: &App) {
         self.observe_counts(false, cx);
-        let tab = &self.tabs[idx];
+        let tab = self.tabs.remove(idx);
+        // A search snapshot includes background drafts. Even if the active
+        // tab stays the same, discard both their snippets and any pending scan.
+        self.knowledge.invalidate_dock();
         self.tools.pinned.remove(&tab.id);
         if self
             .tools
@@ -105,7 +108,7 @@ impl Workbench {
             self.tools.reference = None;
         }
         // Never retain the discarded contents of a dirty document in this list.
-        if let Some(path) = tab.path.clone() {
+        if let Some(path) = tab.path {
             let v = tab.writer.read(cx);
             keep_closed(
                 &mut self.tools.closed,

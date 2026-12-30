@@ -69,6 +69,7 @@ struct ReplacementSource {
     after: Node,
     baseline: Baseline,
     crlf: bool,
+    history_marker: u64,
     bytes: usize,
 }
 
@@ -100,6 +101,8 @@ pub struct ProseEngine {
     /// The source the document was last read from, by top-level block.
     baseline: Baseline,
     replacements: Vec<ReplacementSource>,
+    /// The source editor's checkpoint for this whole-document baseline.
+    pub(crate) history_marker: u64,
     /// The source used CRLF line endings; written back with them.
     crlf: bool,
     /// The last source could not be read: the document is not its content.
@@ -157,6 +160,7 @@ impl ProseEngine {
             last_op_was_delete: false,
             baseline,
             replacements: Vec::new(),
+            history_marker: 0,
             crlf,
             load_error,
             pending_inline_md: None,
@@ -464,6 +468,7 @@ impl ProseEngine {
                     bytes: baseline_bytes(&old),
                     baseline: old,
                     crlf: old_crlf,
+                    history_marker: self.history_marker,
                 });
                 self.limit_replacements(depth);
             }
@@ -528,6 +533,7 @@ impl ProseEngine {
         }
         std::mem::swap(&mut self.baseline, &mut item.baseline);
         std::mem::swap(&mut self.crlf, &mut item.crlf);
+        std::mem::swap(&mut self.history_marker, &mut item.history_marker);
         self.cached_markdown = None;
         item.bytes = baseline_bytes(&item.baseline);
         self.limit_replacements(depth);

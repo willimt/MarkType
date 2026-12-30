@@ -148,7 +148,12 @@ impl Editor {
         if let Some(stage) = &self.staged {
             let marked = self.marked_range().unwrap();
             let original = stage.original.range();
-            if at <= marked.start {
+            // An IME can briefly clear the candidate before committing. Both
+            // ends then share one display offset but still bracket the entire
+            // original selection in the committed text.
+            if marked.is_empty() && at == marked.start && end {
+                original.end
+            } else if at <= marked.start {
                 at
             } else if at >= marked.end {
                 at - marked.len() + original.len()
@@ -596,24 +601,12 @@ impl Editor {
         };
         let mut staged_text = text.to_owned();
         let mut inserted_at = 0;
-        if let Some(stage) = &self.staged {
-            let marked = self.marked_range().unwrap();
+        if let Some(marked) = self.marked_range() {
             let start = range.start.min(marked.start);
             let end = range.end.max(marked.end);
-            let map = |at: usize, end_affinity: bool| {
-                if at <= marked.start {
-                    at
-                } else if at >= marked.end {
-                    at - marked.len() + stage.original.range().len()
-                } else if end_affinity {
-                    stage.original.range().end
-                } else {
-                    stage.original.range().start
-                }
-            };
             original = Selection {
-                anchor: map(start, false),
-                head: map(end, true),
+                anchor: self.committed_display_offset(start, false),
+                head: self.committed_display_offset(end, true),
             };
             staged_text = shown[start..end].to_owned();
             staged_text.replace_range(range.start - start..range.end - start, text);
@@ -649,6 +642,13 @@ impl Editor {
             self.mark(range, text, None)?;
             self.commit_composition(None)
         } else if let Some(range) = range {
+            if self.source_mode {
+                // Native replacement ranges are normalized. Reselecting one
+                // first would lose the original caret direction on undo.
+                let result = self.document.replace(range, text);
+                self.reproject();
+                return result;
+            }
             self.replace(
                 Selection {
                     anchor: range.start,
@@ -1600,6 +1600,36 @@ mod word_selection_tests {
     }
 
     #[test]
+    fn empty_preedit_preserves_the_entire_original_replacement_range() {
+        for explicit in [false, true] {
+            let mut editor = Editor::new("前😀字后");
+            editor.set_source_mode(true);
+            let selected = Selection {
+                anchor: 10,
+                head: 3,
+            };
+            editor.select(selected).unwrap();
+            editor.mark(None, "zhong", None).unwrap();
+            editor.mark(None, "", None).unwrap();
+            assert_eq!(editor.display_text(), "前后");
+            assert_eq!(editor.committed_display_offset(3, false), 3);
+            assert_eq!(editor.committed_display_offset(3, true), 10);
+            assert_eq!(editor.committed_display_offset(6, true), 13);
+            assert!(
+                editor
+                    .replace_native(explicit.then_some(3..3), "中")
+                    .unwrap()
+            );
+            assert_eq!(editor.document.source(), "前中后");
+            editor.undo();
+            assert_eq!(editor.document.source(), "前😀字后");
+            assert_eq!(editor.selection(), selected);
+            editor.redo();
+            assert_eq!(editor.document.source(), "前中后");
+        }
+    }
+
+    #[test]
     fn native_replacement_undo_keeps_the_caret_at_the_start_of_a_reversed_selection() {
         let mut editor = Editor::new("前😀字后");
         editor.set_source_mode(true);
@@ -1608,12 +1638,12 @@ mod word_selection_tests {
             head: 3,
         };
         editor.select(selected).unwrap();
-        for composing in [false, true] {
+        for (composing, range) in [(false, None), (false, Some(3..10)), (true, None)] {
             if composing {
                 editor.mark(None, "zhongwen", None).unwrap();
                 editor.mark(None, "中文很长的组字👩🏽‍💻", None).unwrap();
             }
-            assert!(editor.replace_native(None, "中🌊").unwrap());
+            assert!(editor.replace_native(range, "中🌊").unwrap());
             assert_eq!(editor.document.source(), "前中🌊后");
             assert_eq!(editor.selection(), Selection::caret(10));
             editor.undo();
