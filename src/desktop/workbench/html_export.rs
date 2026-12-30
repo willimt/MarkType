@@ -5,7 +5,7 @@ use crate::desktop::export_dialog::html::HtmlTheme;
 use crate::desktop::highlight::highlight_html;
 use crate::desktop::mermaid_preview::render_mermaid_svg;
 use crate::desktop::theme::Palette;
-use crate::export::html::{HtmlExportOptions, HtmlExportResult, export_html};
+use crate::export::html::{HtmlExportOptions, HtmlExportResult, HtmlFile, export_html};
 use crate::storage::write_atomic_file;
 use std::io::Write;
 use std::path::Path;
@@ -42,7 +42,7 @@ impl HtmlJob {
         }
     }
 
-    fn render(&self, source: &ExportDocument, directory: Option<&Path>) -> HtmlExportResult {
+    fn render(&self, source: &ExportDocument, output: Option<HtmlFile<'_>>) -> HtmlExportResult {
         let highlight = |lang: &str, code: &str| highlight_html(lang, code, self.palette.dark);
         let mermaid = |code: &str| render_mermaid_svg(code, self.palette).map(|(svg, _, _)| svg);
         // A merged manuscript lives in a temporary folder. Never generate
@@ -61,7 +61,7 @@ impl HtmlJob {
                 highlight_code: Some(&highlight),
                 render_mermaid: Some(&mermaid),
             },
-            if merged { None } else { directory },
+            if merged { None } else { output },
         )
     }
 
@@ -70,7 +70,13 @@ impl HtmlJob {
         source: &ExportDocument,
         dest: &Path,
     ) -> Result<(Vec<String>, usize), String> {
-        let report = self.render(source, dest.parent());
+        let report = self.render(
+            source,
+            Some(HtmlFile {
+                path: dest,
+                preview: false,
+            }),
+        );
         write_atomic_file(dest, report.html.as_bytes()).map_err(|e| e.to_string())?;
         let mut logs = report.warnings;
         let count = logs.len();
@@ -93,7 +99,13 @@ impl HtmlJob {
             .prefix("marktype-preview-")
             .suffix(".html")
             .tempfile()?;
-        let report = self.render(source, file.path().parent());
+        let report = self.render(
+            source,
+            Some(HtmlFile {
+                path: file.path(),
+                preview: true,
+            }),
+        );
         file.write_all(report.html.as_bytes())?;
         Ok((HtmlOutput::Browser(file.into_temp_path()), report.warnings))
     }
@@ -145,6 +157,45 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_document_can_be_previewed_from_the_system_temp_folder() {
+        let icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        let source = ExportDocument::Tab {
+            path: None,
+            base: Some(icons.clone()),
+            source: "![Logo](marktype.svg)".into(),
+        };
+        let mut state = ExportDialogState::default();
+        state.inline_html_images = false;
+        let job = HtmlJob::new(&state, THEME_FAMILIES[0].light, true);
+        let (HtmlOutput::Browser(preview), warnings) = job.preview_or_copy(&source, true).unwrap()
+        else {
+            panic!("expected browser preview");
+        };
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let html = std::fs::read_to_string(&preview).unwrap();
+        let path = html
+            .split_once(r#"<img src=""#)
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        if icons.canonicalize().unwrap().components().next()
+            == preview.canonicalize().unwrap().components().next()
+        {
+            assert!(path.ends_with("marktype.svg"));
+            assert!(!path.contains(':') && !path.starts_with('/'));
+        } else {
+            assert!(path.starts_with("data:image/svg+xml;base64,"));
+        }
+        assert!(
+            job.render(&source, None)
+                .html
+                .contains(r#"src="marktype.svg""#)
+        );
+    }
+
+    #[test]
     fn preview_and_clipboard_report_the_same_missing_images_as_save() {
         let job = HtmlJob::new(&ExportDialogState::default(), THEME_FAMILIES[0].light, true);
         let root = tempfile::tempdir().unwrap();
@@ -185,7 +236,13 @@ mod tests {
         state.inline_html_images = false;
         let job = HtmlJob::new(&state, palette, true);
         let output = tempfile::tempdir().unwrap();
-        let report = job.render(&merged, Some(output.path()));
+        let report = job.render(
+            &merged,
+            Some(HtmlFile {
+                path: &output.path().join("merged.html"),
+                preview: false,
+            }),
+        );
         assert_eq!(report.warnings.len(), 1);
         assert!(report.html.contains("data:image/svg+xml;base64,PHN2Zy8+"));
         assert!(report.html.contains("Image unavailable · Missing"));

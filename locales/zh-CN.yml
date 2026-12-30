@@ -206,7 +206,7 @@ export:
   inline_images: "嵌入本地图片"
   light_print: "使用浅色配色"
   inline_hint: "可嵌入文稿目录内单张不超过 8 MiB 的图片。外链图片仍需联网。"
-  linked_hint: "图片保留为链接。分享时请一并发送本地图片，并保持相对路径。"
+  linked_hint: "请保存到原稿所在磁盘以保留图片链接。跨盘预览时仅临时网页会嵌入图片。"
   merged_hint: "合并文稿会自动嵌入可用的本地图片，单张上限 8 MiB。外链图片仍需联网。"
   browser_warnings: "上次 HTML 预览有 %{count} 条提醒"
   copy_warnings: "已复制 HTML，有 %{count} 条提醒"

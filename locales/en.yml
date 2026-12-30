@@ -206,7 +206,7 @@ export:
   inline_images: "Embed local images"
   light_print: "Use light colors"
   inline_hint: "Images in the document folder can be embedded up to 8 MiB each. Remote images need internet access."
-  linked_hint: "Images stay linked. Send local images with the page and preserve their relative paths."
+  linked_hint: "Save on the same drive to keep image links. Previews on another drive temporarily embed local images."
   merged_hint: "Merged documents embed local images up to 8 MiB each. Remote images need internet access."
   browser_warnings: "HTML preview · Warnings (%{count})"
   copy_warnings: "HTML copied · Warnings (%{count})"

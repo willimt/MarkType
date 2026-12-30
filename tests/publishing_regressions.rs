@@ -82,6 +82,61 @@ fn html_preserves_reading_semantics_without_passing_through_unknown_attributes()
 }
 
 #[test]
+fn readme_disclosures_keep_markdown_and_nested_sections_inside_their_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let md = r#"<details ontoggle="BAD">
+<summary>文章与图片</summary>
+
+**观察** [第 2 节](#天气)
+
+<DETAILS open><summary>更多资料</summary>
+
+## 天气
+
+- 晴
+- 阴
+
+</DETAILS>
+
+外层最后一行。
+
+</details>
+
+正文继续。
+
+<details><summary>没有关闭的块</summary>
+
+正文仍然可见。"#;
+    let result = export_to_html_with_report(md, options(tmp.path()), &tmp.path().join("a.html"));
+    assert!(result.warnings.is_empty());
+    assert!(!result.html.contains("BAD"));
+    let fragment = result.html.split_once("<main ").unwrap().1;
+    let mut rest = fragment;
+    for expected in [
+        "<details>",
+        "<summary>文章与图片</summary>",
+        "<strong>观察</strong>",
+        "<details open>",
+        "<summary>更多资料</summary>",
+        r#"<h2 id="天气">"#,
+        "<li>晴</li>",
+        "</details>",
+        "<p>外层最后一行。</p>",
+        "</details>",
+        "<p>正文继续。</p>",
+        "<summary>没有关闭的块</summary>",
+        "</details>",
+        "<p>正文仍然可见。</p>",
+    ] {
+        rest = rest
+            .split_once(expected)
+            .unwrap_or_else(|| panic!("missing {expected} in {fragment}"))
+            .1;
+    }
+    assert_eq!(fragment.matches("</details>").count(), 3);
+}
+
+#[test]
 fn moving_an_offline_page_preserves_chinese_links_without_exposing_local_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let docs = tmp.path().join("河谷 记录");

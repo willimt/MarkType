@@ -550,6 +550,59 @@ impl Target<'_> {
     }
 }
 
+/// A blank line separates the summary from its Markdown body in a README.
+/// The HTML parser closes the first fragment immediately. Keep that safe
+/// default until a matching closing block appears in the same container.
+#[derive(Default)]
+pub(super) struct Disclosures {
+    depth: usize,
+    auto_closed: Vec<(usize, usize)>,
+}
+
+impl Disclosures {
+    pub(super) fn observe(&mut self, event: &Event<'_>) {
+        match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::Item | Tag::FootnoteDefinition(_)) => {
+                self.depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item | TagEnd::FootnoteDefinition) => {
+                // A footnote, in particular, will leave the main output buffer.
+                while self
+                    .auto_closed
+                    .last()
+                    .is_some_and(|&(level, _)| level == self.depth)
+                {
+                    self.auto_closed.pop();
+                }
+                self.depth -= 1;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn append(&mut self, raw: &str, safe: &str, body: &mut String) {
+        const CLOSE: &str = "</details>";
+        if raw.trim().eq_ignore_ascii_case(CLOSE)
+            && let Some(&(level, pos)) = self.auto_closed.last()
+            && level == self.depth
+        {
+            self.auto_closed.pop();
+            body.replace_range(pos..pos + CLOSE.len(), "");
+            body.push_str("</details>\n");
+            return;
+        }
+        if self.auto_closed.len() < MAX_DOM_DEPTH
+            && safe.trim_start().starts_with("<details")
+            && let Some(content) = safe.trim_end().strip_suffix(CLOSE)
+            && !raw.to_ascii_lowercase().contains("</details")
+        {
+            self.auto_closed
+                .push((self.depth, body.len() + content.len()));
+        }
+        body.push_str(safe);
+    }
+}
+
 /// Track supported inline tags separately from Markdown. Only emit closing
 /// delimiters for tags we actually opened, including nested color spans.
 #[derive(Default)]

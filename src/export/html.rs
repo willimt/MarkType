@@ -1,6 +1,6 @@
 //! Offline standalone HTML5 exporter with MathML, callouts, TOC, and optional asset inlining.
 
-use super::raw_html::{InlineTags, Target, coalesce_html};
+use super::raw_html::{Disclosures, InlineTags, Target, coalesce_html};
 use super::{ExportImage, ExportPalette, Footnotes, HighlightHook, MermaidHook, hex_color};
 use crate::mv_core::markdown::github_heading_slug;
 use pulldown_cmark::{
@@ -431,6 +431,7 @@ struct ImageResolver<'a> {
     output_dir: Option<PathBuf>,
     links: &'a RelativeLinks,
     inline: bool,
+    preview_fallback: bool,
     english: bool,
     warnings: Vec<String>,
 }
@@ -482,7 +483,8 @@ impl ImageResolver<'_> {
             }
             return Some(safe_url.to_owned());
         }
-        if !self.inline && self.output_dir.is_none() {
+        if !self.inline && self.output_dir.is_none() && self.links.prefix.is_some() {
+            // Copying HTML has no destination. Leave links relative to the note.
             return Some(safe_url.to_owned());
         }
         let Some(candidate) = super::resolve_confined_local_image(safe_url, self.base_dir) else {
@@ -502,7 +504,7 @@ impl ImageResolver<'_> {
             }
             return Some(self.links.rebase(safe_url.to_owned()));
         };
-        if self.inline {
+        if self.inline || self.preview_fallback {
             match embed_image(&candidate) {
                 Ok(mut uri) => {
                     // An SVG fragment can select a particular view of the file.
@@ -512,20 +514,25 @@ impl ImageResolver<'_> {
                     }
                     return Some(uri);
                 }
-                Err((en, zh)) => self.warn(safe_url, en, zh),
+                Err((en, zh)) => {
+                    self.warn(safe_url, en, zh);
+                    self.links.prefix.as_ref()?;
+                }
             }
         }
-        if let Some(dir) = &self.output_dir {
-            if let Some(mut url) = relative_url(dir, &candidate) {
-                if let Some(i) = safe_url.find(['?', '#']) {
-                    url.push_str(&safe_url[i..]);
-                }
-                return Some(url);
+        if let Some(dir) = &self.output_dir
+            && let Some(mut url) = relative_url(dir, &candidate)
+        {
+            if let Some(i) = safe_url.find(['?', '#']) {
+                url.push_str(&safe_url[i..]);
             }
+            return Some(url);
+        }
+        if self.links.prefix.is_none() || self.output_dir.is_some() {
             self.warn(
                 safe_url,
-                "cannot rebase the link to the output directory",
-                "无法按目标目录重算链接",
+                "save on the same drive or embed local images",
+                "请保存到文稿所在磁盘或启用嵌入本地图片",
             );
         }
         None
@@ -621,6 +628,12 @@ pub struct HtmlExportResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct HtmlFile<'a> {
+    pub path: &'a Path,
+    pub preview: bool,
+}
+
 /// Export for a known destination so that any images that cannot be embedded
 /// can still be referenced relative to the HTML file, not the original note.
 pub fn export_to_html_with_report(
@@ -628,14 +641,22 @@ pub fn export_to_html_with_report(
     opts: HtmlExportOptions<'_>,
     output_path: &Path,
 ) -> HtmlExportResult {
-    export_html(source, opts, output_path.parent())
+    export_html(
+        source,
+        opts,
+        Some(HtmlFile {
+            path: output_path,
+            preview: false,
+        }),
+    )
 }
 
 pub(crate) fn export_html(
     source: &str,
     opts: HtmlExportOptions<'_>,
-    output_dir: Option<&Path>,
+    output: Option<HtmlFile<'_>>,
 ) -> HtmlExportResult {
+    let output_dir = output.and_then(|file| file.path.parent());
     let directory = output_dir.and_then(|dir| {
         let dir = if dir.as_os_str().is_empty() {
             Path::new(".")
@@ -662,6 +683,9 @@ pub(crate) fn export_html(
         base_dir: opts.base_dir,
         output_dir: directory,
         inline: opts.inline_local_images,
+        // A Windows preview often resides on a different drive. Use an
+        // in-scope copy for display only. Never write an absolute file URL.
+        preview_fallback: output.is_some_and(|file| file.preview) && links.prefix.is_none(),
         english: opts.english,
         warnings: Vec::new(),
         links: &links,
@@ -696,6 +720,7 @@ pub(crate) fn export_html(
     let mut footnotes = Footnotes::default();
 
     let mut tags = InlineTags::default();
+    let mut disclosures = Disclosures::default();
     let mut html_block = 0;
     let mut mermaid = super::MermaidRenderer::new(source, opts.render_mermaid, opts.english);
     let parser = coalesce_html(Parser::new_ext(source, md_opts));
@@ -805,6 +830,7 @@ pub(crate) fn export_html(
             continue;
         }
 
+        disclosures.observe(&event);
         if let Event::End(end) = event
             && tags.end_of_run(end)
         {
@@ -983,7 +1009,7 @@ pub(crate) fn export_html(
                         format!("第 {html_block} 个 HTML 块含不支持的媒体或嵌套过深，请检查导出结果。")
                     });
                 }
-                body.push_str(&fragment);
+                disclosures.append(&html, &fragment, &mut body);
             }
             Event::InlineHtml(html) => {
                 if let Some(image) = ExportImage::from_html(&html) {
@@ -1371,6 +1397,45 @@ mod tests {
         assert!(html.contains(
             "<msubsup><mi>a</mi><mrow><mi>i</mi></mrow><mrow><mi>n</mi></mrow></msubsup>"
         ));
+    }
+
+    #[test]
+    fn only_temporary_previews_can_embed_when_link_rebasing_is_impossible() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("map.svg"), "<svg/>").unwrap();
+        // A missing output directory exercises the same unavailable relative
+        // path as a Windows temporary directory on another volume.
+        let dest = root.path().join("other-drive/note.html");
+        let render = |preview| {
+            export_html(
+                "![Map](map.svg)",
+                HtmlExportOptions {
+                    title: "Map",
+                    palette: ExportPalette::default(),
+                    light_print: false,
+                    english: true,
+                    base_dir: Some(root.path()),
+                    inline_local_images: false,
+                    show_toc: false,
+                    highlight_code: None,
+                    render_mermaid: None,
+                },
+                Some(HtmlFile {
+                    path: &dest,
+                    preview,
+                }),
+            )
+        };
+        let preview = render(true);
+        assert!(preview.warnings.is_empty());
+        assert!(preview.html.contains("data:image/svg+xml;base64,PHN2Zy8+"));
+        assert!(!preview.html.contains("file:///"));
+        let linked = render(false);
+        assert_eq!(linked.warnings.len(), 1);
+        assert!(linked.warnings[0].contains("same drive"));
+        assert!(linked.html.contains("Image unavailable · Map"));
+        assert!(!linked.html.contains(r#"src="map.svg""#));
+        assert!(!linked.html.contains("PHN2Zy8+"));
     }
 
     #[test]
