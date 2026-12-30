@@ -1,4 +1,5 @@
 //! The installer and portable application carry the same offline reading material.
+use marktype::export::html::{HtmlExportOptions, HtmlExportResult, export_to_html_with_report};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::collections::BTreeSet;
 use std::fs;
@@ -63,12 +64,16 @@ fn guides_can_be_followed_offline_in_both_packages() {
                 continue;
             };
             let url = dest_url.as_ref();
-            if url.contains("://") || url.starts_with("mailto:") || url.starts_with('#') {
+            if url.contains("://") || url.starts_with("mailto:") {
                 continue;
             }
             let (target, anchor) = url.split_once('#').unwrap_or((url, ""));
-            let mut resolved = path.parent().unwrap().to_owned();
-            for part in target.split('/') {
+            let mut resolved = if target.is_empty() {
+                path.to_owned()
+            } else {
+                path.parent().unwrap().to_owned()
+            };
+            for part in target.split('/').filter(|s| !s.is_empty()) {
                 match part {
                     "." => {}
                     ".." => assert!(resolved.pop(), "{guide} links outside the package"),
@@ -81,18 +86,48 @@ fn guides_can_be_followed_offline_in_both_packages() {
                 "{guide} links to missing {url}"
             );
             if !anchor.is_empty() {
-                let target =
-                    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(resolved))
-                        .unwrap();
+                // Actual heading IDs handle punctuation, mixed case, spaces
+                // and duplicate headings. A literal line comparison cannot.
+                let target = render_guide(&resolved, false);
                 assert!(
-                    target
-                        .lines()
-                        .any(|line| line.strip_prefix("## ") == Some(anchor)),
+                    target.html.contains(&format!(r#" id="{anchor}""#)),
                     "{guide} links to missing heading {url}"
                 );
             }
         }
     }
+}
+
+fn render_guide(relative: &Path, embed: bool) -> HtmlExportResult {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    export_to_html_with_report(
+        &fs::read_to_string(&path).unwrap(),
+        HtmlExportOptions {
+            title: "MarkType",
+            palette: Default::default(),
+            light_print: false,
+            english: false,
+            base_dir: path.parent(),
+            inline_local_images: embed,
+            show_toc: true,
+            highlight_code: None,
+            render_mermaid: None,
+        },
+        &path.with_extension("html"),
+    )
+}
+
+#[test]
+fn readme_exports_with_all_its_illustrations_embedded() {
+    let report = render_guide(Path::new("README.md"), true);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let images = report.html.matches("<img ").count();
+    assert!(images > 0);
+    assert_eq!(
+        images,
+        report.html.matches(r#"<img src="data:image/"#).count()
+    );
+    assert!(!report.html.contains("<script"));
 }
 
 #[test]
