@@ -28,7 +28,7 @@ impl Workbench {
                     let s = w.prose.selection();
                     self.find.scope = Some((w.prose.revision(), true, s.from()..s.to()));
                 } else {
-                    let r = w.editor.selection().range();
+                    let r = w.editor.document.selection().range();
                     self.find.scope = Some((w.editor.document.revision(), false, r));
                 }
             }
@@ -173,7 +173,7 @@ impl Workbench {
             let sel = writer.prose.selection();
             selected_or_next_match(matches, sel.from()..sel.to(), sel.head())
         } else {
-            let sel = writer.editor.selection();
+            let sel = writer.editor.document.selection();
             selected_or_next_match(matches, sel.range(), sel.head)
         };
         let active = self.find.active_match.map(|i| matches[i].clone());

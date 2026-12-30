@@ -35,6 +35,7 @@ impl AssetSource for Assets {
             "bg-color",
             "bold",
             "check",
+            "chevron-left",
             "chevron-right",
             "chevron",
             "chevrons-left",

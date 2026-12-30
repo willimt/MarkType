@@ -70,6 +70,7 @@ impl RenderOnce for UiInlineNotice {
                     .flex_1()
                     .min_w_0()
                     .text_size(px(ui_sz))
+                    .line_height(px(ui_sz * 1.5))
                     .text_color(Palette::hsla(pal.ink))
                     .child(self.message),
             )
@@ -81,14 +82,21 @@ pub(crate) struct UiToast {
     tone: FeedbackTone,
     message: SharedString,
     palette: Palette,
+    available_width: f32,
 }
 
 impl UiToast {
-    pub fn new(tone: FeedbackTone, message: impl Into<SharedString>, palette: Palette) -> Self {
+    pub fn new(
+        tone: FeedbackTone,
+        message: impl Into<SharedString>,
+        palette: Palette,
+        available_width: f32,
+    ) -> Self {
         Self {
             tone,
             message: message.into(),
             palette,
+            available_width,
         }
     }
 }
@@ -99,9 +107,10 @@ impl RenderOnce for UiToast {
         let (color, icon) = self.tone.colors(fp);
         let ui_sz = f32::from(cx.theme().font_size).clamp(12.5, 14.5);
         div()
+            .max_w(px(self.available_width.min(460.)))
             .px(px(14.0))
             .py(px(9.0))
-            .rounded(px(999.0))
+            .rounded(px(RADIUS_LG))
             .bg(Palette::hsla(fp.paper))
             .border_1()
             .border_color(self.palette.floating_border())
@@ -112,7 +121,9 @@ impl RenderOnce for UiToast {
             .child(ui_icon(icon, 15.5, color))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(ui_sz))
+                    .line_height(px(ui_sz * 1.5))
                     .text_color(Palette::hsla(fp.ink))
                     .child(self.message),
             )

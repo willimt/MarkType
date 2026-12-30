@@ -63,7 +63,7 @@ use crate::updater::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{IndentInline, InputEvent, InputState, OutdentInline};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Disableable, Sizable, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
@@ -87,7 +87,8 @@ const WELCOME_SAMPLE_EN: &str = include_str!("../../assets/welcome/en.md");
 const MAX_OPEN_TABS: usize = crate::session::MAX_RECOVERY_DOCS;
 const FOLDER_PAGE: usize = 250;
 const PANEL_DIVIDER_WIDTH: f32 = 6.0;
-const DOCKED_TOC_MIN_WIDTH: f32 = 1040.0;
+// A default-width panel leaves a standard 640px writing column and a divider.
+const DOCKED_TOC_MIN_WIDTH: f32 = 640.0 + DEFAULT_TOC_WIDTH + PANEL_DIVIDER_WIDTH;
 
 fn menu_origin(anchor: f32, viewport: f32, size: f32) -> f32 {
     let limit = (viewport - size - 8.0).max(8.0);
@@ -410,6 +411,7 @@ pub(crate) struct TabState {
     pub conflict: bool,
     pub recovered: bool,
     pub is_initial_welcome: bool,
+    restore_guard: Option<save::RestoreGuard>,
     last_auto_history_at: Option<Instant>,
     pub writer: Entity<Writer>,
     _sub: Subscription,
@@ -485,6 +487,7 @@ impl TabState {
         self.saved = SavedText::new(content);
         self.conflict = false;
         self.recovered = false;
+        self.restore_guard = None;
         self.is_initial_welcome = false;
     }
 
@@ -597,6 +600,7 @@ pub struct Workbench {
     sidebar_resize_hover: bool,
     toc_pinned: bool,
     toc_narrow_open: bool,
+    was_wide_canvas: bool,
     toc_hover: bool,
     toc_resizing: Option<TocResizeDrag>,
     toc_resize_hover: bool,
@@ -613,7 +617,10 @@ pub struct Workbench {
     recent_paths: Vec<PathBuf>,
     overlay: OverlayKind,
     wb_focus: FocusHandle,
+    modal_focus: FocusHandle,
+    modal_end: FocusHandle,
     modal_was_open: bool,
+    popup_was_open: bool,
     modal_was_palette: bool,
     modal_was_settings: bool,
     cached_custom_themes: Vec<(String, String, Palette)>,
@@ -623,12 +630,13 @@ pub struct Workbench {
     export_inputs_dirty: bool,
     last_theme: Option<(String, bool, u8, String, String)>,
     cmd_palette_selected: usize,
-    cmd_palette_scroll: ScrollHandle,
+    cmd_palette_scroll: gpui_kit::UniformListScrollHandle,
+    cmd_palette_count: Cell<usize>,
     ws_switcher_selected: usize,
     ws_switcher_scroll: ScrollHandle,
     zen_mode: bool,
     zen_exit_hover: bool,
-    toast: Option<(FeedbackTone, String, u64)>,
+    toast: Option<(FeedbackTone, String, std::mem::Discriminant<OverlayKind>)>,
     toast_seq: u64,
     find: FindState,
     export: ExportDialogState,
@@ -667,7 +675,7 @@ pub struct Workbench {
     sidebar_scroll: ScrollHandle,
     toc_scroll: ScrollHandle,
     tab_scroll: ScrollHandle,
-    tab_menu_scroll: ScrollHandle,
+    popup_menu: Rc<crate::desktop::ui::menu::MenuNavigation>,
     last_tab_bar_width: f32,
     settings_scroll: ScrollHandle,
     font_picker_scroll: ScrollHandle,
@@ -841,6 +849,7 @@ impl Workbench {
             sidebar_resize_hover: false,
             toc_pinned,
             toc_narrow_open: false,
+            was_wide_canvas: false,
             toc_hover: false,
             toc_resizing: None,
             toc_resize_hover: false,
@@ -857,7 +866,10 @@ impl Workbench {
             recent_paths: Vec::new(),
             overlay: OverlayKind::None,
             wb_focus,
+            modal_focus: cx.focus_handle(),
+            modal_end: cx.focus_handle(),
             modal_was_open: false,
+            popup_was_open: false,
             modal_was_palette: false,
             modal_was_settings: false,
             cached_custom_themes: Vec::new(),
@@ -867,7 +879,8 @@ impl Workbench {
             export_inputs_dirty: false,
             last_theme: Some(initial_theme_key),
             cmd_palette_selected: 0,
-            cmd_palette_scroll: ScrollHandle::new(),
+            cmd_palette_scroll: gpui_kit::UniformListScrollHandle::new(),
+            cmd_palette_count: Cell::new(0),
             ws_switcher_selected: 0,
             ws_switcher_scroll: ScrollHandle::new(),
             zen_mode: false,
@@ -910,7 +923,7 @@ impl Workbench {
             sidebar_scroll: ScrollHandle::new(),
             toc_scroll: ScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
-            tab_menu_scroll: ScrollHandle::new(),
+            popup_menu: Rc::default(),
             last_tab_bar_width: 0.0,
             settings_scroll: ScrollHandle::new(),
             font_picker_scroll: ScrollHandle::new(),
@@ -1036,9 +1049,9 @@ impl Workbench {
             wb.show_toast(FeedbackTone::Warning, msg, cx);
         } else if restored_dirty {
             let msg = if wb.prefs.language.is_english() {
-                "Restored previous session & unsaved drafts"
+                "Recovered drafts. Review and save them manually."
             } else {
-                "已恢复上次会话与未保存草稿"
+                "已找回未保存的草稿。请核对内容后手动保存。"
             };
             wb.show_toast(FeedbackTone::Info, msg, cx);
         } else if missing_clean_files > 0 {
@@ -1158,7 +1171,8 @@ impl Workbench {
             cx.subscribe(&self.cmd_palette_input, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.cmd_palette_selected = 0;
-                    this.cmd_palette_scroll.scroll_to_item(0);
+                    this.cmd_palette_scroll
+                        .scroll_to_item(0, gpui_kit::ScrollStrategy::Center);
                     cx.notify();
                 }
             }),
@@ -1183,8 +1197,7 @@ impl Workbench {
             }),
             cx.subscribe(&self.code_lang_input, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.code_lang_selected = 0;
-                    this.code_lang_scroll.scroll_to_item(0);
+                    this.reset_code_language_selection(cx);
                     cx.notify();
                 }
             }),
@@ -1192,6 +1205,7 @@ impl Workbench {
     }
 
     fn rebuild_localized_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.knowledge.reset_dock_inputs();
         let lang = self.prefs.language;
         let fq_val = self.find_query_input.read(cx).value().to_string();
         let fr_val = self.find_replace_input.read(cx).value().to_string();
@@ -1259,6 +1273,11 @@ impl Workbench {
                 out.push('`');
             }
             let binding = match part {
+                "Ctrl+N" => prefs.effective_shortcut("new_doc"),
+                "Ctrl+O" => prefs.effective_shortcut("open_doc"),
+                "Ctrl+S" => prefs.effective_shortcut("save_doc"),
+                "Ctrl+Shift+O" => prefs.effective_shortcut("open_folder"),
+                "Ctrl+Shift+F" => Some("ctrl-shift-f"),
                 "Ctrl+Shift+P" => prefs.effective_shortcut("export_typst"),
                 "Ctrl+Shift+M" => prefs.effective_shortcut("toggle_source"),
                 "Ctrl+P" => prefs.effective_shortcut("command_palette"),
@@ -1297,6 +1316,7 @@ impl Workbench {
     }
 
     fn on_active_tab_changed(&mut self, cx: &mut Context<Self>) {
+        self.knowledge.invalidate_dock();
         self.pending_open = None;
         self.toc_collapsed.clear();
         // Only the writer that owned the previous results can have highlights.
@@ -1401,6 +1421,13 @@ impl Workbench {
                 });
             }
         }
+    }
+
+    fn open_general_settings(&mut self) {
+        self.sync_export_templates();
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        self.open_font_picker = None;
+        self.overlay = OverlayKind::Settings(SettingsTab::General);
     }
 
     fn sync_export_templates(&mut self) {
@@ -1623,6 +1650,11 @@ impl Workbench {
             window,
             move |this, _, ev: &Changed, window, cx| match ev {
                 Changed::Text => {
+                    if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id)
+                        && let Some(guard) = &mut tab.restore_guard
+                    {
+                        guard.observe(&tab.writer.read(cx).editor.document);
+                    }
                     this.writing.counts.changed(id);
                     let now = Instant::now();
                     this.dirty_since.get_or_insert(now);
@@ -1665,7 +1697,13 @@ impl Workbench {
                     this.handle_paste_image_payload(payload.clone(), tab_writer_id, window, cx);
                 }
                 Changed::PasteImageFiles(paths) => {
-                    this.handle_paste_image_files(paths.clone(), tab_writer_id, window, cx);
+                    this.insert_image_files(
+                        image_drop::FileOrigin::Clipboard,
+                        paths.clone(),
+                        tab_writer_id,
+                        window,
+                        cx,
+                    );
                 }
                 Changed::PickImage => {
                     this.prompt_insert_image(tab_writer_id, window, cx);
@@ -1715,6 +1753,7 @@ impl Workbench {
             saved,
             conflict: false,
             recovered,
+            restore_guard: None,
             is_initial_welcome: false,
             last_auto_history_at: None,
             writer,
@@ -1909,7 +1948,13 @@ impl Workbench {
                 if !imgs.is_empty() {
                     let _ = cx.update(|window, cx| {
                         ent.update(cx, |wb, cx| {
-                            wb.handle_paste_image_files(imgs, writer_id, window, cx);
+                            wb.insert_image_files(
+                                image_drop::FileOrigin::Picker,
+                                imgs,
+                                writer_id,
+                                window,
+                                cx,
+                            );
                         });
                     });
                 }
@@ -2039,6 +2084,7 @@ impl Workbench {
 
     fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.sidebar_open = open;
+        self.tools.sidebar_priority = open && self.tools.reference.is_some();
         self.sidebar_resizing = None;
         self.sidebar_resize_hover = false;
         self.prefs.sidebar_open = open;
@@ -2284,6 +2330,7 @@ impl Workbench {
                     t.saved = SavedText::new(loaded.text);
                     t.conflict = false;
                     t.recovered = false;
+                    t.restore_guard = None;
                     t.is_initial_welcome = false;
                 }
                 if self.find.open && self.active_tab == idx {
@@ -2668,13 +2715,13 @@ impl Workbench {
     fn show_toast(&mut self, tone: FeedbackTone, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.toast_seq += 1;
         let seq = self.toast_seq;
-        self.toast = Some((tone, msg.into(), seq));
+        self.toast = Some((tone, msg.into(), std::mem::discriminant(&self.overlay)));
         let ent = cx.entity();
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             cx.update(|cx| {
                 ent.update(cx, |wb, cx| {
-                    if wb.toast.as_ref().is_some_and(|t| t.2 == seq) {
+                    if wb.toast_seq == seq {
                         wb.toast = None;
                         cx.notify();
                     }
@@ -4030,7 +4077,8 @@ impl Workbench {
     }
 
     fn tool_is_composing(&self, cx: &App) -> bool {
-        let modal = match self.overlay {
+        let modal = match &self.overlay {
+            OverlayKind::ImageProperties(form) => form.composing(cx),
             OverlayKind::ImageTools => self.image_tools.composing(cx),
             OverlayKind::Writing => self.writing.composing(cx),
             OverlayKind::CommandPalette => self.cmd_palette_input.read(cx).is_composing(),
@@ -4042,6 +4090,20 @@ impl Workbench {
         modal || self.knowledge.dock_composing(cx)
     }
 
+    // Textarea handles Tab as an indent action before the key-down handler.
+    // In these forms Tab moves focus. Explicit block indentation still works.
+    fn capture_form_tab(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.overlay,
+            OverlayKind::ImageProperties(_) | OverlayKind::Writing
+        ) {
+            if !self.tool_is_composing(cx) {
+                self.traverse_modal(reverse, window, cx);
+            }
+            cx.stop_propagation();
+        }
+    }
+
     fn capture_modal_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -4049,6 +4111,37 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.tool_is_composing(cx) {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        if Self::is_popup_menu(&self.overlay) {
+            let handled = if self.overlay == OverlayKind::Toolbox {
+                self.toolbox_key(key, window, cx)
+            } else {
+                self.popup_key(key, window, cx)
+            };
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key == "tab"
+            && Self::is_blocking_overlay(&self.overlay)
+            && self.recording_shortcut_id.is_none()
+            && !matches!(
+                self.overlay,
+                OverlayKind::CommandPalette
+                    | OverlayKind::WorkspaceSwitcher
+                    | OverlayKind::Knowledge
+                    | OverlayKind::CodeLanguage { .. }
+            )
+        {
+            self.traverse_modal(ev.keystroke.modifiers.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.overlay == OverlayKind::None && self.handle_dock_key(ev, window, cx) {
+            cx.stop_propagation();
             return;
         }
         if self.overlay == OverlayKind::Knowledge {
@@ -4191,39 +4284,31 @@ impl Workbench {
         }
 
         if matches!(self.overlay, OverlayKind::CommandPalette) {
-            let rows = self.build_command_palette_rows(cx);
-            let count = rows.len();
-            match ev.keystroke.key.as_str() {
+            let key = ev.keystroke.key.as_str();
+            match key {
                 "escape" => {
                     self.overlay = OverlayKind::None;
                     self.focus_tab(self.active_tab, window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
-                "up" if count > 0 => {
-                    self.cmd_palette_selected = if self.cmd_palette_selected == 0 {
-                        count - 1
-                    } else {
-                        self.cmd_palette_selected - 1
-                    };
-                    self.cmd_palette_scroll
-                        .scroll_to_item(self.cmd_palette_selected);
+                "up" | "down" | "pageup" | "pagedown" => {
+                    let count = self.cmd_palette_count.get();
+                    self.cmd_palette_selected =
+                        palette::move_selection(key, self.cmd_palette_selected, count);
+                    self.cmd_palette_scroll.scroll_to_item(
+                        self.cmd_palette_selected,
+                        gpui_kit::ScrollStrategy::Center,
+                    );
                     cx.stop_propagation();
                     cx.notify();
                 }
-                "down" if count > 0 => {
-                    self.cmd_palette_selected = (self.cmd_palette_selected + 1) % count;
-                    self.cmd_palette_scroll
-                        .scroll_to_item(self.cmd_palette_selected);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "enter" => {
-                    let idx = self.cmd_palette_selected.min(count.saturating_sub(1));
+                "enter" | "return" => {
+                    let rows = self.build_command_palette_rows(cx);
+                    let idx = self.cmd_palette_selected.min(rows.len().saturating_sub(1));
                     if let Some((_, _, cb)) = rows.into_iter().nth(idx) {
                         cx.stop_propagation();
-                        // Palette callbacks update the same Workbench entity. Dispatch
-                        // after the key listener releases its exclusive entity borrow.
+                        // Palette callbacks update this Workbench. Dispatch after releasing its borrow.
                         window.defer(cx, move |w, c| cb(w, c));
                     }
                 }
@@ -4282,7 +4367,10 @@ impl Workbench {
                 }
                 cx.stop_propagation();
                 cx.notify();
-            } else if !self.any_modal_input_focused(window, cx) {
+            } else if !self.any_modal_input_focused(window, cx)
+                && !(matches!(key, "space" | "enter" | "return")
+                    && self.modal_focus.contains_focused(window, cx))
+            {
                 cx.stop_propagation();
             }
         } else if ev.keystroke.key == "escape" {
@@ -4307,6 +4395,7 @@ impl Workbench {
                 true
             } else if self.toc_narrow_open {
                 self.toc_narrow_open = false;
+                self.focus_tab(self.active_tab, window, cx);
                 true
             } else {
                 false
@@ -4324,6 +4413,45 @@ impl Workbench {
             self.overlay = OverlayKind::None;
             cx.notify();
         }
+    }
+
+    // The dialog and an empty end marker delimit its tab order. Jump back
+    // inside at either edge, even when the first or last control is disabled.
+    fn traverse_modal(&self, reverse: bool, window: &mut Window, cx: &mut App) {
+        let edge = if reverse {
+            &self.modal_end
+        } else {
+            &self.modal_focus
+        };
+        if !self.modal_focus.contains_focused(window, cx) {
+            window.focus(edge, cx);
+        }
+        for _ in 0..2 {
+            if reverse {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            if self.modal_focus.contains_focused(window, cx) {
+                return;
+            }
+            window.focus(edge, cx);
+        }
+        window.focus(&self.modal_focus, cx);
+    }
+
+    fn popup_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        match key {
+            "up" | "down" => self.popup_menu.move_selection(key == "down"),
+            "enter" | "return" | "space" => {
+                if let Some(action) = self.popup_menu.action(false) {
+                    w.defer(cx, move |w, c| action(w, c));
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
     fn is_popup_menu(overlay: &OverlayKind) -> bool {
@@ -4437,13 +4565,9 @@ impl Workbench {
             &self.link_input,
             &self.code_lang_input,
         ];
-        if inputs
+        inputs
             .iter()
             .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
-        {
-            return true;
-        }
-        self.knowledge.dock_input_focused(window, cx)
     }
 }
 
@@ -4559,11 +4683,11 @@ impl Render for Workbench {
 
         let zen = self.zen_mode;
         let sheet_inset = !zen && !window.is_maximized();
-        let sidebar_shown = self.sidebar_open && !zen;
         let vp_size = window.viewport_size();
         let vp_w = f32::from(vp_size.width);
         let vp_h = f32::from(vp_size.height);
         let ui_sz = f32::from(self.prefs.ui_scale) + 0.5;
+        let sidebar_shown = self.sidebar_visible(vp_w);
         let sidebar_w = clamp_sidebar_width(self.prefs.sidebar_width, vp_w);
         let sidebar_inset = if sidebar_shown {
             sidebar_w + PANEL_DIVIDER_WIDTH
@@ -4580,26 +4704,41 @@ impl Render for Workbench {
         };
         let show_inline_tabs = true;
         let sheet_border_rgb = pal.sheet_border_rgb();
-        // Only reposition on a shrink, so an ordinary repaint never undoes manual scrolling.
-        if show_inline_tabs && bar_w < self.last_tab_bar_width {
+        let can_back = self.knowledge.can_navigate_back();
+        let can_forward = self.knowledge.can_navigate_forward();
+        let show_nav = bar_w >= 460. || self.tabs.len() < 2 || can_back || can_forward;
+        let tab_overflows = f32::from(self.tab_scroll.max_offset().x) > 1.0;
+        // Scroll buttons appear one frame after the strip first overflows.
+        // Reveal the active tab again when that happens, without undoing
+        // manual scrolling on ordinary repaints.
+        let strip_w =
+            bar_w - if show_nav { 49. } else { 0. } - if tab_overflows { 62. } else { 0. };
+        if strip_w < self.last_tab_bar_width {
             self.tab_scroll.scroll_to_item(self.active_tab);
         }
-        self.last_tab_bar_width = bar_w;
+        self.last_tab_bar_width = strip_w;
         let reference_w = self.reference_width(right_w);
-        let ref_divider = if reference_w > 0. {
-            PANEL_DIVIDER_WIDTH
-        } else {
-            0.
-        };
-        let canvas_w = right_w - reference_w - ref_divider;
-        let wide_canvas = canvas_w >= DOCKED_TOC_MIN_WIDTH;
+        let canvas_w = toc::canvas_width(right_w, reference_w);
+        let wide_canvas = !zen && canvas_w >= DOCKED_TOC_MIN_WIDTH;
         let has_headings = !toc_headings.is_empty();
-        let wide_toc_open = !zen
-            && wide_canvas
+        if !zen && wide_canvas && self.toc_narrow_open {
+            self.toc_pinned = true;
+            self.toc_narrow_open = false;
+        } else if !zen
+            && !wide_canvas
+            && self.was_wide_canvas
             && self.toc_pinned
-            && (has_headings || self.knowledge.dock_tab != knowledge::SidePanelTab::Outline);
-        let toc_open =
-            wide_toc_open || (!zen && has_headings && !wide_canvas && self.toc_narrow_open);
+            && self.knowledge.dock_tab != knowledge::SidePanelTab::Outline
+        {
+            self.toc_narrow_open = true;
+        }
+        self.was_wide_canvas = !zen && wide_canvas;
+        let wide_toc_open = !zen && wide_canvas && self.toc_pinned;
+        let floating_panel = !wide_canvas && self.toc_narrow_open;
+        let toc_open = wide_toc_open || floating_panel;
+        if !toc_open && self.knowledge.dock_input_focused(window, cx) {
+            self.focus_tab(self.active_tab, window, cx);
+        }
 
         let menu_open = self.overlay == OverlayKind::FileMenu;
         let open_tabs =
@@ -4645,7 +4784,11 @@ impl Render for Workbench {
                     .relative()
                     .h(px(34.0))
                     .min_w(px(116.0))
-                    .max_w(px(210.0))
+                    .max_w(px(if bar_w < 460. && tab_count > 1 {
+                        124.
+                    } else {
+                        210.
+                    }))
                     .flex_shrink_0()
                     .cursor_pointer()
                     .when(active, |d| {
@@ -4853,7 +4996,6 @@ impl Render for Workbench {
                 strip = strip.child(item);
             }
 
-            let tab_overflows = f32::from(self.tab_scroll.max_offset().x) > 1.0;
             let cur_tab_scroll_x = f32::from(self.tab_scroll.offset().x);
             let max_tab_scroll_x = f32::from(self.tab_scroll.max_offset().x).max(0.0);
             let can_scroll_left = tab_overflows && cur_tab_scroll_x < -1.0;
@@ -4878,7 +5020,7 @@ impl Render for Workbench {
                             .child(
                                 IconButton::new(
                                     "tab-scroll-left",
-                                    "previous",
+                                    "chevron-left",
                                     tr(lang, "tabs.scroll_left"),
                                     pal,
                                 )
@@ -4940,7 +5082,7 @@ impl Render for Workbench {
                             .child(
                                 IconButton::new(
                                     "tab-scroll-right",
-                                    "next",
+                                    "chevron-right",
                                     tr(lang, "tabs.scroll_right"),
                                     pal,
                                 )
@@ -4992,6 +5134,8 @@ impl Render for Workbench {
 
         // Right-pane 38px sheet header TitleBar: optional collapsed controls + `← →` + left-aligned tabs + `+` + drag region + `⌄` + `···` + window controls
         let mut bar_row = div()
+            // Reserve the window buttons even when the tab strip overflows.
+            .when(cfg!(target_os = "windows"), |d| d.max_w(px(bar_w)))
             .flex_1()
             .min_w_0()
             .h_full()
@@ -4999,7 +5143,7 @@ impl Render for Workbench {
             .flex()
             .items_center();
 
-        if !self.sidebar_open {
+        if !sidebar_shown {
             bar_row = bar_row.child(
                 div()
                     .occlude()
@@ -5055,17 +5199,15 @@ impl Render for Workbench {
             bar_row = bar_row.pl(px(10.0));
         }
 
-        let can_back = self.knowledge.can_navigate_back();
-        let can_forward = self.knowledge.can_navigate_forward();
         let back_tip = if english {
-            "Back (Alt+Left)"
+            "Back (Ctrl+Alt+Left)"
         } else {
-            "后退 (Alt+Left)"
+            "后退 (Ctrl+Alt+Left)"
         };
         let fwd_tip = if english {
-            "Forward (Alt+Right)"
+            "Forward (Ctrl+Alt+Right)"
         } else {
-            "前进 (Alt+Right)"
+            "前进 (Ctrl+Alt+Right)"
         };
         let nav_arrows = div()
             .occlude()
@@ -5116,7 +5258,9 @@ impl Render for Workbench {
                     }))
                     .child(icon("arrow-right").with_size(px(13.5))),
             );
-        bar_row = bar_row.child(nav_arrows);
+        if show_nav {
+            bar_row = bar_row.child(nav_arrows);
+        }
 
         let title_bar = TitleBar::new()
             .window_controls(cfg!(target_os = "linux"))
@@ -5156,7 +5300,7 @@ impl Render for Workbench {
                             wb.overlay = if wb.overlay == OverlayKind::TabListMenu {
                                 OverlayKind::None
                             } else {
-                                wb.tab_menu_scroll.scroll_to_item(wb.active_tab);
+                                wb.popup_menu.select(wb.active_tab);
                                 OverlayKind::TabListMenu
                             };
                             cx.notify();
@@ -5399,7 +5543,7 @@ impl Render for Workbench {
                             if wb.overlay == OverlayKind::Settings(SettingsTab::General) {
                                 wb.overlay = OverlayKind::None;
                             } else {
-                                wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                                wb.open_general_settings();
                             }
                             cx.notify();
                         });
@@ -5422,7 +5566,14 @@ impl Render for Workbench {
 
         let mut center_row = div().flex_1().min_h_0().w_full().flex();
         let toc_on_right = self.prefs.toc_position == TocPosition::Right;
-        let toc_w = clamp_toc_width(self.prefs.toc_width, canvas_w);
+        let toc_w = if floating_panel {
+            self.prefs
+                .toc_width
+                .clamp(284., 380.)
+                .min((canvas_w - 24.).max(240.))
+        } else {
+            clamp_toc_width(self.prefs.toc_width, canvas_w)
+        };
         let next_toc_pos = if toc_on_right {
             TocPosition::Left
         } else {
@@ -5441,10 +5592,8 @@ impl Render for Workbench {
                 "toc.move_right"
             },
         );
-        if wide_toc_open && self.knowledge.dock_tab == knowledge::SidePanelTab::Links {
-            self.ensure_dock_links_fresh(cx);
-        }
-        let mut toc_inline_panel = if wide_toc_open {
+        self.sync_dock_visibility(toc_open, window, cx);
+        let mut toc_inline_panel = if toc_open {
             let collapse_btn = IconButton::new(
                 "toc-collapse",
                 if toc_on_right {
@@ -5461,8 +5610,9 @@ impl Render for Workbench {
             )
             .compact()
             .quiet()
-            .on_click(cx.listener(move |wb, _, _, cx| {
+            .on_click(cx.listener(move |wb, _, w, cx| {
                 wb.toggle_toc(wide_canvas, cx);
+                wb.focus_tab(wb.active_tab, w, cx);
             }));
             let switch_btn = IconButton::new(
                 "toc-switch-side",
@@ -5484,7 +5634,7 @@ impl Render for Workbench {
                     div()
                         .id(id)
                         .h(px(24.0))
-                        .px(px(8.0))
+                        .px(px(if toc_w < 210. { 4. } else { 7. }))
                         .rounded(px(RADIUS_MD))
                         .flex()
                         .items_center()
@@ -5554,6 +5704,8 @@ impl Render for Workbench {
                 .px(px(10.0))
                 .pb(px(4.0))
                 .flex()
+                .flex_shrink_0()
+                .when(toc_w < if english { 255. } else { 218. }, |d| d.flex_col())
                 .items_center()
                 .justify_between()
                 .gap(px(4.0))
@@ -5563,15 +5715,16 @@ impl Render for Workbench {
                 knowledge::SidePanelTab::Outline => self
                     .render_toc_tree(&toc_headings, active_heading, pal, false, cx)
                     .into_any_element(),
-                knowledge::SidePanelTab::Links => self.render_dock_links(pal, cx),
-                knowledge::SidePanelTab::Search => self.render_dock_search(pal, cx),
+                knowledge::SidePanelTab::Links | knowledge::SidePanelTab::Search => {
+                    self.render_dock_results(pal, cx)
+                }
             };
             Some(
                 div()
                     .id("toc-inline")
                     .w(px(toc_w))
                     .flex_shrink_0()
-                    .h_full()
+                    .when(!floating_panel, |d| d.h_full())
                     .bg(rgb(pal.paper))
                     .flex()
                     .flex_col()
@@ -5636,7 +5789,8 @@ impl Render for Workbench {
         } else {
             None
         };
-        if !toc_on_right
+        if wide_toc_open
+            && !toc_on_right
             && let Some(toc_panel) = toc_inline_panel.take()
             && let Some(handle) = toc_resize_handle.take()
         {
@@ -5651,6 +5805,9 @@ impl Render for Workbench {
             .on_scroll(cx.listener(|wb, _, _, cx| {
                 wb.sync_reference_scroll(cx);
             }));
+        let has_selection = active_writer
+            .as_ref()
+            .is_some_and(|w| w.read(cx).has_selection());
         if let Some(writer) = active_writer {
             // Supply the new dock geometry before the child renders, including on the
             // very first frame after a toggle. A floating outline takes no space.
@@ -5666,8 +5823,15 @@ impl Render for Workbench {
             } else {
                 WriterViewport::new(vp_w, sidebar_inset + dock, 0.0)
             };
-            if writer.read(cx).viewport != viewport {
-                writer.update(cx, |view, _| view.viewport = viewport);
+            // A search result is a selection too. Do not cover it with editing tools.
+            let suppress_bubble =
+                self.find.open || floating_panel || self.knowledge.dock_input_focused(window, cx);
+            let view = writer.read(cx);
+            if view.viewport != viewport || view.suppress_bubble != suppress_bubble {
+                writer.update(cx, |view, _| {
+                    view.viewport = viewport;
+                    view.suppress_bubble = suppress_bubble;
+                });
             }
             let owner = writer.entity_id();
             editor_pane = editor_pane
@@ -5724,8 +5888,8 @@ impl Render for Workbench {
                     }),
             );
         }
-        if !zen && has_headings && !wide_toc_open {
-            if self.toc_narrow_open {
+        if floating_panel {
+            if let Some(panel) = toc_inline_panel.take() {
                 editor_pane = editor_pane.child(
                     div()
                         .id("toc-peek-backdrop")
@@ -5734,25 +5898,52 @@ impl Render for Workbench {
                         .inset_0()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|wb, _, _, cx| {
+                            cx.listener(|wb, _, w, cx| {
                                 wb.toc_narrow_open = false;
                                 wb.toc_hover = false;
+                                wb.focus_tab(wb.active_tab, w, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(|wb, _, _, cx| {
+                            cx.listener(|wb, _, w, cx| {
                                 wb.toc_narrow_open = false;
                                 wb.toc_hover = false;
+                                wb.focus_tab(wb.active_tab, w, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
+                        )
+                        .child(
+                            panel
+                                .occlude()
+                                .absolute()
+                                .top(px(10.))
+                                .bottom(px(10.))
+                                .when(toc_on_right, |d| d.right(px(10.)))
+                                .when(!toc_on_right, |d| d.left(px(10.)))
+                                .rounded(px(RADIUS_XL))
+                                .border_1()
+                                .border_color(pal.floating_border())
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation()
+                                }),
                         ),
                 );
             }
-            let show_card = self.toc_hover || self.toc_narrow_open;
+        } else if !zen
+            && has_headings
+            && !wide_toc_open
+            && !self.find.open
+            && !has_selection
+            && (canvas_w >= 760. || !self.prefs.show_status_bar)
+        {
+            let show_card = self.toc_hover;
             let fp = pal.floating();
             let card_max_h = (vp_h - 140.0).clamp(180.0, 480.0);
             let bar_samples: Vec<(u8, bool)> = {
@@ -5783,7 +5974,7 @@ impl Render for Workbench {
             );
             let mut mini_bars = div()
                 .id("toc-trigger")
-                .px(px(8.0))
+                .px(px(if canvas_w < 760. { 3. } else { 4. }))
                 .py(px(9.0))
                 .rounded(px(RADIUS_LG))
                 .cursor_pointer()
@@ -5816,7 +6007,7 @@ impl Render for Workbench {
                     1 => 18.0,
                     2 => 13.0,
                     _ => 9.0,
-                };
+                } * if canvas_w < 760. { 0.65 } else { 1. };
                 mini_bars = mini_bars.child(div().h(px(2.5)).w(px(bar_w)).rounded_full().bg(
                     if is_active {
                         Palette::hsla(pal.ink)
@@ -5831,7 +6022,10 @@ impl Render for Workbench {
                     .occlude()
                     .absolute()
                     .top(px(84.0))
-                    .when(toc_on_right, |d| d.right(px(14.0)).items_end())
+                    .when(toc_on_right, |d| {
+                        d.right(px(if canvas_w < 760. { 6. } else { 8. }))
+                            .items_end()
+                    })
                     .when(!toc_on_right, |d| d.left(px(14.0)).items_start())
                     .flex()
                     .flex_col()
@@ -5966,7 +6160,7 @@ impl Render for Workbench {
                                             Some((w.prose.revision(), true, s.from()..s.to()));
                                     }
                                 } else {
-                                    let r = w.editor.selection().range();
+                                    let r = w.editor.document.selection().range();
                                     if !r.is_empty() {
                                         wb.find.scope =
                                             Some((w.editor.document.revision(), false, r));
@@ -6073,6 +6267,12 @@ impl Render for Workbench {
         let source_active = active_mode == ViewMode::Source;
         let reading_active = active_mode == ViewMode::Reading;
         let ft_sz = ui_sz - 0.5;
+        // Reserve status space before adding optional writing controls. On
+        // smaller windows every mode remains available from the tools menu.
+        let compact_footer =
+            right_w < if english { 880. } else { 760. } || self.image_drops.has_pending();
+        let icon_footer = right_w < if english { 690. } else { 585. };
+        let floating_upload = zen || !self.prefs.show_status_bar || right_w < 860.;
         let neutral_active_bg = Palette::hsla_alpha(pal.ink, if pal.dark { 0.11 } else { 0.065 });
         let word_label = if self
             .pending_open
@@ -6092,7 +6292,19 @@ impl Render for Workbench {
                 tr(lang, "chrome.words_unit"),
                 tr_count(lang, "chrome.read_time_min", doc_stats.read_minutes)
             );
-            if sel_words > 0 {
+            if compact_footer {
+                let count = if sel_words > 0 {
+                    sel_words
+                } else {
+                    doc_stats.words
+                };
+                let unit = if sel_words > 0 {
+                    self.tool_text("已选", "selected").to_owned()
+                } else {
+                    tr(lang, "chrome.words_unit")
+                };
+                format!("{count} {unit}")
+            } else if sel_words > 0 {
                 format!(
                     "{} {} / {}",
                     sel_words,
@@ -6130,6 +6342,8 @@ impl Render for Workbench {
             Some((tr(lang, "status.conflict"), pal.danger))
         } else if retry_backup {
             Some((tr(lang, "status.backup_failed"), pal.danger))
+        } else if active_dirty && cur_tab.is_some_and(TabState::needs_manual_save) {
+            Some((tr(lang, "status.manual_save"), pal.warning))
         } else if read_only {
             Some((tr(lang, "status.readonly"), pal.muted))
         } else if active_dirty {
@@ -6147,43 +6361,33 @@ impl Render for Workbench {
             None
         };
 
-        let toc_clickable = has_headings || wide_canvas;
+        let panel_label = match self.knowledge.dock_tab {
+            knowledge::SidePanelTab::Outline => tr(lang, "toc.title"),
+            knowledge::SidePanelTab::Links => self.tool_text("链接", "Links").to_owned(),
+            knowledge::SidePanelTab::Search => self.tool_text("搜索", "Search").to_owned(),
+        };
         let mut footer_left = div().flex().items_center().gap(px(4.0)).child(
             Button::new("ft-toc-btn")
                 .ghost()
                 .h(px(24.0))
                 .px(px(9.0))
                 .rounded(px(6.0))
-                .when(toc_clickable, |b| b.cursor_pointer())
-                .when(!toc_clickable, |b| b.opacity(0.45))
+                .cursor_pointer()
                 .bg(if toc_open {
                     neutral_active_bg
                 } else {
                     transparent_black()
                 })
                 .text_color(Palette::hsla(if toc_open { pal.ink } else { pal.muted }))
-                .tooltip(if toc_clickable {
-                    format!(
-                        "{} ({})",
-                        tr(lang, "toc.title"),
-                        format_shortcut_display("ctrl-shift-l")
-                    )
-                } else {
-                    tr(lang, "toc.needs_heading")
-                })
-                .when(toc_clickable, |b| {
-                    b.on_click(cx.listener(move |wb, _, w, cx| {
-                        if !has_headings
-                            && wide_canvas
-                            && !wb.toc_pinned
-                            && wb.knowledge.dock_tab == knowledge::SidePanelTab::Outline
-                        {
-                            wb.set_side_panel_tab(knowledge::SidePanelTab::Links, w, cx);
-                        } else {
-                            wb.toggle_toc(wide_canvas, cx);
-                        }
-                    }))
-                })
+                .tooltip(format!(
+                    "{} ({})",
+                    panel_label,
+                    format_shortcut_display("ctrl-shift-l")
+                ))
+                .on_click(cx.listener(move |wb, _, w, cx| {
+                    wb.toggle_toc(wide_canvas, cx);
+                    wb.focus_tab(wb.active_tab, w, cx);
+                }))
                 .child(
                     div()
                         .flex()
@@ -6196,7 +6400,7 @@ impl Render for Workbench {
                             FontWeight::NORMAL
                         })
                         .child(icon("outline").with_size(px(14.0)))
-                        .child(tr(lang, "toc.title")),
+                        .when(!icon_footer, |d| d.child(panel_label)),
                 ),
         );
         if !read_only {
@@ -6242,86 +6446,87 @@ impl Render for Workbench {
                                 FontWeight::NORMAL
                             })
                             .child(icon("code").with_size(px(14.0)))
-                            .child(tr(lang, "chrome.source_short")),
+                            .when(!icon_footer, |d| d.child(tr(lang, "chrome.source_short"))),
                     ),
             );
         }
-        footer_left = footer_left
-            .child(
-                Button::new("ft-focus-chip")
-                    .ghost()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .bg(if para_focus {
-                        neutral_active_bg
-                    } else {
-                        transparent_black()
-                    })
-                    .text_color(Palette::hsla(if para_focus { pal.ink } else { pal.muted }))
-                    .tooltip(format!(
-                        "{} ({})",
-                        if english {
-                            "Focus Mode"
+        if !compact_footer {
+            footer_left = footer_left
+                .child(
+                    Button::new("ft-focus-chip")
+                        .ghost()
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(if para_focus {
+                            neutral_active_bg
                         } else {
-                            "段落聚焦"
-                        },
-                        self.format_shortcut_hint("toggle_paragraph_focus")
-                    ))
-                    .on_click(cx.listener(|wb, _, _, cx| {
-                        wb.toggle_paragraph_focus_pref(cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(ft_sz))
-                            .font_weight(if para_focus {
-                                FontWeight::MEDIUM
+                            transparent_black()
+                        })
+                        .text_color(Palette::hsla(if para_focus { pal.ink } else { pal.muted }))
+                        .tooltip(format!(
+                            "{} ({})",
+                            if english {
+                                "Focus Mode"
                             } else {
-                                FontWeight::NORMAL
-                            })
-                            .child(if english { "Focus" } else { "聚焦" }),
-                    ),
-            )
-            .child(
-                Button::new("ft-typewriter-chip")
-                    .ghost()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .bg(if typewriter {
-                        neutral_active_bg
-                    } else {
-                        transparent_black()
-                    })
-                    .text_color(Palette::hsla(if typewriter { pal.ink } else { pal.muted }))
-                    .tooltip(format!(
-                        "{} ({})",
-                        if english {
-                            "Typewriter Scrolling"
+                                "段落聚焦"
+                            },
+                            self.format_shortcut_hint("toggle_paragraph_focus")
+                        ))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.toggle_paragraph_focus_pref(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(ft_sz))
+                                .font_weight(if para_focus {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(if english { "Focus" } else { "聚焦" }),
+                        ),
+                )
+                .child(
+                    Button::new("ft-typewriter-chip")
+                        .ghost()
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(if typewriter {
+                            neutral_active_bg
                         } else {
-                            "打字机滚动"
-                        },
-                        self.format_shortcut_hint("toggle_typewriter")
-                    ))
-                    .on_click(cx.listener(|wb, _, _, cx| {
-                        wb.toggle_typewriter_pref(cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(ft_sz))
-                            .font_weight(if typewriter {
-                                FontWeight::MEDIUM
+                            transparent_black()
+                        })
+                        .text_color(Palette::hsla(if typewriter { pal.ink } else { pal.muted }))
+                        .tooltip(format!(
+                            "{} ({})",
+                            if english {
+                                "Typewriter Scrolling"
                             } else {
-                                FontWeight::NORMAL
-                            })
-                            .child(if english { "Typewriter" } else { "打字机" }),
-                    ),
-            );
-
+                                "打字机滚动"
+                            },
+                            self.format_shortcut_hint("toggle_typewriter")
+                        ))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.toggle_typewriter_pref(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(ft_sz))
+                                .font_weight(if typewriter {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(if english { "Typewriter" } else { "打字机" }),
+                        ),
+                );
+        }
         let mut footer_right = div().flex().items_center().gap(px(6.0));
         let update_pill: Option<(String, u32, IconName)> = match &self.update_state {
             UpdateState::Available(r) => Some((
@@ -6379,7 +6584,7 @@ impl Render for Workbench {
                             .text_size(px(ft_sz - 0.5))
                             .font_weight(FontWeight::MEDIUM)
                             .child(ui_icon(pill_icon, 12.0, pill_color))
-                            .child(pill_lbl),
+                            .when(!compact_footer, |d| d.child(pill_lbl)),
                     ),
             );
         }
@@ -6452,17 +6657,19 @@ impl Render for Workbench {
                         .child(
                             icon(if reading_active { "edit" } else { "read" }).with_size(px(13.5)),
                         )
-                        .child(tr(
-                            lang,
-                            if reading_active {
-                                "chrome.editing_short"
-                            } else {
-                                "chrome.reading_short"
-                            },
-                        )),
+                        .when(!icon_footer, |d| {
+                            d.child(tr(
+                                lang,
+                                if reading_active {
+                                    "chrome.editing_short"
+                                } else {
+                                    "chrome.reading_short"
+                                },
+                            ))
+                        }),
                 ),
         );
-        if self.prefs.daily_word_goal > 0 {
+        if self.prefs.daily_word_goal > 0 && !compact_footer {
             self.writing
                 .counts
                 .ensure_history_loaded(&self.app_data_dir, self.preview);
@@ -6515,7 +6722,9 @@ impl Render for Workbench {
                     .on_click(cx.listener(|wb, _, w, c| wb.run_tool(Tool::Stats, w, c)))
                     .child(div().text_size(px(ft_sz)).child(word_label)),
             );
-        if let Some((line, col)) = line_col {
+        if let Some((line, col)) = line_col
+            && !icon_footer
+        {
             footer_right = footer_right.child(
                 div()
                     .text_size(px(ft_sz))
@@ -6524,7 +6733,7 @@ impl Render for Workbench {
             );
         }
 
-        if let Some(upload) = self.image_upload_status(pal, cx) {
+        if !floating_upload && let Some(upload) = self.image_upload_status(pal, cx) {
             footer_left = footer_left.child(upload);
         }
         let status_bar = div()
@@ -6542,6 +6751,18 @@ impl Render for Workbench {
             .child(footer_left)
             .child(footer_right);
 
+        // GPUI resolves writer key bindings before a raw key-down listener.
+        // A popup must own focus or arrows and Enter can edit the document.
+        let popup = Self::is_popup_menu(&self.overlay);
+        if popup && !self.wb_focus.is_focused(window) {
+            window.focus(&self.wb_focus, cx);
+        } else if self.popup_was_open
+            && self.overlay == OverlayKind::None
+            && self.wb_focus.is_focused(window)
+        {
+            self.focus_tab(self.active_tab, window, cx);
+        }
+        self.popup_was_open = popup;
         let blocking_modal = Self::is_blocking_overlay(&self.overlay);
         let is_palette = matches!(
             self.overlay,
@@ -6561,13 +6782,16 @@ impl Render for Workbench {
                     v.set_input_blocked(blocking_modal, cx);
                 });
             }
-            if !blocking_modal && !self.find.open {
+            if !blocking_modal && !self.find.open && !self.knowledge.dock_input_focused(window, cx)
+            {
                 self.focus_tab(self.active_tab, window, cx);
             }
         }
         if matches!(self.overlay, OverlayKind::PendingImages { .. }) {
             // Esc must reach the confirmation even when a hidden form had focus.
-            window.focus(&self.wb_focus, cx);
+            if !self.modal_focus.contains_focused(window, cx) {
+                window.focus(&self.wb_focus, cx);
+            }
         } else if entered_non_palette_modal
             && !matches!(
                 self.overlay,
@@ -6659,6 +6883,12 @@ impl Render for Workbench {
                 "MarkType"
             })
             .capture_key_down(cx.listener(Self::capture_modal_key_down))
+            .capture_action(
+                cx.listener(|wb, _: &IndentInline, w, c| wb.capture_form_tab(false, w, c)),
+            )
+            .capture_action(
+                cx.listener(|wb, _: &OutdentInline, w, c| wb.capture_form_tab(true, w, c)),
+            )
             .capture_action(cx.listener(|wb, _: &crate::desktop::writer::Tab, w, c| {
                 if wb.overlay == OverlayKind::None && wb.expand_snippet(w, c) {
                     c.stop_propagation();
@@ -6765,8 +6995,12 @@ impl Render for Workbench {
                     wb.switch_to_tab(last, window, cx);
                 }
             }))
-            .on_action(cx.listener(|wb, _: &super::ToggleSidebar, _, cx| {
-                let next = !wb.sidebar_open;
+            .on_action(cx.listener(move |wb, _: &super::ToggleSidebar, _, cx| {
+                let next = if zen {
+                    !wb.sidebar_open
+                } else {
+                    !sidebar_shown
+                };
                 wb.set_sidebar_open(next, cx);
             }))
             .on_action(cx.listener(move |wb, _: &super::ToggleToc, _, cx| {
@@ -6813,7 +7047,8 @@ impl Render for Workbench {
             .on_action(cx.listener(|wb, _: &super::CommandPalette, window, cx| {
                 wb.overlay = OverlayKind::CommandPalette;
                 wb.cmd_palette_selected = 0;
-                wb.cmd_palette_scroll.scroll_to_item(0);
+                wb.cmd_palette_scroll
+                    .scroll_to_item(0, gpui_kit::ScrollStrategy::Center);
                 wb.cmd_palette_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 Self::focus_input(&wb.cmd_palette_input, window, cx);
@@ -6825,9 +7060,7 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|wb, _: &super::OpenSettings, window, cx| {
-                wb.sync_export_templates();
-                wb.open_font_picker = None;
-                wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                wb.open_general_settings();
                 window.focus(&wb.wb_focus, cx);
                 cx.notify();
             }))
@@ -6843,6 +7076,11 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|wb, _: &super::Dismiss, window, cx| {
                 if wb.knowledge.is_committing() || wb.tool_is_composing(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if wb.overlay == OverlayKind::Toolbox {
+                    wb.toolbox_key("escape", window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -6889,6 +7127,7 @@ impl Render for Workbench {
                     cx.notify();
                 } else if wb.toc_narrow_open {
                     wb.toc_narrow_open = false;
+                    wb.focus_tab(wb.active_tab, window, cx);
                     cx.notify();
                 } else if wb.zen_mode {
                     wb.toggle_zen_mode(cx);
@@ -7070,8 +7309,27 @@ impl Render for Workbench {
             );
         }
 
-        // Overlays & Modals
-        root = match self.overlay.clone() {
+        // Keep keyboard focus in a dialog's own tab group, separate from
+        // controls behind its backdrop. Popups have arrow navigation instead.
+        if !Self::is_popup_menu(&self.overlay) {
+            self.popup_menu.reset();
+        }
+        let (underlay, root) = if blocking_modal {
+            (
+                Some(root),
+                div()
+                    .id("modal-focus-group")
+                    .absolute()
+                    .inset_0()
+                    .track_focus(&self.modal_focus)
+                    .tab_group()
+                    .tab_index(0)
+                    .tab_stop(false),
+            )
+        } else {
+            (None, root)
+        };
+        let root = match self.overlay.clone() {
             OverlayKind::None => root,
             OverlayKind::EditorContextMenu(pos) => {
                 let ent = cx.entity();
@@ -7091,7 +7349,7 @@ impl Render for Workbench {
                 let height = 28.0 + rows as f32 * 40.0;
                 let left = menu_origin(pos.x.into(), vp_w, 230.0);
                 let top = menu_origin(pos.y.into(), vp_h, height);
-                let mut menu = UiMenu::new("editor-context-menu", pal).max_height(vp_h - top - 8.0);
+                let mut menu = UiMenu::new("editor-context-menu", pal, &self.popup_menu);
                 if has_sel && !read_only {
                     let ent_c = ent.clone();
                     menu = menu.item(
@@ -7207,7 +7465,11 @@ impl Render for Workbench {
                 }
                 root.child(
                     self.wrap_popup_menu(
-                        div().absolute().top(px(top)).left(px(left)).child(menu),
+                        div()
+                            .absolute()
+                            .top(px(top))
+                            .left(px(left))
+                            .child(menu.max_height(vp_h - top - 8.)),
                         cx,
                     ),
                 )
@@ -7242,8 +7504,8 @@ impl Render for Workbench {
                 };
                 let max_menu_h = (vp_h - 60.0).max(240.0);
                 let positioned = div().absolute().top(px(42.0)).left(px(8.0)).child(
-                    UiMenu::new("file-menu", pal)
-                        .width(248.0)
+                    UiMenu::new("file-menu", pal, &self.popup_menu)
+                        .width(304.)
                         .max_height(max_menu_h)
                         .item(
                             UiMenuRow::new("fm-new", tr(lang, "menu.new_doc"), pal)
@@ -7394,7 +7656,10 @@ impl Render for Workbench {
                                         ent.update(cx, |wb, cx| {
                                             wb.overlay = OverlayKind::CommandPalette;
                                             wb.cmd_palette_selected = 0;
-                                            wb.cmd_palette_scroll.scroll_to_item(0);
+                                            wb.cmd_palette_scroll.scroll_to_item(
+                                                0,
+                                                gpui_kit::ScrollStrategy::Center,
+                                            );
                                             wb.cmd_palette_input
                                                 .update(cx, |i, cx| i.set_value("", w, cx));
                                             Self::focus_input(&wb.cmd_palette_input, w, cx);
@@ -7465,10 +7730,7 @@ impl Render for Workbench {
                                     let ent = cx.entity();
                                     move |_, cx| {
                                         ent.update(cx, |wb, cx| {
-                                            wb.sync_export_templates();
-                                            wb.open_font_picker = None;
-                                            wb.overlay =
-                                                OverlayKind::Settings(SettingsTab::General);
+                                            wb.open_general_settings();
                                             cx.notify();
                                         });
                                     }
@@ -7492,9 +7754,8 @@ impl Render for Workbench {
                 root.child(self.wrap_popup_menu(positioned, cx))
             }
             OverlayKind::TabListMenu => {
-                let mut menu = UiMenu::new("tab-list-menu", pal)
+                let mut menu = UiMenu::new("tab-list-menu", pal, &self.popup_menu)
                     .width(260.0)
-                    .track_scroll(&self.tab_menu_scroll)
                     .max_height((vp_h - 56.0).max(80.0));
                 for summary in &open_tabs {
                     let tab_id = summary.id;
@@ -7538,12 +7799,19 @@ impl Render for Workbench {
             }
             OverlayKind::TabContextMenu { tab_id, anchor } => {
                 if let Some(menu) = self.tab_context_menu(tab_id, pal, cx) {
-                    let left = f32::from(anchor.x).clamp(12.0, (vp_w - 236.0).max(12.0));
+                    let left = f32::from(anchor.x)
+                        .clamp(12.0, (vp_w - menu.panel_width() - 12.).max(12.0));
                     let top = f32::from(anchor.y).clamp(38.0, (vp_h - 395.0).max(38.0));
-                    root.child(self.wrap_popup_menu(
-                        div().absolute().top(px(top)).left(px(left)).child(menu),
-                        cx,
-                    ))
+                    root.child(
+                        self.wrap_popup_menu(
+                            div()
+                                .absolute()
+                                .top(px(top))
+                                .left(px(left))
+                                .child(menu.max_height(vp_h - top - 8.)),
+                            cx,
+                        ),
+                    )
                 } else {
                     self.overlay = OverlayKind::None;
                     root
@@ -7561,11 +7829,16 @@ impl Render for Workbench {
                 } else {
                     220.0
                 };
-                let left = f32::from(anchor.x).clamp(12.0, (vp_w - 236.0).max(12.0));
+                let left =
+                    f32::from(anchor.x).clamp(12.0, (vp_w - menu.panel_width() - 12.).max(12.0));
                 let top = f32::from(anchor.y).clamp(38.0, (vp_h - est_h).max(38.0));
                 root.child(
                     self.wrap_popup_menu(
-                        div().absolute().top(px(top)).left(px(left)).child(menu),
+                        div()
+                            .absolute()
+                            .top(px(top))
+                            .left(px(left))
+                            .child(menu.max_height(vp_h - top - 8.)),
                         cx,
                     ),
                 )
@@ -7586,7 +7859,7 @@ impl Render for Workbench {
             OverlayKind::Writing => root.child(self.render_writing(pal, window, cx)),
             OverlayKind::Revisions => root.child(self.render_revisions(pal, window, cx)),
             OverlayKind::CommandPalette => {
-                root.child(self.render_command_palette_overlay(lang, pal, cx))
+                root.child(self.render_command_palette_overlay(lang, pal, vp_h, cx))
             }
             OverlayKind::WorkspaceSwitcher => {
                 root.child(self.render_workspace_switcher_overlay(lang, pal, cx))
@@ -8574,9 +8847,63 @@ impl Render for Workbench {
             OverlayKind::UpdateDialog => root.child(self.render_update_dialog(pal, vp_h, cx)),
         };
 
+        let mut root = if let Some(base) = underlay {
+            base.child(root.child(div().track_focus(&self.modal_end).tab_stop(false)))
+        } else {
+            root
+        };
+
+        // Use the larger side of an open floating panel for notifications.
+        // Keep the search results and "Open full panel" button accessible.
+        let (notice_right, notice_width) = if floating_panel && self.overlay == OverlayKind::None {
+            let panel_left = sidebar_inset
+                + if toc_on_right {
+                    canvas_w - toc_w - 10.
+                } else {
+                    10.
+                };
+            let right_space = vp_w - panel_left - toc_w;
+            if right_space >= panel_left {
+                (18., right_space - 36.)
+            } else {
+                (vp_w - panel_left + 18., panel_left - 36.)
+            }
+        } else {
+            (18., vp_w - 36.)
+        };
+        if floating_upload
+            && self.overlay == OverlayKind::None
+            && let Some(upload) = self.image_upload_status(pal, cx)
+        {
+            root = root.child(
+                div()
+                    .absolute()
+                    .right(px(notice_right))
+                    .max_w(px(notice_width))
+                    .bottom(px(if zen || !self.prefs.show_status_bar {
+                        12.
+                    } else {
+                        38.
+                    }))
+                    .rounded(px(RADIUS_LG))
+                    .border_1()
+                    .border_color(pal.floating_border())
+                    .bg(rgb(pal.floating().paper))
+                    .shadow_md()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(px(13.))
+                    .child(upload),
+            );
+        }
+
         let toast = self
             .toast
             .as_ref()
+            // A previous action's notification must not cover a new dialog's buttons.
+            .filter(|(_, _, scope)| {
+                self.overlay == OverlayKind::None || *scope == std::mem::discriminant(&self.overlay)
+            })
             .map(|(tone, msg, _)| (*tone, msg.clone()))
             .or_else(|| {
                 self.prefs_error.as_ref().map(|error| {
@@ -8592,9 +8919,13 @@ impl Render for Workbench {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(36.0))
-                    .right(px(18.0))
-                    .child(UiToast::new(tone, msg, pal)),
+                    .bottom(px(if floating_upload && self.image_drops.has_pending() {
+                        80.
+                    } else {
+                        36.
+                    }))
+                    .right(px(notice_right))
+                    .child(UiToast::new(tone, msg, pal, notice_width)),
             );
         }
 
@@ -8886,6 +9217,12 @@ mod tests {
                 ..Preferences::default()
             };
             let content = Workbench::welcome_content(&prefs);
+            assert!(content.starts_with("# "));
+            for key in ["Ctrl+N", "Ctrl+O", "Ctrl+P"] {
+                if !cfg!(target_os = "macos") {
+                    assert!(content.chars().take(280).collect::<String>().contains(key));
+                }
+            }
             assert!(content.contains(&format!("# {}\n", tr(language, "app.welcome"))));
             assert!(!content.contains('\r'));
             if !cfg!(target_os = "macos") {
@@ -8913,8 +9250,24 @@ mod tests {
                 .shortcuts
                 .insert("export_typst".into(), "ctrl-alt-e".into());
             prefs.shortcuts.insert("toggle_source".into(), "f11".into());
+            prefs
+                .shortcuts
+                .insert("new_doc".into(), "ctrl-alt-n".into());
+            prefs
+                .shortcuts
+                .insert("open_doc".into(), "ctrl-alt-y".into());
+            prefs
+                .shortcuts
+                .insert("command_palette".into(), "ctrl-alt-p".into());
             let content = Workbench::welcome_content(&prefs);
-            for binding in ["ctrl-alt-e", "f11", "alt-t"] {
+            for binding in [
+                "ctrl-alt-e",
+                "f11",
+                "alt-t",
+                "ctrl-alt-n",
+                "ctrl-alt-y",
+                "ctrl-alt-p",
+            ] {
                 assert!(content.contains(&format!("`{}`", format_shortcut_display(binding))));
             }
             assert!(!content.contains(&format_shortcut_display("ctrl-shift-p")));

@@ -1,7 +1,7 @@
 use std::{
     fmt,
     ops::Range,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
 };
 
 /// Most undoable changes a document retains.
@@ -120,6 +120,17 @@ pub struct Composition {
     pub selection: Selection,
 }
 
+/// A gap tracked through edits for a delayed insertion. Only the originating
+/// document can resolve it. Dropping the last handle releases the request.
+#[derive(Clone, Debug)]
+pub(crate) struct InsertionAnchor(Arc<()>);
+
+impl PartialEq for InsertionAnchor {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
     source: String,
@@ -131,6 +142,7 @@ pub struct Document {
     undo: Vec<Change>,
     redo: Vec<Change>,
     composition: Option<Composition>,
+    anchors: Vec<(Weak<()>, usize)>,
 }
 
 impl Document {
@@ -145,12 +157,31 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             composition: None,
+            anchors: Vec::new(),
         }
     }
 
     pub fn source(&self) -> &str {
         &self.source
     }
+
+    pub(crate) fn anchor(&mut self, at: usize) -> Option<InsertionAnchor> {
+        if self.composition.is_some() || !self.source.is_char_boundary(at) {
+            return None;
+        }
+        self.anchors.retain(|(key, _)| key.strong_count() != 0);
+        let anchor = InsertionAnchor(Arc::new(()));
+        self.anchors.push((Arc::downgrade(&anchor.0), at));
+        Some(anchor)
+    }
+
+    pub(crate) fn resolve_anchor(&self, anchor: &InsertionAnchor) -> Option<usize> {
+        let key = Arc::downgrade(&anchor.0);
+        self.anchors
+            .iter()
+            .find_map(|(k, at)| k.ptr_eq(&key).then_some(*at))
+    }
+
     pub fn selection(&self) -> Selection {
         self.selection
     }
@@ -281,6 +312,19 @@ impl Document {
     }
 
     fn apply_change(&mut self, range: Range<usize>, text: &str) {
+        // Leave the gap before new typing at the same position. A destructive
+        // edit touching either side makes its intended location ambiguous.
+        self.anchors.retain_mut(|(key, at)| {
+            if key.strong_count() == 0
+                || (!range.is_empty() && (range.start..=range.end).contains(at))
+            {
+                return false;
+            }
+            if range.end < *at {
+                *at = *at - range.len() + text.len();
+            }
+            true
+        });
         // Word boundaries can change on either side of an edit. Going one
         // character beyond any run of apostrophes/dashes captures both the
         // previous word state and the next word start, including CRLF splits.
@@ -354,6 +398,7 @@ impl Document {
         let Some(change) = self.undo.pop() else {
             return false;
         };
+        self.anchors.clear();
         self.apply_change(
             change.start..change.start + change.inserted.len(),
             &change.removed,
@@ -371,6 +416,7 @@ impl Document {
         let Some(change) = self.redo.pop() else {
             return false;
         };
+        self.anchors.clear();
         self.apply_change(
             change.start..change.start + change.removed.len(),
             &change.inserted,
@@ -573,6 +619,45 @@ pub fn format_cjk_latin_display_spacing(text: &str) -> String {
         prev = Some(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    #[test]
+    fn anchors_do_not_edit_text_and_only_follow_unambiguous_changes_in_the_owner() {
+        let mut doc = Document::new("正文");
+        assert!(doc.anchor(1).is_none());
+        let gap = doc.anchor(3).unwrap();
+        let other = Document::new("正文");
+        assert!(other.resolve_anchor(&gap).is_none());
+        assert!(!doc.can_undo());
+        assert_eq!(doc.snapshot().source.as_ref(), "正文");
+        doc.replace(0..0, "前").unwrap();
+        doc.replace(6..6, "中").unwrap();
+        doc.replace(12..12, "后").unwrap();
+        assert_eq!(doc.resolve_anchor(&gap), Some(6));
+        doc.replace(0..3, "").unwrap();
+        assert_eq!(doc.resolve_anchor(&gap), Some(3));
+        doc.replace(0..6, "新").unwrap();
+        assert!(doc.resolve_anchor(&gap).is_none());
+    }
+
+    #[test]
+    fn anchors_expire_on_undo_redo_or_request_drop() {
+        let mut doc = Document::new("abc");
+        doc.replace(3..3, "def").unwrap();
+        let first = doc.anchor(1).unwrap();
+        assert!(doc.undo());
+        assert!(doc.resolve_anchor(&first).is_none());
+        let second = doc.anchor(2).unwrap();
+        assert!(doc.redo());
+        assert!(doc.resolve_anchor(&second).is_none());
+        drop(doc.anchor(3));
+        doc.replace(0..0, "!").unwrap();
+        assert!(doc.anchors.is_empty());
+    }
 }
 
 #[cfg(test)]

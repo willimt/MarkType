@@ -81,6 +81,7 @@ fn merge_recent_files(
 
 impl Workbench {
     pub(super) fn refresh_folder(&mut self, cx: &mut Context<Self>) {
+        self.knowledge.invalidate_dock();
         let Some(root) = self.folder_root.clone() else {
             return;
         };
@@ -429,6 +430,7 @@ impl Workbench {
             self.persist_prefs();
         }
         self.folder_root = None;
+        self.knowledge.invalidate_dock();
         self.folder_scan = None;
         self.folder_entries.clear();
         self.sync_wiki_targets_to_tabs(cx);
@@ -739,8 +741,8 @@ impl Workbench {
         };
 
         if from_recent {
-            return UiMenu::new("sidebar-ctx-menu", pal)
-                .width(216.0)
+            return UiMenu::new("sidebar-ctx-menu", pal, &self.popup_menu)
+                .width(244.)
                 .item(
                     UiMenuRow::new("sc-open", if en { "Open" } else { "打开" }, pal)
                         .icon_spacer()
@@ -823,8 +825,8 @@ impl Workbench {
             } else {
                 "折叠文件夹"
             };
-            return UiMenu::new("sidebar-ctx-menu", pal)
-                .width(216.0)
+            return UiMenu::new("sidebar-ctx-menu", pal, &self.popup_menu)
+                .width(244.)
                 .item(
                     UiMenuRow::new(
                         "sc-new-here",
@@ -886,8 +888,8 @@ impl Workbench {
                 .as_deref()
                 .is_some_and(|root| path.starts_with(root));
 
-        let mut menu = UiMenu::new("sidebar-ctx-menu", pal)
-            .width(224.0)
+        let mut menu = UiMenu::new("sidebar-ctx-menu", pal, &self.popup_menu)
+            .width(244.)
             .item(
                 UiMenuRow::new(
                     "sc-pin",

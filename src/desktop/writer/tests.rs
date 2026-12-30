@@ -70,6 +70,24 @@ fn indexed_source_position_tracks_utf8_crlf_and_undo() {
 }
 
 #[::core::prelude::v1::test]
+fn source_status_uses_committed_offsets_until_ime_commit() {
+    let mut editor = Editor::new("首行\r\n😀河");
+    editor.set_source_mode(true);
+    let at = "首行\r\n".len();
+    editor.select(Selection::caret(at)).unwrap();
+    for preedit in ["he", "字", "zhongwen🐟超长候选"] {
+        editor.mark(None, preedit, None).unwrap();
+        assert_eq!(source_line_col(&editor), (2, 1));
+    }
+    assert!(editor.cancel_composition());
+    assert_eq!(source_line_col(&editor), (2, 1));
+    editor.mark(None, "he", None).unwrap();
+    editor.commit_composition(Some("河🌊")).unwrap();
+    assert_eq!(source_line_col(&editor), (2, 3));
+    assert_eq!(editor.document.source(), "首行\r\n河🌊😀河");
+}
+
+#[::core::prelude::v1::test]
 fn source_save_does_not_mark_outdated_preview_as_synced() {
     use crate::prose_engine::ProseEngine;
 
@@ -282,6 +300,18 @@ fn narrow_docks_limit_the_shift_and_reflow_full_width_content_immediately() {
     assert_eq!(right_pad, 36.);
     assert_eq!(compact.column_shift(cap), 0.);
     assert_eq!(effective_prose_column(column, compact.width), 684.);
+}
+
+#[::core::prelude::v1::test]
+fn minimum_window_keeps_space_for_block_actions_without_wide_page_margins() {
+    let pane = WriterViewport::new(760., 258., 0.);
+    for column in [640., COLUMN_FULL_SENTINEL] {
+        let (_, left, right) = resolve_column_layout(column, true, pane.width);
+        assert_eq!((left, right), (4., 24.));
+        assert_eq!(effective_prose_column(column, pane.width), 400.);
+        let (_, left, right) = resolve_column_layout(column, false, pane.width);
+        assert_eq!((left, right), (20., 20.));
+    }
 }
 
 #[::core::prelude::v1::test]

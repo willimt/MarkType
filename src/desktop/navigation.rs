@@ -642,7 +642,7 @@ pub(crate) fn render_sidebar(
             div()
                 .text_size(px((ui_font_size - 1.0).max(12.0)))
                 .font_weight(FontWeight::NORMAL)
-                .text_color(Palette::hsla_alpha(palette.muted, 0.85))
+                .text_color(Palette::hsla(palette.muted))
                 .truncate()
                 .child(folder_title),
         );
@@ -681,6 +681,16 @@ pub(crate) fn render_sidebar(
             visible_limit,
         );
         let ctx_key = context_target.map(workspace_path_key);
+        if !scanning && items.is_empty() {
+            folder_section = folder_section.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.muted))
+                    .child(tr(lang, "sidebar.empty_folder")),
+            );
+        }
         let more = items.len() > visible_limit;
         let clip_rows = items.len() > 64;
         for item in items.into_iter().take(visible_limit) {
@@ -729,29 +739,40 @@ pub(crate) fn render_sidebar(
     } else {
         let open_hint_cb = on_open_folder.clone();
         let switch_hint_cb = on_switch_workspace.clone();
-        let hint_color = mix_rgb(palette.ink, palette.muted, 0.55);
         folder_section = folder_section.child(
             div()
                 .id("sb-folder-hint")
-                .mx(px(4.0))
-                .mt(px(4.0))
-                .px(px(12.0))
-                .py(px(10.0))
+                .mx(px(2.0))
+                .mt(px(2.0))
+                .px(px(10.0))
+                .py(px(12.0))
                 .rounded(px(8.0))
-                .bg(Palette::hsla_alpha(
-                    palette.ink,
-                    if palette.dark { 0.04 } else { 0.025 },
-                ))
+                .bg(rgb(palette.paper))
                 .border_1()
-                .border_color(Palette::hsla_alpha(palette.edge(), 0.55))
+                .border_color(palette.hairline_border())
+                .flex()
+                .flex_col()
+                .gap(px(6.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(palette.hover)))
                 .on_click(move |_, w, cx| open_hint_cb(w, cx))
                 .child(
                     div()
-                        .text_size(px(ui_font_size - 0.5))
-                        .text_color(rgb(hint_color))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(ui_font_size))
+                        .text_color(rgb(palette.ink))
+                        .child(icon("folder").with_size(px(15.)))
                         .child(tr(lang, "sidebar.local_folder_hint")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(19.))
+                        .text_color(rgb(palette.muted))
+                        .child(tr(lang, "sidebar.folder_tip")),
                 ),
         );
         if recent_workspace_count > 0 {

@@ -543,7 +543,7 @@ impl Workbench {
                 label(en, "Document links", "文稿链接"),
                 panel.workspace.current().title
             ),
-            Page::Rename => label(en, "Rename and update links", "重命名并更新链接").to_owned(),
+            Page::Rename => label(en, "Rename and update links", "重命名并更新引用").to_owned(),
             Page::Ambiguous { target, .. } => label(
                 en,
                 format!("Disambiguate link · {target}"),
@@ -863,7 +863,11 @@ impl Workbench {
             dialog = dialog.footer_action(
                 UiButton::new(
                     "knowledge-dock",
-                    label(en, "Dock to sidebar", "停靠到侧栏"),
+                    if self.has_dock_space(window) {
+                        label(en, "Dock to sidebar", "停靠到侧栏")
+                    } else {
+                        label(en, "Float panel", "浮动面板")
+                    },
                     pal,
                 )
                 .tone(ButtonTone::Ghost)

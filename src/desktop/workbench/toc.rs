@@ -10,6 +10,14 @@ const VIRTUAL_TOC_THRESHOLD: usize = 64;
 const ROW_HEIGHT: f32 = 31.0;
 const ROW_GAP: f32 = 3.0;
 
+pub(super) fn canvas_width(available: f32, reference: f32) -> f32 {
+    if reference > 0. {
+        (available - reference - PANEL_DIVIDER_WIDTH).max(0.)
+    } else {
+        available
+    }
+}
+
 /// Keep the original heading indices for folding, active highlighting and jumps.
 /// An expanded outline needs no index map or copies of the heading strings.
 struct TocRows {
@@ -83,10 +91,21 @@ pub(crate) fn resolve_active_toc_heading(
 }
 
 impl Workbench {
+    pub(super) fn has_dock_space(&self, window: &Window) -> bool {
+        let width = f32::from(window.viewport_size().width);
+        let available = if self.sidebar_visible(width) {
+            width - clamp_sidebar_width(self.prefs.sidebar_width, width) - PANEL_DIVIDER_WIDTH
+        } else {
+            width
+        };
+        !self.zen_mode
+            && canvas_width(available, self.reference_width(available)) >= DOCKED_TOC_MIN_WIDTH
+    }
+
     pub(super) fn toggle_toc(&mut self, wide_canvas: bool, cx: &mut Context<Self>) {
+        self.toc_hover = false;
         if wide_canvas {
             self.toc_pinned = !self.toc_pinned;
-            self.toc_hover = false;
             self.toc_resizing = None;
             self.toc_resize_hover = false;
             self.prefs.toc_pinned = Some(self.toc_pinned);
@@ -297,6 +316,17 @@ impl Workbench {
         close_overlay: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        if headings.is_empty() {
+            return div()
+                .px(px(14.))
+                .py(px(18.))
+                .text_size(px(13.))
+                .text_color(rgb(surface.muted))
+                .child(self.tool_text(
+                    "输入 # 和空格，写下第一个标题。",
+                    "Type # and a space to start your first heading.",
+                ));
+        }
         let rows = TocRows::new(Rc::clone(headings), &self.toc_collapsed);
         let id = if close_overlay {
             "toc-peek-list"
@@ -354,6 +384,18 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_workspace_fits_the_panel_and_split_editor_reserves_its_divider() {
+        let available = 1220. - DEFAULT_SIDEBAR_WIDTH - PANEL_DIVIDER_WIDTH;
+        assert!(canvas_width(available, 0.) >= DOCKED_TOC_MIN_WIDTH);
+        assert!(canvas_width(760., 0.) < DOCKED_TOC_MIN_WIDTH);
+        assert!(canvas_width(available, 360.) < DOCKED_TOC_MIN_WIDTH);
+        assert_eq!(
+            canvas_width(DOCKED_TOC_MIN_WIDTH + 320., 320.),
+            DOCKED_TOC_MIN_WIDTH - PANEL_DIVIDER_WIDTH
+        );
+    }
 
     #[test]
     fn folded_outline_preserves_nested_folds_and_original_heading_indices() {

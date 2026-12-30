@@ -39,6 +39,12 @@ fn parse_width(input: &str) -> Result<Option<u32>, ()> {
 }
 
 impl ImageProperties {
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.src.read(cx).is_composing()
+            || self.caption.read(cx).is_composing()
+            || self.width.read(cx).is_composing()
+    }
+
     pub(super) fn input_focused(&self, window: &Window, cx: &App) -> bool {
         self.src.read(cx).focus_handle(cx).is_focused(window)
             || self.caption.read(cx).focus_handle(cx).is_focused(window)

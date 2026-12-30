@@ -120,100 +120,121 @@ pub(crate) fn render_find_bar(
                 .flex_wrap()
                 .items_center()
                 .gap(px(4.0))
-                .when(!read_only, |row| {
-                    row.child(
-                        UiButton::new("find-toggle-replace", tr(lang, "find.replace"), palette)
-                            .scale(ButtonScale::Sm)
-                            .tone(ButtonTone::Ghost)
-                            .tooltip(tr(lang, "find.toggle_replace_tip"))
-                            .icon(if state.show_replace {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .on_click(move |_, w, cx| on_toggle_replace(w, cx)),
-                    )
-                })
+                // Wrap whole groups so Previous, Next and Close stay together.
                 .child(
                     div()
-                        .min_w(px(140.0))
+                        .flex()
                         .flex_1()
-                        .child(UiTextField::new(query_input).small().search()),
+                        .min_w(px(258.))
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .child(UiTextField::new(query_input).small().search()),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(42.))
+                                .mx(px(4.))
+                                .text_size(px(13.0))
+                                .text_color(Palette::hsla(palette.muted))
+                                .child(count_text),
+                        )
+                        .child(
+                            UiButton::new("find-prev", "", palette)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .icon(IconName::ArrowUp)
+                                .tooltip(format!("{} (Shift+F3)", tr(lang, "find.prev")))
+                                .on_click(move |_, w, cx| on_prev(w, cx)),
+                        )
+                        .child(
+                            UiButton::new("find-next", "", palette)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .icon(IconName::ArrowDown)
+                                .tooltip(format!("{} (F3)", tr(lang, "find.next")))
+                                .on_click(move |_, w, cx| on_next(w, cx)),
+                        )
+                        .child(
+                            UiButton::new("find-close", "", palette)
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .icon(IconName::X)
+                                .tooltip(format!("{} (Esc)", tr(lang, "dialogs.close")))
+                                .on_click(move |_, w, cx| on_close(w, cx)),
+                        ),
                 )
                 .child(
                     div()
-                        .min_w(px(52.0))
-                        .text_size(px(13.0))
-                        .text_color(Palette::hsla(palette.muted))
-                        .child(count_text),
-                )
-                .child(
-                    UiButton::new("find-case", "Aa", palette)
-                        .scale(ButtonScale::Sm)
-                        .tone(if state.options.case_sensitive {
-                            ButtonTone::Primary
-                        } else {
-                            ButtonTone::Ghost
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(3.))
+                        .when(!read_only, |row| {
+                            row.child(
+                                UiButton::new(
+                                    "find-toggle-replace",
+                                    tr(lang, "find.replace"),
+                                    palette,
+                                )
+                                .scale(ButtonScale::Sm)
+                                .tone(ButtonTone::Ghost)
+                                .tooltip(tr(lang, "find.toggle_replace_tip"))
+                                .icon(if state.show_replace {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .on_click(move |_, w, cx| on_toggle_replace(w, cx)),
+                            )
                         })
-                        .tooltip(tr(lang, "find.case_sensitive"))
-                        .on_click(move |_, w, cx| on_toggle_case(w, cx)),
-                )
-                .child(
-                    UiButton::new("find-word", "W", palette)
-                        .scale(ButtonScale::Sm)
-                        .tone(if state.options.whole_word {
-                            ButtonTone::Primary
-                        } else {
-                            ButtonTone::Ghost
-                        })
-                        .tooltip(tr(lang, "find.whole_word"))
-                        .on_click(move |_, w, cx| on_toggle_word(w, cx)),
-                )
-                .child(
-                    UiButton::new("find-regex", ".*", palette)
-                        .scale(ButtonScale::Sm)
-                        .tone(if state.options.regex {
-                            ButtonTone::Primary
-                        } else {
-                            ButtonTone::Ghost
-                        })
-                        .tooltip(tr(lang, "find.regex"))
-                        .on_click(move |_, w, cx| on_toggle_regex(w, cx)),
-                )
-                .child(
-                    UiButton::new("find-scope", tr(lang, "find.selection_scope"), palette)
-                        .scale(ButtonScale::Sm)
-                        .tone(if state.scope.is_some() {
-                            ButtonTone::Primary
-                        } else {
-                            ButtonTone::Ghost
-                        })
-                        .tooltip(tr(lang, "find.selection_scope"))
-                        .on_click(move |_, w, cx| on_toggle_scope(w, cx)),
-                )
-                .child(
-                    UiButton::new("find-prev", "", palette)
-                        .scale(ButtonScale::Sm)
-                        .tone(ButtonTone::Ghost)
-                        .icon(IconName::ArrowUp)
-                        .tooltip(format!("{} (Shift+F3)", tr(lang, "find.prev")))
-                        .on_click(move |_, w, cx| on_prev(w, cx)),
-                )
-                .child(
-                    UiButton::new("find-next", "", palette)
-                        .scale(ButtonScale::Sm)
-                        .tone(ButtonTone::Ghost)
-                        .icon(IconName::ArrowDown)
-                        .tooltip(format!("{} (F3)", tr(lang, "find.next")))
-                        .on_click(move |_, w, cx| on_next(w, cx)),
-                )
-                .child(
-                    UiButton::new("find-close", "", palette)
-                        .scale(ButtonScale::Sm)
-                        .tone(ButtonTone::Ghost)
-                        .icon(IconName::X)
-                        .tooltip(format!("{} (Esc)", tr(lang, "dialogs.close")))
-                        .on_click(move |_, w, cx| on_close(w, cx)),
+                        .child(
+                            UiButton::new("find-case", "Aa", palette)
+                                .scale(ButtonScale::Sm)
+                                .tone(if state.options.case_sensitive {
+                                    ButtonTone::Primary
+                                } else {
+                                    ButtonTone::Ghost
+                                })
+                                .tooltip(tr(lang, "find.case_sensitive"))
+                                .on_click(move |_, w, cx| on_toggle_case(w, cx)),
+                        )
+                        .child(
+                            UiButton::new("find-word", "W", palette)
+                                .scale(ButtonScale::Sm)
+                                .tone(if state.options.whole_word {
+                                    ButtonTone::Primary
+                                } else {
+                                    ButtonTone::Ghost
+                                })
+                                .tooltip(tr(lang, "find.whole_word"))
+                                .on_click(move |_, w, cx| on_toggle_word(w, cx)),
+                        )
+                        .child(
+                            UiButton::new("find-regex", ".*", palette)
+                                .scale(ButtonScale::Sm)
+                                .tone(if state.options.regex {
+                                    ButtonTone::Primary
+                                } else {
+                                    ButtonTone::Ghost
+                                })
+                                .tooltip(tr(lang, "find.regex"))
+                                .on_click(move |_, w, cx| on_toggle_regex(w, cx)),
+                        )
+                        .child(
+                            UiButton::new("find-scope", tr(lang, "find.selection_scope"), palette)
+                                .scale(ButtonScale::Sm)
+                                .tone(if state.scope.is_some() {
+                                    ButtonTone::Primary
+                                } else {
+                                    ButtonTone::Ghost
+                                })
+                                .tooltip(tr(lang, "find.selection_scope"))
+                                .on_click(move |_, w, cx| on_toggle_scope(w, cx)),
+                        ),
                 ),
         )
         .when(state.show_replace && read_only, |d| {

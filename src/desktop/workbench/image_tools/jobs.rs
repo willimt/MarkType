@@ -519,7 +519,7 @@ impl Workbench {
         if !panel.target.unchanged(self, cx, task.mutates()) {
             return Err(tr_image(
                 en,
-                "请在可编辑的原文稿里重新打开图片工具。",
+                "请在可编辑的原文稿里重新打开图片管理。",
                 "Reopen image tools in the original editable document.",
             )
             .into());

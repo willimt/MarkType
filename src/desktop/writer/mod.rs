@@ -16,6 +16,7 @@ mod tests;
 
 pub use actions::*;
 pub use blocks_catalog::*;
+pub(super) use dropped_images::UploadAnchor;
 pub(super) use image_resize::{ImageCorner, ImageResize};
 
 use crate::desktop::theme::Palette;
@@ -53,6 +54,9 @@ impl WriterViewport {
     }
 }
 
+// Insert + drag + fold controls, the two 1px gaps and 10px of space before text.
+pub(super) const PROSE_GUTTER_WIDTH: f32 = 21. + 21. + 20. + 2. + 10.;
+
 /// Compute `(max_box_w, pad_left, pad_right)` for the writing canvas given the
 /// configured column tier, canvas mode, and available scroll viewport width.
 ///
@@ -67,38 +71,38 @@ pub(crate) fn resolve_column_layout(
     avail_w: f32,
 ) -> (Option<f32>, f32, f32) {
     let is_full = column >= COLUMN_FULL_SENTINEL - 0.5;
-    if is_prose_canvas {
-        const LEFT_PAD: f32 = 12.0;
-        const GUTTER_W: f32 = 74.0;
-        const MIN_RIGHT_PAD: f32 = 36.0;
-        const SYMMETRIC_RIGHT_PAD: f32 = LEFT_PAD + GUTTER_W; // 86.0
-        if is_full {
-            (None, LEFT_PAD, MIN_RIGHT_PAD)
-        } else {
-            let right_pad = if avail_w > 1.0 && avail_w < column + SYMMETRIC_RIGHT_PAD * 2.0 {
-                // Trim excess right padding before pinching the text column on compact screens.
-                (avail_w - column - SYMMETRIC_RIGHT_PAD).clamp(MIN_RIGHT_PAD, SYMMETRIC_RIGHT_PAD)
-            } else {
-                SYMMETRIC_RIGHT_PAD
-            };
-            (
-                Some(column + SYMMETRIC_RIGHT_PAD + right_pad),
-                LEFT_PAD,
-                right_pad,
-            )
-        }
-    } else if is_full {
-        (None, 36.0, 36.0)
+    // On narrow panes, give space back to the document while keeping all
+    // three block actions clickable. Vary continuously as the divider moves.
+    let compact = if avail_w > 1. {
+        ((760. - avail_w) / 240.).clamp(0., 1.)
     } else {
-        (Some(column + 96.0), 48.0, 48.0)
+        0.
+    };
+    if is_prose_canvas {
+        let left = 12. - 8. * compact;
+        let min_right = 36. - 12. * compact;
+        let text_start = left + PROSE_GUTTER_WIDTH;
+        if is_full {
+            (None, left, min_right)
+        } else {
+            let right = if avail_w > 1. {
+                (avail_w - column - text_start).clamp(min_right, text_start)
+            } else {
+                text_start
+            };
+            (Some(column + text_start + right), left, right)
+        }
+    } else {
+        let normal_pad = if is_full { 36. } else { 48. };
+        let pad = normal_pad - (normal_pad - 20.) * compact;
+        ((!is_full).then_some(column + pad * 2.), pad, pad)
     }
 }
 
 /// Effective inner prose text width (in DIP) available for images and height estimates.
 pub(crate) fn effective_prose_column(column: f32, avail_w: f32) -> f32 {
     let (max_box_w, pad_left, pad_right) = resolve_column_layout(column, true, avail_w);
-    const GUTTER_W: f32 = 74.0;
-    let overhead = pad_left + GUTTER_W + pad_right;
+    let overhead = pad_left + PROSE_GUTTER_WIDTH + pad_right;
     if avail_w > 1.0 {
         let box_w = max_box_w.map_or(avail_w, |cap| cap.min(avail_w));
         (box_w - overhead).max(180.0)
@@ -267,7 +271,7 @@ impl PreparedDocument {
 
 fn source_line_col(editor: &Editor) -> (usize, usize) {
     let source = editor.document.source();
-    let head = crate::document::clamp_to_char_boundary(source, editor.selection().head);
+    let head = editor.document.selection().head;
     let head = crate::mv_core::editing::line_content_end(source, head);
     let starts = editor.document.line_starts();
     let line = starts.partition_point(|&start| start <= head);
@@ -304,6 +308,7 @@ pub struct Writer {
     pub prose: crate::prose_engine::ProseEngine,
     synced_prose_revision: u64,
     synced_doc_revision: u64,
+    pub(super) edit_epoch: u64,
     pub palette: Palette,
     pub prose_size: f32,
     pub line_height_ratio: f32,
@@ -591,6 +596,7 @@ impl Writer {
             prose,
             synced_prose_revision,
             synced_doc_revision: 0,
+            edit_epoch: 0,
             palette,
             prose_size: 16.,
             line_height_ratio: 1.68,
@@ -1104,6 +1110,9 @@ impl Writer {
     }
     fn change_mode(&mut self, source: bool, read_only: bool) {
         let was_source = self.editor.source_mode();
+        if was_source != source || read_only != self.read_only {
+            self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        }
         if !was_source && source {
             self.prose.cancel_preedit();
             if !self.folds.is_empty() {
@@ -1278,6 +1287,7 @@ impl Writer {
     }
 
     fn replace_buffer(&mut self, new_source: &str) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.prose.cancel_preedit();
         self.editor.cancel_composition();
         // A source edit may have happened since the last visual transaction.
@@ -1305,8 +1315,10 @@ impl Writer {
         if self.uses_prose_canvas() {
             self.prose.selected_text()
         } else {
-            let sel = self.editor.selection().range();
-            self.editor.document.source()[sel].to_owned()
+            self.editor
+                .selected_source_text()
+                .unwrap_or_default()
+                .to_owned()
         }
     }
 
@@ -1406,7 +1418,7 @@ impl Writer {
     }
 
     pub fn apply_link_href(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.read_only || self.prose.preedit().is_some() {
             return;
         }
         let trimmed = href.trim();
@@ -1432,9 +1444,10 @@ impl Writer {
                 self.after_prose_edit(window, cx);
             }
         } else if !trimmed.is_empty() {
-            let sel = self.editor.selection().range();
-            let text = self.editor.document.source()[sel].to_owned();
-            let label = if text.is_empty() { "link" } else { &text };
+            let Some(text) = self.editor.selected_source_text() else {
+                return;
+            };
+            let label = if text.is_empty() { "link" } else { text };
             let md = format!("[{label}]({trimmed})");
             let _ = self.editor.insert(&md);
             self.changed(window, cx);
@@ -1607,7 +1620,7 @@ impl Writer {
         if self.uses_prose_canvas() {
             self.active_prose_pos()
         } else {
-            self.editor.selection().head
+            self.editor.document.selection().head
         }
     }
 

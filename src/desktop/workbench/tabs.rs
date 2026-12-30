@@ -203,7 +203,8 @@ impl Workbench {
                 });
             }
         };
-        let mut menu = UiMenu::new("tab-ctx-menu", pal)
+        let mut menu = UiMenu::new("tab-ctx-menu", pal, &self.popup_menu)
+            .width(288.)
             .item(UiMenuRow::new("tc-pin", label, pal).on_click(action(Self::toggle_pinned)))
             .item(
                 UiMenuRow::new(
@@ -337,6 +338,7 @@ impl Workbench {
 
     pub(super) fn set_reference(&mut self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.close_tools(w, cx);
+        self.tools.sidebar_priority = false;
         self.load_reference(idx, None, false, w, cx);
     }
 
@@ -521,6 +523,19 @@ impl Workbench {
             v.set_scroll_progress(ratio);
             c.notify();
         });
+    }
+
+    // On small displays make room for an explicitly requested comparison.
+    // Closing it restores the sidebar without ever changing the preference.
+    // Explicitly reopening the sidebar gives it priority until the next comparison.
+    pub(super) fn sidebar_visible(&self, width: f32) -> bool {
+        if self.zen_mode || !self.sidebar_open {
+            return false;
+        }
+        let inset = clamp_sidebar_width(self.prefs.sidebar_width, width) + PANEL_DIVIDER_WIDTH;
+        self.tools.sidebar_priority
+            || self.reference_width(width) == 0.
+            || self.reference_width(width - inset) > 0.
     }
 
     pub(super) fn reference_width(&self, available: f32) -> f32 {

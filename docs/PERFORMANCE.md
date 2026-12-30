@@ -81,7 +81,7 @@ Run from the repository root with the pinned Rust toolchain.
 cargo run --locked --release --no-default-features --example editor_perf
 ```
 
-The [benchmark](../examples/editor_perf.rs) generates a 59,780-byte Markdown document with 500 headings, 500 paragraphs, CJK text, bold spans and links. It also repeats that document 32 times for the byte comparison and literal replacement cases. It uses the same source editor as the desktop app, without opening a window or reading user files.
+The [benchmark](https://github.com/willimt/MarkType/blob/v0.8.0/examples/editor_perf.rs) generates a 59,780-byte Markdown document with 500 headings, 500 paragraphs, CJK text, bold spans and links. It also repeats that document 32 times for the byte comparison and literal replacement cases. It uses the same source editor as the desktop app, without opening a window or reading user files.
 
 Each operation runs once before timing. The program prints the median of 9 document opens, 25 edits per typing case, 51 searches or byte comparisons, and 15 replacement passes. The paragraph-switching case visits a different paragraph on each edit. The IME case stages `p`, updates it to `pin` and commits `拼`. Window creation, painting, OS input handling and disk access are outside these measurements.
 
@@ -115,4 +115,4 @@ These timings cover in-memory document operations only. They exclude Markdown pa
 
 The Windows build uses size optimization, whole-program link-time optimization and stripped symbols. Markdown parsing, regex matching and byte scanning retain speed optimization. Release linking takes longer than with thin LTO. The development profile is unchanged.
 
-The icon bundle includes GPUI's standard controls and the extra icons used by MarkType. When adding an icon outside the standard bundle, update the list and coverage test in [assets.rs](../src/desktop/assets.rs). The portable archive contains the executable, README, LICENSE and third-party notices. PowerShell 7 on modern .NET uses maximum Deflate compression, while Windows PowerShell 5.1 uses its highest available level.
+The icon bundle includes GPUI's standard controls and the extra icons used by MarkType. When adding an icon outside the standard bundle, update the list and coverage test in [assets.rs](https://github.com/willimt/MarkType/blob/v0.8.0/src/desktop/assets.rs). The portable archive contains the executable, README, LICENSE and third-party notices. PowerShell 7 on modern .NET uses maximum Deflate compression, while Windows PowerShell 5.1 uses its highest available level.
