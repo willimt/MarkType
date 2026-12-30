@@ -8,7 +8,6 @@ use crate::desktop::export_dialog::{
     ExportDialogState, ExportFormat, TemplateChoices, render_export_dialog,
 };
 use crate::desktop::find_bar::{FindState, render_find_bar};
-use crate::desktop::highlight;
 use crate::desktop::math_preview::{rasterize_math_png, render_math_lightbox_body};
 use crate::desktop::media::{ImagePayload, MediaFormat, RemoteImageCache, is_image_path};
 use crate::desktop::mermaid_preview::{
@@ -35,7 +34,6 @@ use crate::desktop::updater::{
     default_updates_dir, download_and_stage_update, format_bytes, launch_staged_update,
 };
 use crate::desktop::writer::{Changed, LightboxContent, PreparedDocument, Writer, WriterViewport};
-use crate::export::html::{HtmlExportOptions, export_to_html_with_report};
 use crate::export::typst::{
     TypstExportRequest, default_metadata_for_doc, export_targets_template_dir,
     frontmatter::parse_frontmatter,
@@ -56,7 +54,6 @@ use crate::search::{compile_pattern, find_matches};
 use crate::session::{RecoveryDoc, RecoveryJournal, default_app_data_dir};
 use crate::storage::{
     FileSnapshot, FolderEntry, StorageError, display_path, read_markdown_file, save_image_in,
-    write_atomic_file,
 };
 use crate::updater::{
     CURRENT_VERSION, GITHUB_REPO, InstallKind, RELEASES_PAGE_URL, ReleaseInfo, should_auto_check,
@@ -345,6 +342,7 @@ pub(crate) struct NewTabArgs {
 
 mod code_lang;
 mod find;
+mod html_export;
 mod image_drop;
 mod image_properties;
 mod image_tools;
@@ -632,6 +630,7 @@ pub struct Workbench {
     toast_seq: u64,
     find: FindState,
     export: ExportDialogState,
+    html_preview: Option<tempfile::TempPath>,
     recording_shortcut_id: Option<String>,
     shortcut_notice: Option<(FeedbackTone, String)>,
     open_font_picker: Option<usize>,
@@ -876,6 +875,7 @@ impl Workbench {
             toast_seq: 0,
             find: FindState::default(),
             export: ExportDialogState::default(),
+            html_preview: None,
             recording_shortcut_id: None,
             shortcut_notice: None,
             open_font_picker: None,
@@ -3620,44 +3620,20 @@ impl Workbench {
         true
     }
 
-    fn resolve_html_export_palette(&self, window: &Window) -> Palette {
-        let editor_palette = self.current_palette(window);
-        if let Some(id) = self.export.html_theme_id.as_deref()
-            && let Some(family) = THEME_FAMILIES.iter().find(|f| f.id == id)
-        {
-            if self.export.html_light_print || !editor_palette.dark {
-                family.light
-            } else {
-                family.dark
-            }
-        } else {
-            editor_palette
+    fn checked_export_document(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<publish::ExportDocument> {
+        if self.export.running || !self.read_export_inputs(cx) {
+            return None;
         }
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn build_html_export_options<'a>(
-        title: &'a str,
-        palette: Palette,
-        light_print: bool,
-        show_toc: bool,
-        english: bool,
-        base_dir: Option<&'a Path>,
-        inline_local_images: bool,
-        highlight_code: Option<&'a dyn Fn(&str, &str) -> String>,
-        render_mermaid: Option<&'a dyn Fn(&str) -> Option<String>>,
-    ) -> HtmlExportOptions<'a> {
-        HtmlExportOptions {
-            title,
-            palette: palette.to_export(),
-            light_print,
-            show_toc,
-            english,
-            base_dir,
-            inline_local_images,
-            highlight_code,
-            render_mermaid,
-        }
+        let Some(source) = self.export_document(cx) else {
+            self.export
+                .set_form_error(tr(self.prefs.language, "export.source_closed"));
+            cx.notify();
+            return None;
+        };
+        Some(source)
     }
 
     fn handle_html_export_action(
@@ -3680,94 +3656,53 @@ impl Workbench {
             }
             HtmlExportAction::PreviewBrowser | HtmlExportAction::CopyHtml => {}
         }
-        if self.export.running || !self.read_export_inputs(cx) {
-            return;
-        }
-        let Some(source) = self.export_document(cx) else {
-            self.export
-                .set_form_error(tr(self.prefs.language, "export.source_closed"));
-            cx.notify();
+        let Some(source) = self.checked_export_document(cx) else {
             return;
         };
         let is_browser = matches!(action, HtmlExportAction::PreviewBrowser);
-        let palette = self.resolve_html_export_palette(window);
-        let light_print = self.export.html_light_print;
-        let show_toc = self.export.html_show_toc;
-        let inline_imgs = self.export.inline_html_images;
-        let has_theme_override = self.export.html_theme_id.is_some();
         let english = self.prefs.language.is_english();
-        let title = self.export.metadata.title.clone();
+        let job = html_export::HtmlJob::new(&self.export, self.current_palette(window), english);
         self.export.running = true;
-        self.export.error = None;
         cx.notify();
         let ent = cx.entity();
         cx.spawn_in(window, async move |_, cx| {
-            let preview_path = std::env::temp_dir().join("marktype-preview.html");
-            let dest_for_bg = is_browser.then(|| preview_path.clone());
-            let result: Result<Option<String>, String> = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let mermaid_pal = if light_print && !has_theme_override {
-                        THEME_FAMILIES[0].light
-                    } else {
-                        palette
-                    };
-                    let mermaid_cb = |code: &str| -> Option<String> {
-                        render_mermaid_svg(code, mermaid_pal).map(|(svg, _, _)| svg)
-                    };
-                    let hl_cb = |lang: &str, code: &str| {
-                        highlight::highlight_html(
-                            lang,
-                            code,
-                            if light_print { false } else { palette.dark },
-                        )
-                    };
-                    let opts = Self::build_html_export_options(
-                        &title,
-                        palette,
-                        light_print,
-                        show_toc,
-                        english,
-                        source.base_dir(),
-                        inline_imgs,
-                        Some(&hl_cb),
-                        Some(&mermaid_cb),
-                    );
-                    if let Some(dest) = dest_for_bg {
-                        let report = export_to_html_with_report(source.markdown(), opts, &dest);
-                        write_atomic_file(&dest, report.html.as_bytes())
-                            .map_err(|e| e.to_string())?;
-                        Ok(None)
-                    } else {
-                        Ok(Some(crate::export::html::export_to_html(
-                            source.markdown(),
-                            opts,
-                        )))
-                    }
-                })
+                .spawn(async move { job.preview_or_copy(&source, is_browser) })
                 .await;
             let _ = cx.update(|_, cx| {
                 ent.update(cx, |wb, cx| {
                     wb.export.running = false;
                     match result {
-                        Ok(Some(html)) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(html));
-                            wb.show_toast(
-                                FeedbackTone::Success,
-                                if english {
+                        Ok((output, warnings)) => {
+                            match output {
+                                html_export::HtmlOutput::Clipboard(html) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(html));
+                                }
+                                html_export::HtmlOutput::Browser(path) => {
+                                    cx.open_with_system(&path);
+                                    wb.html_preview = Some(path);
+                                }
+                            }
+                            if let Some(summary) =
+                                wb.export
+                                    .html_warnings(wb.prefs.language, is_browser, &warnings)
+                            {
+                                if wb.overlay != OverlayKind::Export {
+                                    wb.show_toast(FeedbackTone::Warning, summary, cx);
+                                }
+                            } else if !is_browser {
+                                let msg = if english {
                                     "Copied HTML to clipboard."
                                 } else {
                                     "已复制 HTML 到剪贴板。"
-                                },
-                                cx,
-                            );
-                        }
-                        Ok(None) => {
-                            cx.open_with_system(&preview_path);
+                                };
+                                wb.show_toast(FeedbackTone::Success, msg, cx);
+                            }
                         }
                         Err(err) => {
-                            wb.export.error = Some(err.clone());
-                            wb.show_toast(FeedbackTone::Error, err, cx);
+                            wb.export.set_form_error(err.to_string());
+                            wb.show_toast(FeedbackTone::Error, err.to_string(), cx);
                         }
                     }
                     cx.notify();
@@ -3778,31 +3713,9 @@ impl Workbench {
     }
 
     fn run_export(&mut self, typ_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.export.running {
-            return;
-        }
-        if !self.read_export_inputs(cx) {
-            return;
-        }
-        let Some(source) = self.export_document(cx) else {
-            self.export
-                .set_form_error(tr(self.prefs.language, "export.source_closed"));
-            cx.notify();
+        let Some(source) = self.checked_export_document(cx) else {
             return;
         };
-        if source.is_merged()
-            && self.export.format == ExportFormat::Html
-            && !self.export.inline_html_images
-        {
-            self.export
-                .set_form_error(if self.prefs.language.is_english() {
-                    "Enable embedded images to export merged HTML.".into()
-                } else {
-                    "导出合并 HTML 请开启内嵌图片，以免丢失暂存资源。".into()
-                });
-            cx.notify();
-            return;
-        }
 
         let ext = match (self.export.format, typ_only) {
             (ExportFormat::Html, _) => "html",
@@ -3824,16 +3737,9 @@ impl Workbench {
         let template_id = self.export.template_id.clone();
         let template_path = self.export.template_path.clone();
         let custom_dir = (!self.preview).then(|| user_templates_dir(&self.app_data_dir));
-        let palette = if self.export.format == ExportFormat::Html {
-            self.resolve_html_export_palette(window)
-        } else {
-            self.current_palette(window)
-        };
-        let inline_imgs = self.export.inline_html_images;
-        let light_print = self.export.html_light_print;
-        let show_toc = self.export.html_show_toc;
-        let has_theme_override = self.export.html_theme_id.is_some();
         let english_export = self.prefs.language.is_english();
+        let html_job =
+            html_export::HtmlJob::new(&self.export, self.current_palette(window), english_export);
         let ent = cx.entity();
 
         cx.spawn_in(window, async move |_, cx| {
@@ -3879,44 +3785,11 @@ impl Workbench {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mermaid_pal = if fmt == ExportFormat::TypstPdf || (light_print && !has_theme_override) {
-                        THEME_FAMILIES[0].light
-                    } else {
-                        palette
-                    };
                     let mermaid_cb = |code: &str| -> Option<String> {
-                        render_mermaid_svg(code, mermaid_pal).map(|(svg, _, _)| svg)
+                        render_mermaid_svg(code, THEME_FAMILIES[0].light).map(|(svg, _, _)| svg)
                     };
                     match fmt {
-                        ExportFormat::Html => {
-                            let hl_cb = |lang: &str, code: &str| {
-                                highlight::highlight_html(
-                                    lang,
-                                    code,
-                                    if light_print { false } else { palette.dark },
-                                )
-                            };
-                            let report = export_to_html_with_report(
-                                source.markdown(),
-                                Self::build_html_export_options(
-                                    &meta.title,
-                                    palette,
-                                    light_print,
-                                    show_toc,
-                                    english_export,
-                                    source.base_dir(),
-                                    inline_imgs,
-                                    Some(&hl_cb),
-                                    Some(&mermaid_cb),
-                                ),
-                                &dest_bg,
-                            );
-                            write_atomic_file(&dest_bg, report.html.as_bytes()).map_err(|e| e.to_string())?;
-                            let count = report.warnings.len();
-                            let mut logs = report.warnings;
-                            logs.push(dest_bg.display().to_string());
-                            Ok((logs, count))
-                        }
+                        ExportFormat::Html => html_job.write(&source, &dest_bg),
                         ExportFormat::TypstPdf => run_selected_export(TypstExportRequest {
                             markdown: source.markdown(),
                             source_dir: source.base_dir(),

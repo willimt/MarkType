@@ -425,9 +425,9 @@ impl Workbench {
         let fm = if let Some(doc) = &self.publish.merged {
             let n = doc.chapters;
             self.export.source_label = if english {
-                format!("Merged PDF · {n} documents")
+                format!("Merged manuscript · {n} documents")
             } else {
-                format!("合并 PDF · {n} 篇文稿")
+                format!("合并文稿 · {n} 篇文稿")
             };
             // Keep the first chapter heading in the body. The book gets its
             // own editable metadata and the selected template's defaults.

@@ -1,6 +1,6 @@
 //! Unified Publishing Export dialog (Typst PDF & Standalone HTML5).
 
-use crate::desktop::theme::{Palette, THEME_FAMILIES};
+use crate::desktop::theme::Palette;
 use crate::desktop::ui::{
     BoolCb, ButtonScale, ButtonTone, FeedbackTone, PathCb, UiButton, UiCb, UiDialog,
     UiInlineNotice, UiSegmented, UiSwitch, UiTextField,
@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 pub(crate) mod gallery;
+pub(crate) mod html;
 mod layout;
 pub(crate) mod pdf_preview;
 use layout::{LayoutCb, layout_controls};
@@ -78,6 +79,8 @@ pub(crate) struct ExportDialogState {
     pub inline_html_images: bool,
     pub html_show_toc: bool,
     pub html_theme_id: Option<String>,
+    // Browser and clipboard diagnostics must not overwrite the last saved file's log.
+    html_notice: Option<String>,
     pub light_print: bool,
     pub html_light_print: bool,
     pub expanded: bool,
@@ -109,6 +112,7 @@ impl Default for ExportDialogState {
             inline_html_images: true,
             html_show_toc: true,
             html_theme_id: None,
+            html_notice: None,
             light_print: false,
             html_light_print: false,
             expanded: false,
@@ -128,6 +132,7 @@ impl Default for ExportDialogState {
 impl ExportDialogState {
     pub fn prepare_form(&mut self) {
         self.form_error = None;
+        self.html_notice = None;
         if self.previous_source.is_none() && (self.last_output.is_some() || self.error.is_some()) {
             self.previous_source = Some(self.source_label.clone());
         }
@@ -148,6 +153,7 @@ impl ExportDialogState {
         use crate::export::typst::frontmatter::PageMargin;
 
         self.form_error = None;
+        self.html_notice = None;
         if self.format == ExportFormat::TypstPdf {
             self.metadata.margin = if margin.trim().is_empty() {
                 None
@@ -233,7 +239,7 @@ pub(crate) fn render_export_dialog(
         .width(if state.format == ExportFormat::TypstPdf {
             760.0
         } else {
-            660.0
+            680.0
         })
         .on_dismiss(move |w, cx| c1(w, cx))
         .child(
@@ -259,6 +265,14 @@ pub(crate) fn render_export_dialog(
         dlg = dlg.child(UiInlineNotice::new(
             FeedbackTone::Error,
             message.to_owned(),
+            palette,
+        ));
+    } else if state.format == ExportFormat::Html
+        && let Some(message) = &state.html_notice
+    {
+        dlg = dlg.child(UiInlineNotice::new(
+            FeedbackTone::Warning,
+            message.clone(),
             palette,
         ));
     }
@@ -480,101 +494,20 @@ pub(crate) fn render_export_dialog(
                 on_layout,
             ));
     } else {
-        let on_toc = on_html_action.clone();
-        let on_theme_follow = on_html_action.clone();
-        let follow_tone = if state.html_theme_id.is_none() {
-            ButtonTone::Primary
-        } else {
-            ButtonTone::Secondary
-        };
-        let mut theme_pills = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
-            UiButton::new(
-                "exp-html-theme-follow",
-                if english {
-                    "Follow Editor"
-                } else {
-                    "跟随编辑器"
-                },
-                palette,
-            )
-            .scale(ButtonScale::Sm)
-            .tone(follow_tone)
-            .on_click(move |_, w, cx| on_theme_follow(HtmlExportAction::SetTheme(None), w, cx)),
-        );
-        for (idx, family) in THEME_FAMILIES.iter().enumerate() {
-            let selected = state.html_theme_id.as_deref() == Some(family.id);
-            let on_pick = on_html_action.clone();
-            let id = family.id;
-            let name = if english {
-                family.name_en
-            } else {
-                family.name_zh
-            };
-            theme_pills = theme_pills.child(
-                UiButton::new(("exp-html-theme", idx), name, palette)
-                    .scale(ButtonScale::Sm)
-                    .tone(if selected {
-                        ButtonTone::Primary
-                    } else {
-                        ButtonTone::Secondary
-                    })
-                    .on_click(move |_, w, cx| {
-                        on_pick(HtmlExportAction::SetTheme(Some(id.to_owned())), w, cx);
-                    }),
-            );
-        }
         dlg = dlg
             .child(labeled_field(
-                tr(lang, "export.doc_title"),
+                tr(lang, "export.page_title"),
                 title_input,
                 palette,
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(16.0))
-                    .child(
-                        UiSwitch::new("exp-html-inline", state.inline_html_images)
-                            .label(tr(lang, "export.inline_images"))
-                            .on_toggle(move |v, w, cx| on_toggle_inline_imgs(v, w, cx)),
-                    )
-                    .child(
-                        UiSwitch::new("exp-html-light", state.html_light_print)
-                            .label(tr(lang, "export.light_print"))
-                            .on_toggle(move |v, w, cx| on_toggle_light_print(v, w, cx)),
-                    )
-                    .child(
-                        UiSwitch::new("exp-html-toc", state.html_show_toc)
-                            .label(if english {
-                                "Include Table of Contents"
-                            } else {
-                                "包含目录"
-                            })
-                            .on_toggle(move |v, w, cx| {
-                                on_toc(HtmlExportAction::ToggleToc(v), w, cx)
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Palette::hsla(palette.muted))
-                            .child(if english {
-                                "HTML Theme"
-                            } else {
-                                "HTML 主题配色"
-                            }),
-                    )
-                    .child(theme_pills),
-            );
+            .child(html::options(
+                state,
+                lang,
+                palette,
+                on_html_action.clone(),
+                on_toggle_inline_imgs,
+                on_toggle_light_print,
+            ));
     }
 
     if let Some(previous) = &state.previous_source {
