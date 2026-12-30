@@ -137,7 +137,9 @@ impl RenderOnce for UiKbd {
                 kbd = kbd
                     .bg(rgb(surface))
                     .border_color(Palette::hsla(self.palette.accent))
-                    .text_color(Palette::hsla(self.palette.accent));
+                    .text_color(Palette::hsla(
+                        self.palette.text_on_tint(self.palette.accent),
+                    ));
             }
             return kbd.into_any_element();
         }
@@ -160,11 +162,11 @@ impl RenderOnce for UiKbd {
             } else {
                 self.palette.hairline_border()
             })
-            .text_size(px((ui_sz - 1.0).max(11.5)))
+            .text_size(px((ui_sz - 1.0).max(12.0)))
             .text_color(if self.active {
-                Palette::hsla(self.palette.accent)
+                Palette::hsla(self.palette.text_on_tint(self.palette.accent))
             } else {
-                Palette::hsla(self.palette.muted)
+                Palette::hsla(self.palette.quiet_text())
             })
             .child(self.text)
             .into_any_element()

@@ -2,6 +2,7 @@
 //! normal insertion point and never add block padding in source mode.
 
 use super::{Editor, Selection, Writer};
+use crate::mv_core::document::InsertionAnchor;
 use crate::prose_engine::ProseEngine;
 use crate::rich_editor::{
     extensions::{history::close_history, starter},
@@ -10,6 +11,14 @@ use crate::rich_editor::{
     state::{Selection as ProseSelection, TransactionOrigin},
 };
 use gpui_kit::{Context, Window};
+
+/// An upload is not an edit until it succeeds. Never put temporary URLs in
+/// Markdown, undo history, recovery journals or files being exported.
+#[derive(Clone, PartialEq)]
+pub(in crate::desktop) enum UploadAnchor {
+    Source(InsertionAnchor),
+    Visual(Node),
+}
 
 fn image_blocks(schema: &Schema, images: &[(String, String)]) -> Option<Vec<Node>> {
     let mut blocks = Vec::with_capacity(images.len());
@@ -92,6 +101,20 @@ fn insert_source(editor: &mut Editor, markdown: &str) -> bool {
     if source[..at].ends_with('\r') {
         at -= 1;
     }
+    insert_source_at(editor, markdown, at, false, false)
+}
+
+fn insert_source_at(
+    editor: &mut Editor,
+    markdown: &str,
+    at: usize,
+    inline: bool,
+    keep_selection: bool,
+) -> bool {
+    if markdown.is_empty() || editor.marked_range().is_some() {
+        return false;
+    }
+    let source = editor.document.source();
     let (before, after) = source.split_at(at);
     let eol = if source.contains("\r\n") {
         "\r\n"
@@ -100,18 +123,31 @@ fn insert_source(editor: &mut Editor, markdown: &str) -> bool {
     };
     let gap = eol.repeat(2);
     let mut text = String::new();
-    if !before.is_empty() && !before.ends_with(&gap) {
+    if !inline && !before.is_empty() && !before.ends_with(&gap) {
         if !before.ends_with('\n') {
             text.push_str(eol);
         }
         text.push_str(eol);
     }
     text.push_str(&markdown.replace('\n', eol));
-    let caret = Selection::caret(at + text.len());
-    if (!after.is_empty() && after != eol && !after.starts_with(&gap))
-        || (after.is_empty() && source.ends_with('\n'))
-    {
-        text.push_str(eol);
+    let mut caret = Selection::caret(at + text.len());
+    if !inline {
+        if !after.is_empty() && !after.starts_with(eol) {
+            text.push_str(eol);
+        }
+        if (!after.is_empty() && after != eol && !after.starts_with(&gap))
+            || (after.is_empty() && source.ends_with('\n'))
+        {
+            text.push_str(eol);
+        }
+    }
+    if keep_selection {
+        let current = editor.document.selection();
+        let shift = |pos| if pos < at { pos } else { pos + text.len() };
+        caret = Selection {
+            anchor: shift(current.anchor),
+            head: shift(current.head),
+        };
     }
     // A zero-width replace keeps the original selection in the undo record.
     if !matches!(
@@ -121,6 +157,42 @@ fn insert_source(editor: &mut Editor, markdown: &str) -> bool {
         return false;
     }
     editor.reproject();
+    true
+}
+
+fn insert_visual_at(prose: &mut ProseEngine, block: &Node, images: &[(String, String)]) -> bool {
+    if prose.preedit().is_some() {
+        return false;
+    }
+    // Immutable node identity survives edits to neighbouring paragraphs.
+    // Matching only the text could target a copy or a different paragraph.
+    let mut at = None;
+    let mut duplicate = false;
+    prose.doc().for_each(&mut |child, offset, _| {
+        if child.ptr_eq(block) {
+            duplicate |= at.is_some();
+            let empty = child.ty().name() == "paragraph" && child.content().size() == 0;
+            at = Some(if empty {
+                offset
+            } else {
+                offset + child.node_size()
+            });
+        }
+    });
+    let Some(at) = at.filter(|_| !duplicate) else {
+        return false;
+    };
+    let Some(blocks) = image_blocks(prose.schema(), images) else {
+        return false;
+    };
+    let mut tr = prose.state().tr();
+    close_history(&mut tr);
+    tr.set_origin(TransactionOrigin::Paste);
+    // Leave the writer's current selection mapped through the insertion.
+    if tr.insert(at, Fragment::from(blocks)).is_err() || !tr.doc_changed() || !prose.apply(tr) {
+        return false;
+    }
+    prose.close_history();
     true
 }
 
@@ -145,6 +217,75 @@ pub(super) fn paste_visual(prose: &mut ProseEngine, alt: &str, url: &str) -> boo
 }
 
 impl Writer {
+    pub(in crate::desktop) fn upload_anchor(&mut self, inline: bool) -> Option<UploadAnchor> {
+        if self.read_only || self.prose.preedit().is_some() || self.editor.marked_range().is_some()
+        {
+            return None;
+        }
+        if self.is_prose_mode() {
+            let selection = self.prose.selection();
+            let pos = selection.resolved_head();
+            return (selection.empty() && pos.depth > 0)
+                .then(|| UploadAnchor::Visual(pos.node(1).clone()));
+        }
+        let range = self.editor.document.selection().range();
+        if !range.is_empty() {
+            return None;
+        }
+        let source = self.markdown_source();
+        let at = if inline {
+            range.start
+        } else {
+            let end = source[range.start..]
+                .find('\n')
+                .map_or(source.len(), |n| range.start + n);
+            end - usize::from(source[..end].ends_with('\r'))
+        };
+        self.editor.document.anchor(at).map(UploadAnchor::Source)
+    }
+
+    pub(in crate::desktop) fn finish_anchored_upload(
+        &mut self,
+        anchor: &UploadAnchor,
+        links: &[(String, String)],
+        inline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only || self.prose.preedit().is_some() || self.editor.marked_range().is_some()
+        {
+            return false;
+        }
+        match anchor {
+            UploadAnchor::Visual(block) if self.is_prose_mode() => {
+                if !insert_visual_at(&mut self.prose, block, links) {
+                    return false;
+                }
+                self.after_prose_edit(window, cx);
+            }
+            UploadAnchor::Source(anchor) if !self.is_prose_mode() => {
+                let Some(at) = self.editor.document.resolve_anchor(anchor) else {
+                    return false;
+                };
+                if !insert_source_at(
+                    &mut self.editor,
+                    &Self::dropped_images_markdown(links),
+                    at,
+                    inline,
+                    true,
+                ) {
+                    return false;
+                }
+                self.changed(window, cx);
+            }
+            _ => return false,
+        }
+        self.selected_card = None;
+        self.image_resize = None;
+        self.prose_overlay_dirty = true;
+        true
+    }
+
     pub(in crate::desktop) fn dropped_images_markdown(images: &[(String, String)]) -> String {
         let Some(blocks) = image_blocks(&starter::schema(), images) else {
             return String::new();
@@ -216,6 +357,76 @@ mod tests {
                     .is_none_or(serde_json::Value::is_null)
             );
         }
+    }
+
+    #[test]
+    fn placeholder_replaces_cleanly_even_after_surrounding_edits() {
+        let mut editor = Editor::new("Intro paragraph\n\n\n\nMore typing");
+        editor.set_source_mode(true);
+        let at = "Intro paragraph\n\n".len();
+        let anchor = editor.document.anchor(at).unwrap();
+        let end = editor.document.source().len();
+        editor.document.replace(end..end, " here!").unwrap();
+        let clean = "Intro paragraph\n\n\n\nMore typing here!";
+        assert_eq!(editor.document.source(), clean);
+        assert_eq!(editor.document.snapshot().source.as_ref(), clean);
+        let at = editor.document.resolve_anchor(&anchor).unwrap();
+        let md = Writer::dropped_images_markdown(&[(
+            "shot".into(),
+            "https://cdn.example.com/1.png".into(),
+        )]);
+        assert!(insert_source_at(&mut editor, &md, at, true, true));
+        let replaced =
+            "Intro paragraph\n\n![shot](https://cdn.example.com/1.png)\n\nMore typing here!";
+        assert_eq!(editor.document.source(), replaced);
+        assert_eq!(editor.selection(), Selection::caret(replaced.len()));
+        editor.undo();
+        assert_eq!(editor.document.source(), clean);
+        assert_eq!(editor.selection(), Selection::caret(clean.len()));
+    }
+
+    #[test]
+    fn user_links_and_legacy_tokens_are_never_treated_as_upload_markers() {
+        for original in [
+            "![original](assets/1.png) keep this [link](#marktype-upload-7)",
+            "![已改写](#marktype-upload-7)",
+            "![Uploading image…](#marktype-upload-7) ![Uploading image…](#marktype-upload-7)",
+        ] {
+            let mut editor = Editor::new(original);
+            editor.set_source_mode(true);
+            let gap = editor.document.anchor(original.len()).unwrap();
+            assert!(!editor.document.can_undo());
+            editor.document.replace(0..0, "保留 ").unwrap();
+            let edited = format!("保留 {original}");
+            let selection = Selection { anchor: 6, head: 0 };
+            editor.select(selection).unwrap();
+            let at = editor.document.resolve_anchor(&gap).unwrap();
+            let md = Writer::dropped_images_markdown(&images());
+            assert!(insert_source_at(&mut editor, &md, at, false, true));
+            assert_eq!(editor.document.source(), format!("{edited}\n\n{md}"));
+            assert_eq!(editor.selection(), selection);
+            editor.undo();
+            assert_eq!(editor.document.source(), edited);
+        }
+    }
+
+    #[test]
+    fn delayed_visual_upload_tracks_only_the_same_unchanged_block() {
+        let mut prose = ProseEngine::from_markdown("before\n\nanchor\n\nafter");
+        let anchor = prose.doc().child(1).clone();
+        let copy = ProseEngine::from_markdown("anchor").doc().child(0).clone();
+        assert!(!insert_visual_at(&mut prose, &copy, &images()));
+        assert!(prose.insert_text("new "));
+        let edited = prose.to_markdown();
+        let head = prose.selection().head();
+        assert!(insert_visual_at(&mut prose, &anchor, &images()));
+        assert_eq!(prose.selection().head(), head);
+        check_images(&prose.to_markdown(), 2);
+        assert!(prose.undo());
+        assert_eq!(prose.to_markdown(), edited);
+        let changed = prose.doc().child(0).clone();
+        assert!(prose.insert_text("changed "));
+        assert!(!insert_visual_at(&mut prose, &changed, &images()));
     }
 
     #[test]

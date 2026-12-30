@@ -366,6 +366,7 @@ impl Render for Writer {
                     | s.wiki_suggest.take().is_some()
                     | s.block_drag.take().is_some()
                     | s.selected_card.take().is_some()
+                    | s.prose.preedit().is_some()
                     | s.editor.cancel_composition();
                 let exited_raw = if s.caret_placed && s.prose.in_raw_block() {
                     s.caret_placed = false;
@@ -388,7 +389,11 @@ impl Render for Writer {
             .on_action(cx.listener(|s, _: &Bold, w, c| s.format("**", w, c)))
             .on_action(cx.listener(|s, _: &Italic, w, c| s.format("*", w, c)))
             .on_action(cx.listener(|s, _: &EditLink, _, c| {
-                if !s.read_only && !s.input_blocked {
+                if !s.read_only
+                    && !s.input_blocked
+                    && s.editor.marked_range().is_none()
+                    && s.prose.preedit().is_none()
+                {
                     c.emit(Changed::Link);
                 }
             }))
@@ -420,7 +425,7 @@ impl Render for Writer {
         let pad_top = if self.typewriter && !self.read_only {
             px(240.)
         } else {
-            px(48.)
+            px(((f32::from(window.viewport_size().height) - 300.) * 0.1).clamp(20., 48.))
         };
         let resize = self.image_resize.filter(|drag| drag.valid_for(self));
         let pad_bottom = if self.typewriter && !self.read_only {
@@ -431,9 +436,9 @@ impl Render for Writer {
         let is_prose_canvas = self.uses_prose_canvas();
         let is_prose = self.is_prose_mode();
         let canvas_empty = if is_prose_canvas {
-            self.prose.is_empty()
+            self.prose.is_empty() && self.prose.preedit().is_none()
         } else {
-            self.editor.document.source().is_empty()
+            self.editor.document.source().is_empty() && self.editor.marked_range().is_none()
         };
         let canvas_body = if is_prose_canvas {
             crate::desktop::prose_view::render_prose_canvas(self, window.viewport_size().height, cx)
@@ -539,75 +544,34 @@ impl Render for Writer {
                                     .when(
                                         canvas_empty && !self.read_only && self.slash.is_none(),
                                         |d| {
-                                            let kbd = |key: &'static str, label: &'static str| {
+                                            let strings = crate::desktop::editor_i18n::strings(self.english);
+                                            let key = |action: &dyn Action, fallback: &str| {
+                                                let shown = window.keystroke_text_for(action, cx);
+                                                if shown == action.name() { fallback.to_owned() } else { shown }
+                                            };
+                                            let hint = |key: String, label: &'static str| {
                                                 div()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.))
-                                                    .child(
-                                                        div()
-                                                            .px(px(6.))
-                                                            .py(px(2.))
-                                                            .rounded(px(5.))
-                                                            .bg(rgb(p.rail()))
-                                                            .border_1()
-                                                            .border_color(rgb(p.edge()))
-                                                            .font_family(
-                                                                cx.theme().mono_font_family.clone(),
-                                                            )
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(p.muted))
-                                                            .child(key),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.))
-                                                            .text_color(Hsla {
-                                                                a: 0.72,
-                                                                ..rgb(p.muted).into()
-                                                            })
-                                                            .child(label),
-                                                    )
+                                                    .child(crate::desktop::ui::UiKbd::new(key, p).compact())
+                                                    .child(div().text_size(px(12.)).text_color(rgb(p.quiet_text())).child(label))
                                             };
+                                            let spacious = self.prose_column_width() >= 580.;
                                             d.child(
                                                 div()
-                                                    .mt(px(28.))
+                                                    .mt(px(if spacious { 24. } else { 16. }))
+                                                    .when(is_prose_canvas, |d| d.pl(px(super::PROSE_GUTTER_WIDTH)))
                                                     .flex()
                                                     .flex_wrap()
                                                     .items_center()
-                                                    .gap(px(18.))
-                                                    .child(kbd(
-                                                        "/",
-                                                        crate::desktop::editor_i18n::strings(
-                                                            self.english,
-                                                        )
-                                                        .hint_slash_insert,
-                                                    ))
-                                                    .child(kbd(
-                                                        if cfg!(target_os = "macos") {
-                                                            "⌘P"
-                                                        } else {
-                                                            "Ctrl+P"
-                                                        },
-                                                        crate::desktop::editor_i18n::strings(
-                                                            self.english,
-                                                        )
-                                                        .hint_command_palette,
-                                                    ))
-                                                    .child(kbd(
-                                                        "F8",
-                                                        crate::desktop::editor_i18n::strings(
-                                                            self.english,
-                                                        )
-                                                        .hint_focus,
-                                                    ))
-                                                    .child(kbd(
-                                                        "F9",
-                                                        crate::desktop::editor_i18n::strings(
-                                                            self.english,
-                                                        )
-                                                        .hint_typewriter,
-                                                    )),
+                                                    .gap(px(if spacious { 16. } else { 10. }))
+                                                    .child(hint("/".into(), strings.hint_slash_insert))
+                                                    .child(hint(key(&crate::desktop::CommandPalette, "Ctrl+P"), strings.hint_command_palette))
+                                                    .when(spacious, |d| {
+                                                        d.child(hint(key(&crate::desktop::ToggleParagraphFocus, "F8"), strings.hint_focus))
+                                                         .child(hint(key(&crate::desktop::ToggleTypewriter, "F9"), strings.hint_typewriter))
+                                                    }),
                                             )
                                         },
                                     ),

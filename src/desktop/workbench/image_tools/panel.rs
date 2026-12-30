@@ -370,14 +370,17 @@ impl Workbench {
             let thumbnail = div()
                 .w(px(62.))
                 .h(px(40.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded(px(4.))
                 .bg(rgb(pal.surface))
                 .overflow_hidden()
                 .when_some(thumb, |div, path| {
                     div.child(
                         gpui_kit::img(path)
-                            .w(px(62.))
-                            .h(px(40.))
+                            .size(px(40.))
                             .object_fit(ObjectFit::Contain),
                     )
                 });
@@ -497,9 +500,10 @@ impl Workbench {
         let en = self.prefs.language.is_english();
         let lang = |zh, english| tr_image(en, zh, english);
         let entity = cx.entity();
-        let mut dialog = UiDialog::new("image-tools-dialog", lang("图片工具", "Image tools"), pal)
-            .width(860.)
-            .on_dismiss(move |w, c| entity.update(c, |wb, c| wb.dismiss_image_tools(w, c)));
+        let mut dialog =
+            UiDialog::new("image-tools-dialog", lang("图片管理", "Manage images"), pal)
+                .width(860.)
+                .on_dismiss(move |w, c| entity.update(c, |wb, c| wb.dismiss_image_tools(w, c)));
         let close = |title: &'static str| {
             UiButton::new("img-tool-close", title, pal)
                 .tone(ButtonTone::Ghost)
@@ -606,7 +610,7 @@ impl Workbench {
             dialog = dialog.child(note(
                 pal,
                 lang(
-                    "请在写作模式或源码模式下重新打开图片工具，再修改图片。",
+                    "请在写作模式或源码模式下重新打开图片管理，再修改图片。",
                     "Reopen in writing or source mode to modify pictures.",
                 ),
             ));

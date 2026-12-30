@@ -4,6 +4,7 @@ use super::*;
 use crate::preferences::match_workspace_query;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::{ListSizingBehavior, uniform_list};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaletteScope {
@@ -26,6 +27,19 @@ fn parse_palette_query(raw: &str) -> (PaletteScope, &str) {
     }
 }
 
+pub(super) fn move_selection(key: &str, selected: usize, count: usize) -> usize {
+    let last = count.saturating_sub(1);
+    let current = selected.min(last);
+    match key {
+        "up" => current.checked_sub(1).unwrap_or(last),
+        "down" if current == last => 0,
+        "down" => current + 1,
+        "pageup" => current.saturating_sub(7),
+        "pagedown" => (current + 7).min(last),
+        _ => current,
+    }
+}
+
 impl Workbench {
     pub(super) fn build_command_palette_rows(
         &self,
@@ -33,12 +47,8 @@ impl Workbench {
     ) -> Vec<(String, String, UiCb)> {
         let english = self.prefs.language.is_english();
         let active_tab_ref = self.tabs.get(self.active_tab);
-        let (active_headings, active_mode) = if let Some(tab) = active_tab_ref {
-            let c = tab.writer.read(cx);
-            (c.cached_headings(), c.view_mode())
-        } else {
-            (Rc::default(), ViewMode::LivePreview)
-        };
+        let active_mode =
+            active_tab_ref.map_or(ViewMode::LivePreview, |tab| tab.writer.read(cx).view_mode());
         let raw_query = self.cmd_palette_input.read(cx).value().to_string();
         let (scope, query) = parse_palette_query(&raw_query);
         let query_norm = query.replace('\\', "/");
@@ -98,19 +108,16 @@ impl Workbench {
         }
 
         // 2. Active Document Headings (Headings scope or All, capped when query is empty)
-        if matches!(scope, PaletteScope::All | PaletteScope::Headings) {
-            let max_empty = if scope == PaletteScope::Headings {
-                usize::MAX
-            } else {
+        if matches!(scope, PaletteScope::All | PaletteScope::Headings)
+            && let Some(tab) = active_tab_ref
+        {
+            let active_headings = tab.writer.read(cx).cached_headings();
+            let limit = if query.is_empty() && scope == PaletteScope::All {
                 8
-            };
-            let iter = active_headings.iter();
-            let items: Vec<_> = if query.is_empty() {
-                iter.take(max_empty).cloned().collect()
             } else {
-                iter.cloned().collect()
+                usize::MAX
             };
-            for (pos, level, title) in items {
+            for &(pos, level, ref title) in active_headings.iter().take(limit) {
                 let ent = cx.entity();
                 let prefix = if english {
                     "Jump Heading: "
@@ -296,15 +303,7 @@ impl Workbench {
                 Rc::new(move |window, cx| {
                     ent.update(cx, |wb, cx| {
                         wb.overlay = OverlayKind::None;
-                        let vp_w = f32::from(window.viewport_size().width);
-                        let sb_w = if wb.sidebar_open {
-                            clamp_sidebar_width(wb.prefs.sidebar_width, vp_w) + PANEL_DIVIDER_WIDTH
-                        } else {
-                            0.0
-                        };
-                        let available = vp_w - sb_w;
-                        let canvas_w = available - wb.reference_width(available);
-                        wb.toggle_toc(canvas_w >= DOCKED_TOC_MIN_WIDTH, cx);
+                        wb.toggle_toc(wb.has_dock_space(window), cx);
                     });
                 }),
             ));
@@ -458,9 +457,7 @@ impl Workbench {
                 self.format_shortcut_hint("settings"),
                 Rc::new(move |_, cx| {
                     ent.update(cx, |wb, cx| {
-                        wb.sync_export_templates();
-                        wb.open_font_picker = None;
-                        wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                        wb.open_general_settings();
                         cx.notify();
                     });
                 }),
@@ -622,10 +619,12 @@ impl Workbench {
         &self,
         lang: crate::i18n::UiLanguage,
         pal: Palette,
+        vp_h: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
         let rows = self.build_command_palette_rows(cx);
         let total_rows = rows.len();
+        self.cmd_palette_count.set(total_rows);
         let sel_idx = self.cmd_palette_selected.min(total_rows.saturating_sub(1));
         let raw_query = self.cmd_palette_input.read(cx).value().to_string();
         let (active_scope, stripped_query) = parse_palette_query(&raw_query);
@@ -644,64 +643,73 @@ impl Workbench {
                 .text_size(px(13.0))
                 .text_color(Palette::hsla(fp.muted))
                 .child(if english {
-                    "No matching commands or files"
+                    "No matching commands, headings or files"
                 } else {
-                    "未找到匹配的命令或文件"
+                    "没有匹配的命令、标题或文件"
                 })
                 .into_any_element()
         } else {
-            let mut list = div()
-                .id("cmd-palette-list")
-                .px(px(8.0))
-                .py(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .max_h(px(300.0))
-                .overflow_y_scroll()
-                .track_scroll(&self.cmd_palette_scroll);
+            // Shape only visible rows. Keep every ranked match addressable,
+            // even for a long outline or a workspace with thousands of files.
             let sel_bg = fp.nav_selected_bg(false);
-            for (idx, (lbl, hint, cb)) in rows.into_iter().enumerate() {
-                let selected = idx == sel_idx;
-                list = list.child(
-                    div()
-                        .id(("cp-row", idx))
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(RADIUS_MD))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(rgb(sel_bg)))
-                        .hover(move |s| s.bg(rgb(if selected { sel_bg } else { fp.hover })))
-                        .on_click(move |_, w, cx| cb(w, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.5))
-                                .font_weight(if selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(Palette::hsla(fp.ink))
-                                .child(lbl),
-                        )
-                        .when(!hint.is_empty(), |d| {
-                            d.child(UiKbd::new(hint, fp).compact().max_width(210.0))
-                        }),
-                );
-            }
-
+            let base = self.cmd_palette_scroll.0.borrow().base_handle.clone();
+            let list = uniform_list(
+                "cmd-palette-list",
+                total_rows,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                    range
+                        .map(|idx| {
+                            let (lbl, hint, cb) = rows[idx].clone();
+                            let selected = idx == sel_idx;
+                            div().h(px(36.)).pb(px(2.)).child(
+                                div()
+                                    .id(("cp-row", idx))
+                                    .h_full()
+                                    .px(px(10.0))
+                                    .rounded(px(RADIUS_MD))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .cursor_pointer()
+                                    .when(selected, |d| d.bg(rgb(sel_bg)))
+                                    .hover(move |s| {
+                                        s.bg(rgb(if selected { sel_bg } else { fp.hover }))
+                                    })
+                                    .on_click(move |_, w, cx| cb(w, cx))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .font_weight(if selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(Palette::hsla(fp.ink))
+                                            .child(lbl),
+                                    )
+                                    .when(!hint.is_empty(), |d| {
+                                        d.child(UiKbd::new(hint, fp).compact().max_width(210.0))
+                                    }),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .size_full()
+            .track_scroll(&self.cmd_palette_scroll)
+            .px(px(8.0));
+            let list_height = (36. * total_rows as f32).min((vp_h - 220.).clamp(144., 324.));
             div()
                 .relative()
                 .w_full()
+                .h(px(list_height))
                 .child(list)
-                .vertical_scrollbar(&self.cmd_palette_scroll)
+                .vertical_scrollbar(&base)
                 .into_any_element()
         };
 
@@ -747,20 +755,24 @@ impl Workbench {
             chip_row = chip_row.child(
                 div()
                     .id(("cp-scope-chip", idx))
-                    .px(px(9.0))
+                    .px(px(10.0))
                     .py(px(3.0))
                     .rounded_full()
                     .bg(chip_bg)
                     .border_1()
                     .border_color(chip_border)
                     .cursor_pointer()
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .font_weight(if is_active {
                         FontWeight::MEDIUM
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(Palette::hsla(if is_active { fp.accent } else { fp.muted }))
+                    .text_color(Palette::hsla(if is_active {
+                        fp.text_on_tint(fp.accent)
+                    } else {
+                        fp.quiet_text()
+                    }))
                     .hover(move |s| {
                         if !is_active {
                             s.bg(rgb(fp.hover)).text_color(Palette::hsla(fp.ink))
@@ -871,7 +883,7 @@ impl Workbench {
             .absolute()
             .inset_0()
             .px(px(16.0))
-            .pt(px(84.0))
+            .pt(px((vp_h * 0.08).clamp(16., 76.)))
             .bg(cx.theme().colors.overlay)
             .flex()
             .items_start()
@@ -1139,5 +1151,24 @@ impl Workbench {
                     })),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn reaches_last_heading_and_clamps_after_filtering() {
+        let headings: Vec<_> = (1..=1000).map(|i| format!("章节 {i}")).collect();
+        let (scope, query) = parse_palette_query("@ 章节 1000");
+        assert!(scope == PaletteScope::Headings);
+        assert!(match_workspace_query(&headings[999], "H2", query).is_some());
+        assert_eq!(move_selection("up", 0, headings.len()), 999);
+        assert_eq!(move_selection("down", 999, headings.len()), 0);
+        assert_eq!(move_selection("pagedown", 998, headings.len()), 999);
+        assert_eq!(move_selection("pageup", 999, 2), 0);
+        assert_eq!(move_selection("down", 999, 0), 0);
+        assert_eq!(move_selection("up", 999, 0), 0);
     }
 }

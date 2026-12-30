@@ -177,10 +177,12 @@ pub(crate) fn render_settings_dialog(
     let base = palette;
     let fp = base.floating();
 
-    let modal_w = (viewport_size.width - px(56.0))
+    let compact = viewport_size.width < px(840.) || viewport_size.height < px(624.);
+    let inset = if compact { px(16.) } else { px(24.) };
+    let modal_w = (viewport_size.width - if compact { px(32.) } else { px(56.) })
         .min(px(780.0))
         .max(px(620.0));
-    let modal_h = (viewport_size.height - px(64.0))
+    let modal_h = (viewport_size.height - if compact { px(32.) } else { px(64.) })
         .min(px(560.0))
         .max(px(420.0));
 
@@ -272,7 +274,7 @@ pub(crate) fn render_settings_dialog(
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(Palette::hsla_alpha(base.muted, 0.72))
+                        .text_color(rgb(base.quiet_text()))
                         .child(if cfg!(target_os = "macos") {
                             "⌘,"
                         } else {
@@ -356,7 +358,7 @@ pub(crate) fn render_settings_dialog(
         .size_full()
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
-        .px(px(24.0))
+        .px(inset)
         .pt(px(8.0))
         .pb(px(24.0))
         .flex()
@@ -678,7 +680,7 @@ pub(crate) fn render_settings_dialog(
                         .items_center()
                         .justify_between()
                         .text_size(px(12.5))
-                        .text_color(Palette::hsla_alpha(fp.muted, 0.78))
+                        .text_color(rgb(fp.quiet_text()))
                         .child(tr(lang, "settings.preview_label"))
                         .child(format!(
                             "{} · {:.0}px / {:.2}",
@@ -1165,7 +1167,7 @@ pub(crate) fn render_settings_dialog(
                                 .child(
                                     div()
                                         .text_size(px(12.5))
-                                        .text_color(Palette::hsla_alpha(fp.muted, 0.78))
+                                        .text_color(rgb(fp.quiet_text()))
                                         .child(tr(lang, "settings.img_path_preview")),
                                 )
                                 .child(
@@ -1681,9 +1683,9 @@ pub(crate) fn render_settings_dialog(
         .rounded_br(px(13.0))
         .child(
             div()
-                .px(px(24.0))
-                .pt(px(16.0))
-                .pb(px(12.0))
+                .px(inset)
+                .pt(if compact { px(10.) } else { px(16.) })
+                .pb(if compact { px(8.) } else { px(12.) })
                 .border_b_1()
                 .border_color(Palette::hsla_alpha(fp.edge(), 0.50))
                 .flex()
@@ -1809,7 +1811,7 @@ fn setting_row(
                     d.child(
                         div()
                             .text_size(px(13.0))
-                            .text_color(Palette::hsla_alpha(fp.muted, 0.80))
+                            .text_color(rgb(fp.quiet_text()))
                             .child(desc),
                     )
                 }),

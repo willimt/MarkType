@@ -27,13 +27,7 @@ pub(super) struct Knowledge {
     panel: Option<Panel>,
     last_search: Option<(String, bool, bool)>,
     pub(super) dock_tab: SidePanelTab,
-    dock_links_outgoing: bool,
-    dock_links_key: Option<(usize, u64, bool, usize)>,
-    dock_links_job: Option<Arc<()>>,
-    dock_links_result: Option<Result<search::Results, String>>,
-    dock_search_input: Option<Entity<InputState>>,
-    dock_search_job: Option<Arc<()>>,
-    dock_search_result: Option<Result<search::Results, String>>,
+    dock: dock::Dock,
 }
 
 impl Knowledge {
@@ -208,6 +202,16 @@ impl Workbench {
     }
 
     fn open_knowledge(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_knowledge_with_query(page, None, window, cx);
+    }
+
+    fn open_knowledge_with_query(
+        &mut self,
+        page: Page,
+        query: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.knowledge.is_committing() || self.save_prompt_open || self.tabs.is_empty() {
             return;
         }
@@ -237,15 +241,7 @@ impl Workbench {
             }
             Page::Links { .. } => {
                 if tab.path.is_none() {
-                    self.show_toast(
-                        FeedbackTone::Info,
-                        label(
-                            en,
-                            "Save this document to resolve its links.",
-                            "请先保存当前文稿，再查看它的链接。",
-                        ),
-                        cx,
-                    );
+                    self.show_toast(FeedbackTone::Info, search::unsaved_links_message(en), cx);
                     return;
                 }
                 (
@@ -272,11 +268,35 @@ impl Workbench {
                     );
                     return;
                 };
-                if self.preview || tab.is_dirty(cx) || tab.writer.read(cx).read_only || tab.conflict
-                {
-                    self.show_toast(FeedbackTone::Warning, label(en,
-                        "Resolve conflicts, leave reading mode and save this file before renaming.",
-                        "请先解决冲突，退出只读模式并保存当前文稿，再重命名。"), cx);
+                let blocked = if self.preview {
+                    Some(label(
+                        en,
+                        "Open the workspace in a regular window to rename files.",
+                        "预览窗口不能改名。请在普通窗口打开工作区。",
+                    ))
+                } else if tab.conflict {
+                    Some(label(
+                        en,
+                        "Resolve the file conflict before renaming.",
+                        "请先解决文件冲突，再重命名。",
+                    ))
+                } else if tab.writer.read(cx).read_only {
+                    Some(label(
+                        en,
+                        "Leave reading mode before renaming this file.",
+                        "请先退出只读模式，再重命名。",
+                    ))
+                } else if tab.is_dirty(cx) {
+                    Some(label(
+                        en,
+                        "Save your changes before renaming.",
+                        "请先保存当前文稿，再重命名。",
+                    ))
+                } else {
+                    None
+                };
+                if let Some(message) = blocked {
+                    self.show_toast(FeedbackTone::Warning, message, cx);
                     return;
                 }
                 let initial = self
@@ -307,7 +327,7 @@ impl Workbench {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(hint)
-                .default_value(value)
+                .default_value(query.unwrap_or(value))
         });
         cx.subscribe_in(&input, window, |wb, input, event: &InputEvent, w, cx| {
             if wb.overlay == OverlayKind::Knowledge
@@ -355,8 +375,7 @@ impl Workbench {
         let page = panel.page.clone();
         let query = panel.input.read(cx).value().to_string();
         if let Page::Search { case, regex } = &page {
-            self.knowledge.last_search =
-                (!query.is_empty()).then(|| (query.clone(), *case, *regex));
+            self.knowledge.last_search = Some((query.clone(), *case, *regex));
         }
         let ws = panel.workspace.clone();
         panel.job = None;

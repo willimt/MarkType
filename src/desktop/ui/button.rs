@@ -103,7 +103,8 @@ impl RenderOnce for UiButton {
                 ButtonScale::Sm => Size::Small,
                 ButtonScale::Md => Size::Medium,
             })
-            .disabled(self.disabled);
+            .disabled(self.disabled)
+            .tab_stop(!self.disabled);
 
         if let Some(ic) = self.icon {
             btn = btn.icon(ic);
@@ -129,9 +130,12 @@ impl RenderOnce for UiButton {
             ButtonTone::Danger => btn.danger(),
         };
 
-        if let Some(cb) = self.on_click {
+        if !self.disabled
+            && let Some(cb) = self.on_click
+        {
             btn = btn.on_click(move |ev, w, cx| cb(ev, w, cx));
         }
-        btn.when(self.full_width, |b| b.w_full()).cursor_pointer()
+        btn.when(self.full_width, |b| b.w_full())
+            .when(!self.disabled, |b| b.cursor_pointer())
     }
 }

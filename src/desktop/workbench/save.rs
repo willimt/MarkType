@@ -8,6 +8,59 @@ const AUTO_SAVE_IDLE: Duration = Duration::from_millis(800);
 const AUTO_SAVE_MAX_INTERVAL: Duration = Duration::from_secs(5);
 const AUTO_SAVE_HISTORY_INTERVAL: Duration = Duration::from_secs(60);
 
+/// A history restore belongs to the editor until the user explicitly saves it.
+/// Track the boundary in both directions so undo resumes auto-save and redo
+/// pauses it again. Retain no additional copies of potentially large drafts.
+pub(super) struct RestoreGuard {
+    before: (usize, String),
+    restored: (usize, String),
+    revision: u64,
+    paused: bool,
+}
+
+impl RestoreGuard {
+    pub(super) fn new(before: &str, restored: &str, revision: u64) -> Self {
+        let stamp = |s: &str| (s.len(), crate::storage::sha256_hex(s.as_bytes()));
+        Self {
+            before: stamp(before),
+            restored: stamp(restored),
+            revision,
+            paused: true,
+        }
+    }
+
+    pub(super) fn observe(&mut self, doc: &crate::mv_core::document::Document) {
+        if self.revision == doc.revision() {
+            return;
+        }
+        self.revision = doc.revision();
+        let target = if self.paused {
+            &self.before
+        } else {
+            &self.restored
+        };
+        if doc.source().len() == target.0
+            && crate::storage::sha256_hex(doc.source().as_bytes()) == target.1
+        {
+            self.paused = !self.paused;
+        }
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.paused
+    }
+}
+
+impl TabState {
+    pub(super) fn needs_manual_save(&self) -> bool {
+        self.recovered
+            || self
+                .restore_guard
+                .as_ref()
+                .is_some_and(RestoreGuard::paused)
+    }
+}
+
 fn auto_save_ready(first_dirty: Option<Instant>, last_edit: Option<Instant>, now: Instant) -> bool {
     let (Some(first), Some(last)) = (first_dirty, last_edit) else {
         return false;
@@ -110,7 +163,11 @@ impl Workbench {
             .iter()
             .enumerate()
             .filter_map(|(idx, tab)| {
-                (tab.path.is_some() && !tab.conflict && tab.is_dirty(cx)).then_some(idx)
+                (tab.path.is_some()
+                    && !tab.conflict
+                    && !tab.needs_manual_save()
+                    && tab.is_dirty(cx))
+                .then_some(idx)
             })
             .collect();
         if candidates.is_empty() {
@@ -143,8 +200,6 @@ impl Workbench {
                 .is_none_or(|t| now.duration_since(t) >= AUTO_SAVE_HISTORY_INTERVAL);
             let prior = if !self.prefs.local_history || !history_due {
                 None
-            } else if self.tabs[idx].recovered {
-                read_markdown_file(&path).ok().map(|d| d.text)
             } else if self.tabs[idx].saved.text != text {
                 Some(self.tabs[idx].saved.text.clone())
             } else {
@@ -159,7 +214,12 @@ impl Workbench {
             );
             match result {
                 Ok(snapshot) => {
+                    // Undo can return to a dirty pre-restore draft. Auto-saving
+                    // that draft must not make a subsequent redo write history
+                    // to disk without the user's explicit approval.
+                    let guard = self.tabs[idx].restore_guard.take();
                     self.tabs[idx].mark_saved(snapshot, text, cx);
+                    self.tabs[idx].restore_guard = guard;
                     self.dirty_since = Some(Instant::now());
                     if let Some(original) = prior {
                         self.tabs[idx].last_auto_history_at = Some(now);
@@ -480,6 +540,9 @@ impl Workbench {
             && dest.starts_with(root)
         {
             self.refresh_folder(cx);
+        } else {
+            // Save As also changes relative links when no folder is open.
+            self.knowledge.invalidate_dock();
         }
         Ok(())
     }
@@ -541,6 +604,33 @@ mod tests {
             SaveStep::Failed(5, _)
         ));
         assert_eq!(queue.remaining, [7]);
+    }
+
+    #[test]
+    fn restore_stays_manual_through_edits_and_redo_but_not_undo() {
+        use crate::mv_core::document::Document;
+        let mut doc = Document::new("当前未保存");
+        let mut guard = RestoreGuard::new(doc.source(), "历史版本一", doc.revision());
+        doc.replace(0..doc.source().len(), "历史版本一").unwrap();
+        guard.observe(&doc);
+        assert!(guard.paused());
+        doc.replace(0..3, "修").unwrap();
+        guard.observe(&doc);
+        assert!(guard.paused(), "same length as the previous document");
+        assert!(doc.undo());
+        guard.observe(&doc);
+        assert!(guard.paused());
+        assert!(doc.undo());
+        guard.observe(&doc);
+        assert!(!guard.paused());
+        assert!(doc.redo());
+        guard.observe(&doc);
+        assert!(guard.paused());
+        assert!(doc.undo());
+        guard.observe(&doc);
+        doc.replace(0..3, "新").unwrap();
+        guard.observe(&doc);
+        assert!(!guard.paused());
     }
 
     #[test]

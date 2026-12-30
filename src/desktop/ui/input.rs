@@ -49,7 +49,7 @@ impl RenderOnce for UiTextField {
         }
         if self.search {
             let icon_size = if self.small { 13.0 } else { 14.0 };
-            let icon_color = theme.colors.muted_foreground.opacity(0.72);
+            let icon_color = theme.colors.muted_foreground;
             input = input
                 .prefix(
                     svg()

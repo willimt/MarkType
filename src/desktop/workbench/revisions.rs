@@ -1,7 +1,7 @@
 //! Local text checkpoints live outside the workspace. A restore edits the
 //! current buffer, never the file on disk. No images or credentials are copied.
 use super::*;
-use crate::desktop::ui::ButtonScale;
+use crate::desktop::ui::{ButtonScale, UiSwitch};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
@@ -371,14 +371,23 @@ impl Workbench {
             return;
         }
         if let Some(old) = self.revisions.old.take() {
+            let tab = &self.tabs[self.active_tab];
+            // Preserve the first boundary across consecutive restores.
+            let guard = (!tab.needs_manual_save()).then(|| {
+                let doc = &tab.writer.read(cx).editor.document;
+                save::RestoreGuard::new(doc.source(), &old, doc.revision())
+            });
             if self.apply_tool_edit(old.clone(), w, cx) {
+                if let Some(guard) = guard {
+                    self.tabs[self.active_tab].restore_guard = Some(guard);
+                }
                 self.revisions = Revisions::default();
                 self.close_tools(w, cx);
                 self.show_toast(
                     FeedbackTone::Info,
                     self.tool_text(
-                        "已恢复到编辑器，可撤销。保存后才会写入文件。",
-                        "Restored in editor. Undo or save to disk.",
+                        "已恢复到编辑器。按 Ctrl+S 写入文件，或按 Ctrl+Z 撤销恢复。",
+                        "Restored in the editor. Press Ctrl+S to save or Ctrl+Z to undo.",
                     ),
                     cx,
                 );
@@ -407,7 +416,7 @@ impl Workbench {
     pub(super) fn render_revisions(
         &self,
         pal: Palette,
-        _w: &mut Window,
+        window: &mut Window,
         cx: &Context<Self>,
     ) -> UiDialog {
         let state = &self.revisions;
@@ -425,13 +434,32 @@ impl Workbench {
                     .is_some_and(|old| old != t.writer.read(cx).markdown_source())
         });
         let host = cx.entity();
-        let mut dialog=UiDialog::new("history",self.tool_text("本地版本历史","Local history"),pal)
-            .width(828.).on_dismiss(move|w,c|host.update(c,|wb,c|wb.close_tools(w,c)))
-            .child(div().flex().items_center().justify_between().gap(px(12.))
-                .child(div().flex_1().text_size(px(12.5)).text_color(rgb(pal.muted)).child(
-                    self.tool_text("保存时在本机保留上一版正文。每个文件最多 30 版、64 MiB，不含图片附件。","Keep the previous text on save. Up to 30 versions or 64 MiB per file, excluding images.")))
-                .child(UiButton::new("history-auto",if enabled{self.tool_text("自动记录已开","Auto-save on")}else{self.tool_text("自动记录已关","Auto-save off")},pal)
-                    .on_click(cx.listener(|wb,_,_,c|{wb.prefs.local_history = !wb.prefs.local_history;wb.persist_prefs();c.notify();}))));
+        let toggle = cx.entity();
+        let mut dialog = UiDialog::new(
+            "history",
+            self.tool_text("本地版本历史", "Local history"),
+            pal,
+        )
+        .width(828.)
+        .on_dismiss(move |w, c| host.update(c, |wb, c| wb.close_tools(w, c)))
+        .child(
+            div().flex().items_center().gap(px(16.))
+                .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(rgb(pal.muted)).child(
+                    self.tool_text(
+                        "保存时在本机保留上一版正文。每个文件最多 30 版、64 MiB，不含图片附件。",
+                        "Keep the previous text on save. Up to 30 versions or 64 MiB per file, excluding images.",
+                    ),
+                ))
+                .child(UiSwitch::new("history-auto", enabled)
+                    .label(self.tool_text("自动记录历史", "Record history"))
+                    .on_toggle(move |enabled, _, c| {
+                        toggle.update(c, |wb, c| {
+                            wb.prefs.local_history = enabled;
+                            wb.persist_prefs();
+                            c.notify();
+                        });
+                    })),
+        );
         if let Some(err) = state.error.as_ref() {
             dialog = dialog.child(UiInlineNotice::new(FeedbackTone::Error, err.clone(), pal));
         }
@@ -443,8 +471,8 @@ impl Workbench {
                 )
             } else {
                 self.tool_text(
-                    "将文稿保存为本地文件后即可创建版本。",
-                    "Save this document to a local file to start recording history.",
+                    "保存为本地文件后即可创建版本。预览窗口不记录历史。",
+                    "Save to a local file to start recording history. History is disabled in preview windows.",
                 )
             }));
         } else {
@@ -514,7 +542,9 @@ impl Workbench {
                     div()
                         .flex()
                         .gap(px(10.))
-                        .h(px(308.))
+                        .h(px(
+                            (f32::from(window.viewport_size().height) - 312.).clamp(148., 340.)
+                        ))
                         .child(picks)
                         .child(diff),
                 )

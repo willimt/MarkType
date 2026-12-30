@@ -8,27 +8,91 @@ use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+type WeakAction = Weak<dyn Fn(&mut Window, &mut App)>;
+
+/// Menus rebuild their visible rows on every frame. Weak callbacks let
+/// keyboard activation reuse the live row action without retaining its owner.
+#[derive(Default)]
+pub(crate) struct MenuNavigation {
+    scroll: ScrollHandle,
+    selected: Cell<Option<usize>>,
+    trigger: Cell<Option<usize>>,
+    actions: RefCell<Vec<(usize, bool, WeakAction)>>,
+}
+
+impl MenuNavigation {
+    pub fn reset(&self) {
+        if self.selected.get().is_none() && self.actions.borrow().is_empty() {
+            return;
+        }
+        self.selected.set(None);
+        self.trigger.set(None);
+        self.actions.borrow_mut().clear();
+        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+    }
+
+    pub fn select(&self, index: usize) {
+        self.selected.set(Some(index));
+        self.scroll.scroll_to_item(index);
+    }
+
+    pub fn move_selection(&self, forward: bool) {
+        let actions = self.actions.borrow();
+        if actions.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .get()
+            .and_then(|index| actions.iter().position(|row| row.0 == index));
+        let next = match (current, forward) {
+            (Some(i), true) => (i + 1) % actions.len(),
+            (Some(i), false) => (i + actions.len() - 1) % actions.len(),
+            (None, true) => 0,
+            (None, false) => actions.len() - 1,
+        };
+        self.select(actions[next].0);
+    }
+
+    pub fn action(&self, submenu_only: bool) -> Option<UiCb> {
+        let index = self.selected.get()?;
+        self.actions
+            .borrow()
+            .iter()
+            .find(|(i, sub, _)| *i == index && (!submenu_only || *sub))
+            .and_then(|(_, _, action)| action.upgrade())
+    }
+
+    pub fn trigger_y(&self) -> Option<f32> {
+        let bounds = self.scroll.bounds_for_item(self.trigger.get()?)?;
+        Some(f32::from(bounds.top() + self.scroll.offset().y))
+    }
+}
 
 #[derive(IntoElement)]
 pub(crate) struct UiMenu {
     id: ElementId,
     width: f32,
     max_height: Option<f32>,
-    scroll: Option<ScrollHandle>,
     palette: Palette,
     rows: Vec<AnyElement>,
+    navigation: Rc<MenuNavigation>,
 }
 
 impl UiMenu {
-    pub fn new(id: impl Into<ElementId>, palette: Palette) -> Self {
+    pub fn new(id: impl Into<ElementId>, palette: Palette, nav: &Rc<MenuNavigation>) -> Self {
+        nav.actions.borrow_mut().clear();
+        nav.trigger.set(None);
         Self {
             id: id.into(),
             width: 230.0,
             max_height: None,
-            scroll: None,
             palette,
             rows: Vec::new(),
+            navigation: nav.clone(),
         }
     }
 
@@ -37,18 +101,33 @@ impl UiMenu {
         self
     }
 
+    pub fn panel_width(&self) -> f32 {
+        self.width
+    }
+
     pub fn max_height(mut self, max_h: f32) -> Self {
         self.max_height = Some(max_h);
         self
     }
 
-    pub fn track_scroll(mut self, scroll: &ScrollHandle) -> Self {
-        self.scroll = Some(scroll.clone());
-        self
-    }
-
-    pub fn item(mut self, el: impl IntoElement) -> Self {
-        self.rows.push(el.into_any_element());
+    pub fn item(mut self, mut row: UiMenuRow) -> Self {
+        let nav = &self.navigation;
+        if !row.disabled
+            && let Some(action) = &row.on_click
+        {
+            let index = self.rows.len();
+            let submenu = row.submenu.is_some();
+            if submenu && row.active {
+                nav.trigger.set(Some(index));
+            }
+            nav.actions
+                .borrow_mut()
+                .push((index, submenu, Rc::downgrade(action)));
+            if let Some(selected) = nav.selected.get() {
+                row.active = selected == index || (submenu && row.active);
+            }
+        }
+        self.rows.push(row.into_any_element());
         self
     }
 
@@ -57,6 +136,7 @@ impl UiMenu {
         self.rows.push(
             div()
                 .h(px(1.0))
+                .flex_shrink_0()
                 .my(px(4.0))
                 .bg(Palette::hsla_alpha(fp.border, 0.52))
                 .into_any_element(),
@@ -95,15 +175,12 @@ impl RenderOnce for UiMenu {
             menu = menu.child(r);
         }
         if let Some(mh) = self.max_height {
-            if let Some(handle) = self.scroll.as_ref() {
-                menu.max_h(px(mh))
-                    .overflow_y_scroll()
-                    .track_scroll(handle)
-                    .vertical_scrollbar(handle)
-                    .into_any_element()
-            } else {
-                menu.max_h(px(mh)).overflow_y_scrollbar().into_any_element()
-            }
+            let handle = &self.navigation.scroll;
+            menu.max_h(px(mh))
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .vertical_scrollbar(handle)
+                .into_any_element()
         } else {
             menu.into_any_element()
         }
@@ -123,7 +200,7 @@ pub(crate) struct UiMenuRow {
     active: bool,
     danger: bool,
     checked: bool,
-    submenu: bool,
+    submenu: Option<bool>,
     disabled: bool,
     palette: Palette,
     on_click: Option<UiCb>,
@@ -142,7 +219,7 @@ impl UiMenuRow {
             active: false,
             danger: false,
             checked: false,
-            submenu: false,
+            submenu: None,
             disabled: false,
             palette,
             on_click: None,
@@ -185,8 +262,8 @@ impl UiMenuRow {
         self
     }
 
-    pub fn submenu(mut self, submenu: bool) -> Self {
-        self.submenu = submenu;
+    pub fn submenu(mut self, opens_left: bool) -> Self {
+        self.submenu = Some(opens_left);
         self
     }
 
@@ -227,9 +304,9 @@ impl RenderOnce for UiMenuRow {
             fp.muted
         };
         let text_color = if self.danger {
-            fp.danger
+            fp.text_on_tint(fp.danger)
         } else if self.active {
-            fp.accent
+            fp.text_on_tint(fp.accent)
         } else {
             fp.ink
         };
@@ -246,7 +323,9 @@ impl RenderOnce for UiMenuRow {
             .when(self.disabled, |d| d.opacity(0.45))
             .when(!self.disabled, |d| {
                 d.cursor_pointer()
-                    .when(self.active && !self.danger, |d| d.bg(active_bg))
+                    .when(self.active, |d| {
+                        d.bg(if self.danger { hover_bg } else { active_bg })
+                    })
                     .hover(move |s| s.bg(hover_bg))
                     .active(move |s| s.bg(pressed_bg))
             });
@@ -286,13 +365,13 @@ impl RenderOnce for UiMenuRow {
         );
 
         row = row.child(left);
-        if self.shortcut.is_some() || self.checked || self.submenu {
+        if self.shortcut.is_some() || self.checked || self.submenu.is_some() {
             let mut right = div().flex_shrink_0().flex().items_center().gap(px(6.0));
             if let Some(sc) = self.shortcut {
                 right = right.child(
                     div()
-                        .text_size(px((ui_sz - 1.5).max(11.0)))
-                        .text_color(Palette::hsla_alpha(fp.muted, 0.85))
+                        .text_size(px((ui_sz - 1.).max(12.)))
+                        .text_color(Palette::hsla(fp.quiet_text()))
                         .child(sc),
                 );
             }
@@ -302,15 +381,45 @@ impl RenderOnce for UiMenuRow {
                         .with_size(px(13.0))
                         .text_color(Palette::hsla(fp.accent)),
                 );
-            } else if self.submenu {
+            } else if let Some(opens_left) = self.submenu {
                 right = right.child(
-                    crate::desktop::assets::icon("chevron-right")
-                        .with_size(px(13.0))
-                        .text_color(Palette::hsla_alpha(fp.muted, 0.78)),
+                    crate::desktop::assets::icon(if opens_left {
+                        "chevron-left"
+                    } else {
+                        "chevron-right"
+                    })
+                    .with_size(px(13.0))
+                    .text_color(Palette::hsla(fp.muted)),
                 );
             }
             row = row.child(right);
         }
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_skips_separators_wraps_and_does_not_keep_actions_alive() {
+        let nav = MenuNavigation::default();
+        let action: UiCb = Rc::new(|_, _| {});
+        nav.actions.borrow_mut().extend([
+            (0, false, Rc::downgrade(&action)),
+            (3, true, Rc::downgrade(&action)),
+        ]);
+        nav.move_selection(true);
+        assert_eq!(nav.selected.get(), Some(0));
+        assert!(nav.action(true).is_none());
+        nav.move_selection(false);
+        assert_eq!(nav.selected.get(), Some(3));
+        assert!(nav.action(true).is_some());
+        drop(action);
+        assert!(nav.action(false).is_none());
+        nav.reset();
+        nav.move_selection(true);
+        assert!(nav.selected.get().is_none());
     }
 }

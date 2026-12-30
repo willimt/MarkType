@@ -61,6 +61,10 @@ impl RenderOnce for UiDialog {
         let pal = self.palette;
         let fp = pal.floating();
         let viewport = window.viewport_size();
+        let compact = viewport.height < px(620.);
+        let inset = if compact { 16. } else { 24. };
+        let gap = if compact { 10. } else { 16. };
+        let divider_gap = if compact { 8. } else { 12. };
         let dismiss = self.on_backdrop_click;
         let close_cb = dismiss.clone();
         let title_sz = (f32::from(cx.theme().font_size) + 2.5).clamp(15.0, 18.0);
@@ -75,17 +79,17 @@ impl RenderOnce for UiDialog {
             .border_1()
             .border_color(pal.floating_border())
             .shadow_lg()
-            .p(px(24.0))
+            .p(px(inset))
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(gap))
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation()
             })
             .child(
                 div()
                     .flex_shrink_0()
-                    .pb(px(12.0))
+                    .pb(px(divider_gap))
                     .border_b_1()
                     .border_color(Palette::hsla_alpha(fp.border, 0.52))
                     .flex()
@@ -121,9 +125,11 @@ impl RenderOnce for UiDialog {
         let mut body = div()
             .id("dialog-body")
             .min_h_0()
+            .min_w_0()
+            .p(px(2.))
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(gap))
             .overflow_y_scrollbar();
         for child in self.children {
             body = body.child(div().flex_shrink_0().w_full().child(child));
@@ -138,7 +144,7 @@ impl RenderOnce for UiDialog {
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
-                .pt(px(12.0))
+                .pt(px(divider_gap))
                 .border_t_1()
                 .border_color(Palette::hsla_alpha(fp.border, 0.52));
             for f in self.footer {

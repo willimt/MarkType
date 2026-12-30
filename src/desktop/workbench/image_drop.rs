@@ -4,7 +4,7 @@
 use super::image_tools::{MAX_SOURCE_BYTES, UploadOptions};
 use super::s3_config::SessionKeys;
 use super::*;
-use crate::desktop::{media::MAX_IMAGE_BYTES, s3};
+use crate::desktop::{media::MAX_IMAGE_BYTES, s3, writer::UploadAnchor};
 use crate::preferences::S3Settings;
 use crate::preferences::{ImageDestination, StorageProvider};
 use gpui_kit::EntityId;
@@ -55,6 +55,7 @@ impl ImageDrops {
             job.stopped.store(true, Ordering::Release);
         }
         for (_, mut request) in self.waiting.drain(..) {
+            request.anchor = None;
             request.error = Some(storage_changed_message(english).into());
             self.ready.push_back(request);
         }
@@ -77,12 +78,16 @@ impl ImageDrops {
         active + waiting + retained >= MAX_PENDING_SCREENSHOTS
     }
 
-    // Consecutive pastes at an unchanged caret may advance together. Never
-    // rebase a request across a user edit, tab change, or a different selection.
-    fn advance_queue(&mut self, before: InsertPoint, after: InsertPoint) {
+    // Consecutive pastes at an unchanged caret may advance together. If
+    // typing moved the caret, another insertion at the same old gap could
+    // reverse their order. Leave the later batch for review in that case.
+    fn advance_queue(&mut self, before: InsertPoint, after: Option<InsertPoint>) {
         for (_, request) in &mut self.waiting {
             if request.target == before {
-                request.target = after;
+                if let Some(after) = after {
+                    request.target = after;
+                }
+                request.anchor = None;
             }
         }
     }
@@ -92,6 +97,7 @@ impl ImageDrops {
 struct InsertPoint {
     owner: EntityId,
     revision: u64,
+    edit_epoch: u64,
     prose_revision: Option<u64>,
     selection: (usize, usize),
 }
@@ -116,6 +122,7 @@ impl InsertPoint {
         Some(Self {
             owner: tab.writer.entity_id(),
             revision: writer.editor.document.revision(),
+            edit_epoch: writer.edit_epoch,
             prose_revision,
             selection,
         })
@@ -211,38 +218,7 @@ pub(crate) struct DroppedImages {
     pasted: bool,
     error: Option<String>,
     upload_options: UploadOptions,
-    placeholder: Option<(EntityId, String)>,
-}
-
-static UPLOAD_PLACEHOLDER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn next_placeholder_url() -> String {
-    let n = UPLOAD_PLACEHOLDER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    format!("#marktype-upload-{n}")
-}
-
-fn replace_upload_placeholder(
-    source: &str,
-    token_url: &str,
-    links: &[(String, String)],
-) -> Option<String> {
-    let tail = format!("]({token_url})");
-    let close_alt = source.find(&tail)?;
-    let start = source[..close_alt].rfind("![")?;
-    if source[start..close_alt].contains(['\r', '\n']) {
-        return None;
-    }
-    let end = close_alt + tail.len();
-    let replacement = links
-        .iter()
-        .map(|(alt, url)| format!("![{alt}]({url})"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let mut out = String::with_capacity(source.len() + replacement.len());
-    out.push_str(&source[..start]);
-    out.push_str(&replacement);
-    out.push_str(&source[end..]);
-    Some(out)
+    anchor: Option<UploadAnchor>,
 }
 
 impl DroppedImages {
@@ -256,7 +232,7 @@ impl DroppedImages {
             pasted: false,
             error: None,
             upload_options: UploadOptions::default(),
-            placeholder: None,
+            anchor: None,
         }
     }
 
@@ -267,7 +243,7 @@ impl DroppedImages {
             pasted: true,
             error: None,
             upload_options: UploadOptions::default(),
-            placeholder: None,
+            anchor: None,
         }
     }
 
@@ -308,6 +284,19 @@ impl DroppedImages {
         !self.items.is_empty() && self.failed() == 0 && current == Some(self.target)
     }
 
+    fn can_use_anchor(&self, current: Option<InsertPoint>) -> bool {
+        self.anchor.is_some()
+            && !self.items.is_empty()
+            && self.failed() == 0
+            && current.is_some_and(|point| {
+                point.owner == self.target.owner
+                    && point.edit_epoch == self.target.edit_epoch
+                    && point.selection.0 == point.selection.1
+                    && point.revision != self.target.revision
+                    && point.prose_revision.is_some() == self.target.prose_revision.is_some()
+            })
+    }
+
     fn links(&self) -> Links {
         self.items
             .iter()
@@ -330,7 +319,7 @@ impl DroppedImages {
             pasted: self.pasted,
             error: None,
             upload_options: self.upload_options,
-            placeholder: None,
+            anchor: None,
         };
         for item in &self.items {
             match item.resolve_link(false, english, &mut save) {
@@ -463,6 +452,23 @@ fn is_image_batch(paths: &[PathBuf]) -> bool {
     !paths.is_empty() && paths.iter().all(|p| is_image_path(p) && !p.is_dir())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileOrigin {
+    Picker,
+    Clipboard,
+}
+
+impl FileOrigin {
+    fn preferred(self, preference: ImageDestination) -> ImageDestination {
+        match self {
+            // The file picker explicitly promises local insertion, independent
+            // of the user's drop and clipboard upload preferences.
+            Self::Picker => ImageDestination::Local,
+            Self::Clipboard => preference,
+        }
+    }
+}
+
 fn paste_destination(
     preferred: ImageDestination,
     configured: impl FnOnce() -> bool,
@@ -475,10 +481,11 @@ fn paste_destination(
 }
 
 impl Workbench {
-    // File picker and Explorer clipboard files always stay local. Use the
+    // Explorer clipboard files use the configured paste destination. Use the
     // same validation as drops, with one undo entry for a whole batch.
-    pub(super) fn handle_paste_image_files(
+    pub(super) fn insert_image_files(
         &mut self,
+        origin: FileOrigin,
         paths: Vec<PathBuf>,
         owner: EntityId,
         window: &mut Window,
@@ -490,7 +497,7 @@ impl Workbench {
         if !self.can_open_external_paths() || paths.is_empty() {
             return;
         }
-        let preferred = self.prefs.image_destination;
+        let preferred = origin.preferred(self.prefs.image_destination);
         let en = self.prefs.language.is_english();
         let destination = paste_destination(preferred, || {
             s3::validate(&self.prefs.s3, en).is_ok() && self.s3_keys(&self.prefs.s3).is_ok()
@@ -545,20 +552,16 @@ impl Workbench {
         let destination = paste_destination(preferred, || {
             s3::validate(&self.prefs.s3, en).is_ok() && self.s3_keys(&self.prefs.s3).is_ok()
         });
-        if destination == ImageDestination::Local {
-            if preferred == ImageDestination::Remote {
-                self.show_toast(
-                    FeedbackTone::Warning,
-                    label(
-                        en,
-                        "远程存储尚未配置完整，截图将保存到本地。",
-                        "Remote storage is not configured. Saving this image locally.",
-                    ),
-                    cx,
-                );
-            }
-            self.save_pasted_image_locally(&payload, owner, window, cx);
-            return;
+        if destination == ImageDestination::Local && preferred == ImageDestination::Remote {
+            self.show_toast(
+                FeedbackTone::Warning,
+                label(
+                    en,
+                    "远程存储尚未配置完整，截图将保存到本地。",
+                    "Remote storage is not configured. Saving this image locally.",
+                ),
+                cx,
+            );
         }
         self.route_images(
             DroppedImages::clipboard(target, payload),
@@ -635,9 +638,15 @@ impl Workbench {
     ) {
         let target = retry_at.unwrap_or(request.target);
         if InsertPoint::current(self, cx) != Some(target) {
-            if retry_at.is_some() {
-                self.image_drops.ready.push_front(request.clone());
-            }
+            let mut retained = request.clone();
+            retained.anchor = None;
+            retained.error = Some(label(
+                self.prefs.language.is_english(),
+                "插入位置已改变。请选择可编辑的文稿，再从「上传结果」插入。",
+                "The insertion point changed. Choose an editable document, then open Upload results.",
+            ).to_owned());
+            self.image_drops.ready.push_front(retained);
+            self.open_upload_results(cx);
             return;
         }
         let en = self.prefs.language.is_english();
@@ -678,9 +687,18 @@ impl Workbench {
         if let Some(error) = &failed.error {
             self.show_toast(FeedbackTone::Error, error.clone(), cx);
         }
-        if retry_at.is_some() && !failed.items.is_empty() {
-            self.image_drops.ready.push_front(failed);
+        if failed.items.is_empty() {
+            return;
         }
+        if retry_at.is_some() {
+            self.image_drops.ready.push_front(failed);
+        } else {
+            // Retain the bitmap if writing the file failed. A partial local
+            // batch may already have inserted the successful items.
+            failed.target = InsertPoint::current(self, cx).unwrap_or(target);
+            self.overlay = OverlayKind::ImageDrop(Rc::new(failed));
+        }
+        cx.notify();
     }
 
     fn upload_dropped_images(
@@ -707,27 +725,40 @@ impl Workbench {
             return;
         }
         request.error = None;
-        if request.placeholder.is_none()
-            && InsertPoint::current(self, cx) == Some(request.target)
-            && let Some(tab) = self.tabs.get(self.active_tab)
-            && tab.writer.entity_id() == request.target.owner
-        {
-            let token_url = next_placeholder_url();
-            let alt = label(en, "正在上传图片…", "Uploading image…");
-            let inserted = tab.writer.update(cx, |w, cx| {
-                w.insert_image_markdown(alt, &token_url, window, cx)
-            });
-            if inserted {
-                request.placeholder = Some((request.target.owner, token_url));
-                if let Some(after) = InsertPoint::current(self, cx) {
-                    self.image_drops.advance_queue(request.target, after);
-                    request.target = after;
-                }
-            }
-        }
+        // An unchanged caret can accept a normal paste. With surrounding
+        // edits only a surviving, request-owned gap may receive the result.
+        request.anchor = if InsertPoint::current(self, cx) == Some(request.target) {
+            self.tabs[self.active_tab]
+                .writer
+                .update(cx, |w, _| w.upload_anchor(request.pasted))
+        } else {
+            None
+        };
         self.image_drops.waiting.push_back((settings, request));
         self.start_next_upload(window, cx);
         cx.notify();
+    }
+
+    fn upload_result_hint(&self, failed: bool) -> String {
+        let en = self.prefs.language.is_english();
+        let mut shortcut = self.format_shortcut_hint("command_palette");
+        if shortcut.is_empty() {
+            shortcut = tr(self.prefs.language, "menu.command_palette");
+        }
+        match (en, failed) {
+            (true, true) => format!(
+                "Upload incomplete. Open Upload results in {shortcut} to retry or save locally."
+            ),
+            (true, false) => {
+                format!("Uploaded. Open Upload results in {shortcut} to insert or copy links.")
+            }
+            (false, true) => {
+                format!("有图片未上传。在 {shortcut} 中搜索「上传结果」可重试或改存本地。")
+            }
+            (false, false) => {
+                format!("图片已上传。在 {shortcut} 中搜索「上传结果」可插入或复制链接。")
+            }
+        }
     }
 
     fn start_next_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -746,17 +777,10 @@ impl Workbench {
             let (access, secret) = match credentials {
                 Ok(pair) => pair,
                 Err(error) => {
+                    request.anchor = None;
                     request.error = Some(error);
                     self.image_drops.ready.push_back(request);
-                    self.show_toast(
-                        FeedbackTone::Warning,
-                        label(
-                            en,
-                            "请点击「上传结果」检查存储配置或改存本地。",
-                            "Open Upload results to review storage settings or save locally.",
-                        ),
-                        cx,
-                    );
+                    self.show_toast(FeedbackTone::Warning, self.upload_result_hint(true), cx);
                     continue;
                 }
             };
@@ -851,41 +875,6 @@ impl Workbench {
             .is_some_and(|job| job.stopped.load(Ordering::Acquire));
         let en = self.prefs.language.is_english();
         let target = result.target;
-        let placeholder = result.placeholder.take();
-        if let Some((owner, token_url)) = placeholder
-            && let Some(tab) = self.tabs.iter().find(|t| t.writer.entity_id() == owner)
-        {
-            let writer = tab.writer.clone();
-            let links = if !stopped && result.failed() == 0 {
-                result.links()
-            } else {
-                Vec::new()
-            };
-            let source = writer.read(cx).markdown_source().to_owned();
-            if let Some(updated) = replace_upload_placeholder(&source, &token_url, &links) {
-                writer.update(cx, |w, cx| {
-                    let scroll = w.scroll_offset_y();
-                    let head = if w.uses_prose_canvas() {
-                        w.prose.selection().head()
-                    } else {
-                        w.editor.document.selection().head
-                    };
-                    w.replace_document_markdown_cx(&updated, cx);
-                    w.restore_viewport_cx(head, scroll.to_bits(), cx);
-                });
-                if !stopped && result.failed() == 0 {
-                    if self.image_drops.waiting.is_empty() {
-                        self.show_toast(
-                            FeedbackTone::Success,
-                            label(en, "图片已上传并插入。", "Images uploaded and inserted."),
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
-        }
         let still_editing = !stopped
             && self.overlay == OverlayKind::None
             && !self.save_prompt_open
@@ -900,15 +889,21 @@ impl Workbench {
             .then(|| InsertPoint::current(self, cx))
             .flatten();
 
-        if result.can_auto_insert(current)
+        let exact = result.can_auto_insert(current);
+        let inserted = (exact || result.can_use_anchor(current))
             && !self.image_drops.ready.iter().any(|r| r.target == target)
             && self.tabs[self.active_tab].writer.update(cx, |w, cx| {
-                result.insert_links(&result.links(), target, w, window, cx)
-            })
-        {
-            if let Some(after) = InsertPoint::current(self, cx) {
-                self.image_drops.advance_queue(target, after);
-            }
+                if exact {
+                    result.insert_links(&result.links(), target, w, window, cx)
+                } else {
+                    result.anchor.as_ref().is_some_and(|anchor| {
+                        w.finish_anchored_upload(anchor, &result.links(), result.pasted, window, cx)
+                    })
+                }
+            });
+        if inserted {
+            let after = exact.then(|| InsertPoint::current(self, cx)).flatten();
+            self.image_drops.advance_queue(target, after);
             if self.image_drops.waiting.is_empty() {
                 self.show_toast(
                     FeedbackTone::Success,
@@ -919,29 +914,15 @@ impl Workbench {
         } else {
             // Even a complete failure must retain the captured bitmap if the
             // user has switched tabs or changed the clipboard.
+            result.anchor = None;
             let failed = result.failed() > 0;
             self.image_drops.ready.push_back(result);
-            if failed {
-                self.show_toast(
-                    FeedbackTone::Warning,
-                    label(
-                        en,
-                        "有图片未上传。点击「上传结果」重试或改存本地。",
-                        "Some uploads failed. Open Upload results to retry or save locally.",
-                    ),
-                    cx,
-                );
+            let tone = if failed {
+                FeedbackTone::Warning
             } else {
-                self.show_toast(
-                    FeedbackTone::Info,
-                    label(
-                        en,
-                        "请点击状态栏的「上传结果」插入或复制链接。",
-                        "Use Upload results in the status bar to insert or copy links.",
-                    ),
-                    cx,
-                );
-            }
+                FeedbackTone::Info
+            };
+            self.show_toast(tone, self.upload_result_hint(failed), cx);
         }
         cx.notify();
     }
@@ -1022,7 +1003,7 @@ impl Workbench {
                     .text_color(rgb(pal.ink))
                     .child(hint),
             );
-        if needs_config && let Some(error) = &request.error {
+        if let Some(error) = &request.error {
             dialog = dialog.child(UiInlineNotice::new(FeedbackTone::Error, error.clone(), pal));
         }
         dialog
@@ -1064,6 +1045,17 @@ impl Workbench {
             )
     }
 
+    pub(super) fn has_upload_results(&self) -> bool {
+        !self.image_drops.ready.is_empty()
+    }
+
+    pub(super) fn open_upload_results(&mut self, cx: &mut Context<Self>) {
+        if self.can_open_external_paths() && self.has_upload_results() {
+            self.overlay = OverlayKind::ImageUploadResult;
+            cx.notify();
+        }
+    }
+
     pub(super) fn image_upload_status(
         &self,
         pal: Palette,
@@ -1102,12 +1094,7 @@ impl Workbench {
                     .px(px(8.))
                     .text_color(rgb(pal.accent))
                     .child(format!("{caption} ({pending})"))
-                    .on_click(cx.listener(|wb, _, _, cx| {
-                        if wb.can_open_external_paths() && !wb.image_drops.ready.is_empty() {
-                            wb.overlay = OverlayKind::ImageUploadResult;
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(cx.listener(|wb, _, _, cx| wb.open_upload_results(cx))),
             );
         }
         Some(status.into_any_element())
@@ -1142,7 +1129,7 @@ impl Workbench {
             .unwrap_or_else(|| label(en, "原文稿已关闭", "Original document closed").into());
         let entity = cx.entity();
         let mut dialog = UiDialog::new("upload-results-dialog", title, pal)
-            .width(580.)
+            .width(if failed > 0 && count > 0 { 676. } else { 580. })
             .on_dismiss(move |w, c| entity.update(c, |wb, c| wb.dismiss_drop(w, c)))
             .child(
                 div()
@@ -1360,6 +1347,19 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn choosing_files_always_stays_local_even_with_valid_remote_credentials() {
+        use ImageDestination::*;
+        for preference in [Local, Ask, Remote] {
+            let picker = FileOrigin::Picker.preferred(preference);
+            assert_eq!(
+                paste_destination(picker, || panic!("picker must not read keys")),
+                Local
+            );
+            assert_eq!(FileOrigin::Clipboard.preferred(preference), preference);
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn pastes_require_configuration_and_opt_in() {
         use ImageDestination::*;
         assert_eq!(
@@ -1376,6 +1376,7 @@ mod tests {
         InsertPoint {
             owner: EntityId::from(1),
             revision: 5,
+            edit_epoch: 0,
             prose_revision: Some(8),
             selection: (42, 42),
         }
@@ -1633,7 +1634,7 @@ mod tests {
             selection: (62, 62),
             ..caret()
         };
-        state.advance_queue(caret(), after);
+        state.advance_queue(caret(), Some(after));
         assert_eq!(
             state
                 .waiting
@@ -1766,20 +1767,49 @@ mod tests {
         assert_eq!(report.failed(), 1);
     }
 
-    #[test]
-    fn placeholder_replaces_cleanly_even_after_surrounding_edits() {
-        let doc = "Intro paragraph\n\n![Uploading image…](#marktype-upload-7)\n\nMore typing here!";
-        let replaced = replace_upload_placeholder(
-            doc,
-            "#marktype-upload-7",
-            &[("shot".into(), "https://cdn.example.com/1.png".into())],
-        )
-        .unwrap();
-        assert_eq!(
-            replaced,
-            "Intro paragraph\n\n![shot](https://cdn.example.com/1.png)\n\nMore typing here!"
+    #[::core::prelude::v1::test]
+    fn anchored_upload_requires_the_original_editor_mode_and_edit_session() {
+        let mut result = screenshot();
+        let mut doc = crate::mv_core::document::Document::new("正文");
+        result.target.prose_revision = None;
+        result.anchor = Some(UploadAnchor::Source(doc.anchor(0).unwrap()));
+        let here = InsertPoint {
+            revision: 6,
+            ..result.target
+        };
+        assert!(!result.can_use_anchor(Some(here)));
+        result.record(
+            0,
+            Ok(ImageItem::Uploaded(
+                "shot".into(),
+                "https://cdn.example/1.png".into(),
+            )),
         );
-        let cleared = replace_upload_placeholder(doc, "#marktype-upload-7", &[]).unwrap();
-        assert_eq!(cleared, "Intro paragraph\n\n\n\nMore typing here!");
+        assert!(result.can_use_anchor(Some(here)));
+        assert!(!result.can_use_anchor(None)); // read-only, composing, hidden or blocked
+        for changed in [
+            InsertPoint {
+                owner: EntityId::from(2),
+                ..here
+            },
+            InsertPoint {
+                selection: (0, 1),
+                ..here
+            },
+            InsertPoint {
+                edit_epoch: 1,
+                ..here
+            },
+            InsertPoint {
+                prose_revision: Some(42),
+                ..here
+            },
+            InsertPoint {
+                selection: (1, 1),
+                ..result.target
+            },
+        ] {
+            assert!(!result.can_use_anchor(Some(changed)));
+        }
     }
 }

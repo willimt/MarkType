@@ -178,7 +178,9 @@ impl<C: Fn() -> bool> Search<'_, C> {
                 }
             }
             Page::Links { outgoing } => {
-                let current = self.ws.current().path.as_deref().expect("saved document");
+                let Some(current) = self.ws.current().path.as_deref() else {
+                    return Err(unsaved_links_message(self.ws.en).into());
+                };
                 let current_key = links::key(current);
                 let file_matches = self
                     .pattern
@@ -193,6 +195,8 @@ impl<C: Fn() -> bool> Search<'_, C> {
                         missing += usize::from(outgoing);
                         if outgoing
                             && result.missing_links.len() < 100
+                            && (self.pattern.is_match(link.url)
+                                || self.pattern.is_match(&text[link.usage.clone()]))
                             && links::local_target(link.url)
                             && !link.url.trim().is_empty()
                             && !link.url.trim().starts_with(['#', '?'])
@@ -270,12 +274,23 @@ fn name_for_filter(path: Option<&Path>, id: Option<usize>, ws: &Workspace) -> St
         .unwrap_or_default()
 }
 
+pub(super) fn unsaved_links_message(en: bool) -> &'static str {
+    label(
+        en,
+        "Save this document to resolve its links.",
+        "请先保存当前文稿，再查看它的链接。",
+    )
+}
+
 pub(super) fn run(
     ws: &Workspace,
     page: Page,
     query: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Results, String> {
+    if matches!(page, Page::Links { .. }) && ws.current().path.is_none() {
+        return Err(unsaved_links_message(ws.en).into());
+    }
     let regex = matches!(page, Page::Search { regex: true, .. });
     let case = matches!(page, Page::Search { case: true, .. });
     let raw = if regex {
@@ -383,6 +398,20 @@ mod tests {
         case: false,
         regex: false,
     };
+
+    #[test]
+    fn switching_the_links_panel_to_an_untitled_document_needs_a_path() {
+        let ws = Workspace {
+            root: None,
+            active: 1,
+            en: false,
+            open: vec![opened(1, None, "[[missing]]"), opened(2, None, "other")],
+        };
+        for outgoing in [false, true] {
+            let result = run(&ws, Page::Links { outgoing }, "", &|| false);
+            assert!(matches!(result, Err(message) if message == unsaved_links_message(false)));
+        }
+    }
 
     #[test]
     fn unsaved_buffers_override_disk_and_results_are_grouped_with_utf8_offsets() {

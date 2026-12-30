@@ -133,6 +133,16 @@ impl Palette {
         mix_rgb(base, self.accent, if self.dark { 0.20 } else { 0.11 })
     }
 
+    /// Small text needs enough contrast on the elevated, tinted and pressed
+    /// surfaces it is actually drawn on, including in dark themes.
+    pub fn quiet_text(self) -> u32 {
+        mix_rgb(self.muted, self.ink, if self.dark { 0.30 } else { 0.12 })
+    }
+
+    pub fn text_on_tint(self, color: u32) -> u32 {
+        mix_rgb(color, self.ink, if self.dark { 0.45 } else { 0.16 })
+    }
+
     pub fn heading_ink(self) -> u32 {
         if self.dark {
             self.ink
@@ -417,7 +427,7 @@ impl Palette {
             t.mono_font_size = px(ui_scale.clamp(12.0, 14.5));
             t.radius = px(RADIUS_MD);
             t.radius_lg = px(RADIUS_XL);
-            t.focus_ring = false;
+            t.focus_ring = true;
             let c = &mut t.colors;
             c.background = rgb(self.paper).into();
             c.foreground = rgb(self.ink).into();
@@ -429,7 +439,7 @@ impl Palette {
             c.accent = rgb(self.hover).into();
             c.accent_foreground = rgb(self.ink).into();
             c.caret = rgb(self.accent).into();
-            c.ring = self.accent_soft_alpha(if self.dark { 0.68 } else { 0.52 });
+            c.ring = self.accent_soft_alpha(0.86);
             c.selection = self.selection_bg();
             c.drag_border = rgb(self.accent).into();
             c.drop_target = self.accent_soft_alpha(if self.dark { 0.16 } else { 0.10 });
@@ -1395,6 +1405,61 @@ mod tests {
         let la = relative_luminance(a);
         let lb = relative_luminance(b);
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn small_text_stays_readable_on_composited_menu_and_filter_surfaces() {
+        for family in THEME_FAMILIES {
+            for base in [family.light, family.dark] {
+                let fp = base.floating();
+                let tint = |bg, color, dark, light| {
+                    mix_rgb(bg, color, if base.dark { dark } else { light })
+                };
+                for background in [
+                    fp.paper,
+                    fp.hover,
+                    fp.pressed(),
+                    fp.nav_selected_bg(false),
+                    tint(fp.paper, fp.accent, 0.22, 0.12),
+                    tint(fp.paper, fp.ink, 0.06, 0.035),
+                    tint(fp.paper, fp.danger, 0.16, 0.08),
+                    tint(base.paper, base.accent, 0.24, 0.14),
+                ] {
+                    for color in [
+                        fp.ink,
+                        fp.quiet_text(),
+                        fp.text_on_tint(fp.accent),
+                        fp.text_on_tint(fp.danger),
+                    ] {
+                        let ratio = contrast_ratio(color, background);
+                        assert!(
+                            ratio >= 4.5,
+                            "{} {color:06x}/{background:06x}: {ratio}",
+                            fp.id
+                        );
+                    }
+                }
+                assert!(contrast_ratio(base.prose_ink(), base.paper) >= 4.5);
+                for bg in [base.paper, base.surface, base.hover, fp.paper] {
+                    let ring = mix_rgb(bg, base.accent, 0.86);
+                    assert!(contrast_ratio(ring, bg) >= 3., "{} focus", base.id);
+                }
+                for bg in [
+                    base.accent,
+                    base.accent_hover(),
+                    base.accent_pressed(),
+                    base.danger,
+                    base.danger_hover(),
+                    base.danger_pressed(),
+                ] {
+                    assert!(
+                        contrast_ratio(base.on_accent(), bg) >= 4.5,
+                        "{} action",
+                        base.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use std::ops::Range;
 
 impl Writer {
     pub fn format(&mut self, marker: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.read_only {
+        if !self.read_only && self.editor.marked_range().is_none() && self.prose.preedit().is_none()
+        {
             if self.is_prose_mode() {
                 let cmd = match marker {
                     "**" => "toggleBold",
@@ -409,6 +410,7 @@ impl Writer {
     }
     pub fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.read_only {
+            self.edit_epoch = self.edit_epoch.wrapping_add(1);
             self.selected_card = None;
             if self.is_prose_mode() {
                 let changed = if redo {
@@ -606,9 +608,12 @@ impl Writer {
     }
     pub(in crate::desktop) fn has_selection(&self) -> bool {
         if self.uses_prose_canvas() {
-            self.selected_card_pos().is_some() || !self.prose.selection().empty()
+            self.prose.preedit().is_none()
+                && (self.selected_card_pos().is_some() || !self.prose.selection().empty())
         } else {
-            !self.editor.document.selection().range().is_empty()
+            self.editor
+                .selected_source_text()
+                .is_some_and(|s| !s.is_empty())
         }
     }
 
@@ -802,6 +807,9 @@ impl Writer {
 
     pub(super) fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.uses_prose_canvas() {
+            if self.prose.preedit().is_some() {
+                return;
+            }
             if let Some(img_pos) = self.selected_card_pos() {
                 if let Some(md) = self.prose.block_markdown_at(img_pos) {
                     cx.write_to_clipboard(ClipboardItem::new_string(md));
@@ -814,7 +822,6 @@ impl Writer {
                 }
                 return;
             }
-            self.prose.cancel_preedit();
             let text = self.prose.selected_markdown();
             if text.is_empty() {
                 // VS Code / Typora ergonomics: Copy or Cut with empty selection targets the active block.
@@ -835,27 +842,12 @@ impl Writer {
             }
             return;
         }
-        self.editor.cancel_composition();
-        let selection = self.editor.document.selection();
-        if selection.range().is_empty() {
-            let text = self.editor.document.source();
-            let line = source_line(text, selection.head);
-            if line.content.is_empty() {
-                return;
-            }
-            cx.write_to_clipboard(ClipboardItem::new_string(text[line.content].to_owned()));
-            if cut && !self.read_only {
-                let _ = self.editor.document.replace(line.deletion, "");
-                self.editor.reproject();
-                self.changed(window, cx);
-            }
+        let Some((text, deletion)) = self.editor.source_clipboard() else {
             return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            self.editor.document.source()[selection.range()].to_owned(),
-        ));
-        if cut && !self.read_only {
-            let _ = self.editor.insert("");
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        if cut && !self.read_only && self.editor.document.replace(deletion, "").is_ok() {
+            self.editor.reproject();
             self.changed(window, cx);
         }
     }

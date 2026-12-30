@@ -1,7 +1,7 @@
 ; MarkType Windows Inno Setup Script
 
 #ifndef AppVersion
-  #define AppVersion "0.7.4"
+  #define AppVersion "0.8.0"
 #endif
 #ifndef AppNumericVersion
   #define AppNumericVersion AppVersion

@@ -2,6 +2,7 @@
 
 use super::tabs::{ClosedTab, Reference};
 use super::*;
+use crate::desktop::ui::menu::MenuNavigation;
 use crate::preferences::ColumnTier;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,8 +19,11 @@ pub(super) struct ToolState {
     pub(super) pinned: HashSet<usize>,
     pub(super) closed: Vec<ClosedTab>,
     pub(super) reference: Option<Reference>,
+    pub(super) sidebar_priority: bool,
     pub(super) reference_ticket: Option<std::sync::Arc<()>>,
     pub(super) submenu: Option<ToolboxSubmenu>,
+    main_menu: Rc<MenuNavigation>,
+    sub_menu: Rc<MenuNavigation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +46,7 @@ pub(super) enum Tool {
     Reopen,
     CloseClean,
     Images,
+    UploadResults,
     Preflight,
     Merge,
     Bundle,
@@ -100,6 +105,7 @@ const GROUPS: &[Group] = &[
         "Images and publishing",
         &[
             (Images, "图片管理", "Manage images", "ctrl-alt-i"),
+            (UploadResults, "上传结果", "Upload results", ""),
             (Preflight, "发布前检查", "Preflight checks", ""),
             (Merge, "合并导出 PDF", "Merge to PDF", ""),
             (
@@ -112,7 +118,53 @@ const GROUPS: &[Group] = &[
     ),
 ];
 
+const TOOLBOX_TOP: f32 = 42.;
+const TOOLBOX_MAIN_WIDTH: f32 = 278.;
+const TOOLBOX_SUB_WIDTH: f32 = 286.;
+
+fn drill_down(width: f32) -> bool {
+    width < 820.
+}
+
+fn submenu_top(trigger_y: f32, height: f32) -> f32 {
+    // Reserve space for the longest submenu and let the menu scroll if needed.
+    (trigger_y - 6.).clamp(TOOLBOX_TOP, (height - 342.).max(TOOLBOX_TOP))
+}
+
 impl Workbench {
+    pub(super) fn toolbox_key(
+        &mut self,
+        key: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let narrow = drill_down(f32::from(w.viewport_size().width));
+        let open = self.tools.submenu.is_some();
+        let nav = if open {
+            &self.tools.sub_menu
+        } else {
+            &self.tools.main_menu
+        };
+        let enter = if narrow { "right" } else { "left" };
+        let back = if narrow { "left" } else { "right" };
+        match key {
+            "up" | "down" => nav.move_selection(key == "down"),
+            "escape" if !open => self.close_tools(w, cx),
+            _ if open && (key == back || key == "escape") => {
+                self.tools.submenu = None;
+                self.tools.sub_menu.reset();
+            }
+            _ if key == enter || matches!(key, "enter" | "return" | "space") => {
+                if let Some(action) = nav.action(key == enter) {
+                    w.defer(cx, move |w, c| action(w, c));
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn tool_text(&self, zh: &'static str, en: &'static str) -> &'static str {
         if self.prefs.language.is_english() {
             en
@@ -124,6 +176,9 @@ impl Workbench {
     pub(super) fn append_tools(&self, rows: &mut Vec<(String, String, UiCb)>, cx: &Context<Self>) {
         for group in GROUPS {
             for &(tool, zh, en, binding) in group.2 {
+                if tool == UploadResults && !self.has_upload_results() {
+                    continue;
+                }
                 let host = cx.entity();
                 let hint = if binding.is_empty() {
                     self.tool_text(group.0, group.1).to_owned()
@@ -197,7 +252,7 @@ impl Workbench {
             })
         };
 
-        let mut menu = UiMenu::new("toolbox-submenu", pal)
+        let mut menu = UiMenu::new("toolbox-submenu", pal, &self.tools.sub_menu)
             .width(width)
             .max_height(max_h);
         if include_back {
@@ -451,6 +506,17 @@ impl Workbench {
                         "ctrl-alt-i",
                         Some("image"),
                     ))
+                    .item(
+                        tool_row(
+                            "tb-e-upload-results",
+                            "上传结果",
+                            "Upload results",
+                            UploadResults,
+                            "",
+                            None,
+                        )
+                        .disabled(!self.has_upload_results()),
+                    )
                     .item(tool_row(
                         "tb-e-preflight",
                         "发布前检查",
@@ -500,7 +566,7 @@ impl Workbench {
             .and_then(|t| t.path.as_ref())
             .is_some();
         let has_reference = self.tools.reference.is_some();
-        let narrow = vp_w < 540.0;
+        let narrow = drill_down(vp_w);
 
         let clear_hover = |ent: &Entity<Self>| {
             let ent = ent.clone();
@@ -526,12 +592,13 @@ impl Workbench {
                 Some(name) => row.editor_icon(name),
                 None => row.icon_spacer(),
             };
-            row.submenu(true)
+            row.submenu(!narrow)
                 .active(active_sub == Some(sub))
                 .on_hover(move |hovered, _, cx| {
                     if *hovered && !narrow {
                         ent_h.update(cx, |wb, cx| {
                             if wb.tools.submenu != Some(sub) {
+                                wb.tools.sub_menu.reset();
                                 wb.tools.submenu = Some(sub);
                                 cx.notify();
                             }
@@ -540,11 +607,11 @@ impl Workbench {
                 })
                 .on_click(move |_, cx| {
                     ent_c.update(cx, |wb, cx| {
-                        wb.tools.submenu = if narrow || wb.tools.submenu != Some(sub) {
-                            Some(sub)
-                        } else {
-                            None
-                        };
+                        // A click after hover keeps the same submenu open.
+                        if wb.tools.submenu != Some(sub) {
+                            wb.tools.sub_menu.reset();
+                        }
+                        wb.tools.submenu = Some(sub);
                         cx.notify();
                     });
                 })
@@ -581,7 +648,7 @@ impl Workbench {
             }));
 
         if narrow && let Some(sub) = active_sub {
-            let drilled = self.build_toolbox_submenu(sub, 248.0, max_h, true, pal, cx);
+            let drilled = self.build_toolbox_submenu(sub, TOOLBOX_SUB_WIDTH, max_h, true, pal, cx);
             return backdrop.child(
                 div()
                     .absolute()
@@ -591,8 +658,8 @@ impl Workbench {
             );
         }
 
-        let main_menu = UiMenu::new("toolbox-menu", pal)
-            .width(248.0)
+        let main_menu = UiMenu::new("toolbox-menu", pal, &self.tools.main_menu)
+            .width(TOOLBOX_MAIN_WIDTH)
             .max_height(max_h)
             .item(
                 UiMenuRow::new(
@@ -881,9 +948,7 @@ impl Workbench {
                         move |_, cx| {
                             ent.update(cx, |wb, cx| {
                                 wb.tools.submenu = None;
-                                wb.sync_export_templates();
-                                wb.open_font_picker = None;
-                                wb.overlay = OverlayKind::Settings(SettingsTab::General);
+                                wb.open_general_settings();
                                 cx.notify();
                             });
                         }
@@ -898,20 +963,21 @@ impl Workbench {
                 .child(main_menu),
         );
         if let Some(sub) = active_sub {
-            let (raw_top, est_h): (f32, f32) = match sub {
-                ToolboxSubmenu::ColumnWidth => (76.0, 152.0),
-                ToolboxSubmenu::Write => (388.0, 278.0),
-                ToolboxSubmenu::Workspace => (422.0, 206.0),
-                ToolboxSubmenu::Documents => (456.0, 206.0),
-                ToolboxSubmenu::Export => (498.0, 240.0),
-            };
-            let sub_top = raw_top.clamp(42.0, (vp_h - est_h - 12.0).max(42.0));
-            let submenu = self.build_toolbox_submenu(sub, 236.0, max_h, false, pal, cx);
+            let y = self.tools.main_menu.trigger_y().unwrap_or(TOOLBOX_TOP);
+            let sub_top = submenu_top(y, vp_h);
+            let submenu = self.build_toolbox_submenu(
+                sub,
+                TOOLBOX_SUB_WIDTH,
+                vp_h - sub_top - 12.,
+                false,
+                pal,
+                cx,
+            );
             container = container.child(
                 div()
                     .absolute()
                     .top(px(sub_top))
-                    .right(px(266.0))
+                    .right(px(12. + TOOLBOX_MAIN_WIDTH))
                     .child(submenu),
             );
         }
@@ -944,12 +1010,17 @@ impl Workbench {
         self.pending_open = None;
         self.focus_tab(self.active_tab, w, cx);
         match tool {
-            Hub => self.overlay = OverlayKind::Toolbox,
+            Hub => {
+                self.tools.main_menu.reset();
+                self.tools.sub_menu.reset();
+                self.overlay = OverlayKind::Toolbox;
+            }
             Search => self.open_workspace_search(w, cx),
             Back | Forward => self.navigate_history(tool == Forward, w, cx),
             Rename => self.open_rename(w, cx),
             Links => self.open_backlinks(w, cx),
             Images => self.open_image_tools(w, cx),
+            UploadResults => self.open_upload_results(cx),
             Preflight => self.open_preflight(w, cx),
             Merge => self.open_merge_pdf(w, cx),
             Bundle => self.open_bundle(w, cx),
@@ -992,6 +1063,15 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn submenu_uses_trigger_bounds_and_stays_inside_the_window() {
+        assert!(drill_down(760.));
+        assert!(!drill_down(1220.));
+        assert_eq!(submenu_top(148., 800.), 142.);
+        assert_eq!(submenu_top(-120., 520.), TOOLBOX_TOP);
+        assert!(submenu_top(780., 800.) + 330. <= 788.);
+    }
+
     #[test]
     fn tool_names_and_shortcuts_are_unique() {
         let mut zh = HashSet::new();

@@ -434,6 +434,34 @@ impl Editor {
     pub fn text(&self) -> String {
         self.display_text().into_owned()
     }
+    /// Only committed byte offsets can index the source. During IME preedit
+    /// the display caret may be beyond EOF or inside a UTF-8 character in
+    /// the original source. Leave the candidate and its replacement untouched.
+    pub(crate) fn selected_source_text(&self) -> Option<&str> {
+        if self.staged.is_some() {
+            return None;
+        }
+        self.document
+            .source()
+            .get(self.document.selection().range())
+    }
+
+    /// Text to copy and the range to remove for a cut. An empty selection
+    /// normally copies a line, but preedit is never an empty selection.
+    pub(crate) fn source_clipboard(&self) -> Option<(&str, Range<usize>)> {
+        let selected = self.selected_source_text()?;
+        let selection = self.document.selection();
+        if !selected.is_empty() {
+            return Some((selected, selection.range()));
+        }
+        let text = self.document.source();
+        let line = source_line(text, selection.head);
+        if line.content.is_empty() {
+            return None;
+        }
+        Some((&text[line.content], line.deletion))
+    }
+
     pub fn selection(&self) -> Selection {
         if let Some(stage) = &self.staged {
             let start = stage.original.range().start;
@@ -536,8 +564,16 @@ impl Editor {
         let Some(stage) = self.staged.take() else {
             return Ok(false);
         };
+        let text = text.unwrap_or(&stage.text);
+        if self.source_mode {
+            // The document still owns the original, possibly reversed selection.
+            // Reselecting the normalized IME range would flip the caret on undo.
+            let changed = self.document.commit_composition(text);
+            self.reproject();
+            return changed;
+        }
         self.document.cancel_composition();
-        self.replace(stage.original, text.unwrap_or(&stage.text))
+        self.replace(stage.original, text)
     }
     /// Native ranges refer to the current displayed text, including preedit.
     /// Replacements inside preedit remain staged; expansion also stages the
@@ -612,8 +648,7 @@ impl Editor {
         if self.staged.is_some() {
             self.mark(range, text, None)?;
             self.commit_composition(None)
-        } else {
-            let range = range.unwrap_or_else(|| self.selection().range());
+        } else if let Some(range) = range {
             self.replace(
                 Selection {
                     anchor: range.start,
@@ -621,6 +656,8 @@ impl Editor {
                 },
                 text,
             )
+        } else {
+            self.insert(text)
         }
     }
     pub fn undo(&mut self) {
@@ -1505,6 +1542,85 @@ fn splice_columns<T: Clone>(
 #[cfg(test)]
 mod word_selection_tests {
     use super::*;
+
+    #[test]
+    fn preedit_offsets_never_index_source_or_trigger_line_copy_and_cut() {
+        for source in ["", "中", "😀尾", "甲\r\n👩🏽‍💻"] {
+            let mut editor = Editor::new(source);
+            editor.set_source_mode(true);
+            for preedit in ["he", "汉", "拼音候选👩🏽‍💻 比正文更长"] {
+                editor.mark(None, preedit, None).unwrap();
+                assert_eq!(editor.selection().head, preedit.len());
+                assert_eq!(editor.selected_source_text(), None);
+                assert_eq!(editor.source_clipboard(), None);
+                assert_eq!(editor.document.source(), source);
+                assert_eq!(editor.document.selection(), Selection::caret(0));
+                assert!(editor.cancel_composition());
+                assert_eq!(editor.selected_source_text(), Some(""));
+                assert_eq!(editor.selection(), Selection::caret(0));
+                assert!(!editor.document.can_undo());
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_and_committing_over_a_reversed_selection_preserve_source_boundaries() {
+        let mut editor = Editor::new("前😀字后\r\n下一行");
+        editor.set_source_mode(true);
+        let selected = Selection {
+            anchor: 10,
+            head: 3,
+        };
+        editor.select(selected).unwrap();
+        editor.mark(None, "zhongwen", Some(0..5)).unwrap();
+        assert_eq!(editor.selected_source_text(), None);
+        assert_eq!(editor.source_clipboard(), None);
+        editor.cancel_composition();
+        assert_eq!(editor.selection(), selected);
+        assert_eq!(editor.selected_source_text(), Some("😀字"));
+        assert_eq!(editor.source_clipboard(), Some(("😀字", 3..10)));
+        editor.mark(None, "zhong", None).unwrap();
+        editor.mark(None, "中文", Some(0..6)).unwrap();
+        assert!(editor.commit_composition(Some("中🌊")).unwrap());
+        assert_eq!(editor.selection(), Selection::caret(10));
+        assert_eq!(editor.selected_source_text(), Some(""));
+        assert_eq!(editor.source_clipboard(), Some(("前中🌊后", 0..15)));
+        editor.select(selected).unwrap();
+        let (copied, cut) = editor.source_clipboard().unwrap();
+        assert_eq!(copied, "中🌊");
+        editor.document.replace(cut, "").unwrap();
+        assert_eq!(editor.document.source(), "前后\r\n下一行");
+        editor.undo();
+        assert_eq!(editor.selected_source_text(), Some("中🌊"));
+        editor.undo();
+        assert_eq!(editor.document.source(), "前😀字后\r\n下一行");
+        assert_eq!(editor.selection(), selected);
+        editor.redo();
+        assert_eq!(editor.selection(), Selection::caret(10));
+    }
+
+    #[test]
+    fn native_replacement_undo_keeps_the_caret_at_the_start_of_a_reversed_selection() {
+        let mut editor = Editor::new("前😀字后");
+        editor.set_source_mode(true);
+        let selected = Selection {
+            anchor: 10,
+            head: 3,
+        };
+        editor.select(selected).unwrap();
+        for composing in [false, true] {
+            if composing {
+                editor.mark(None, "zhongwen", None).unwrap();
+                editor.mark(None, "中文很长的组字👩🏽‍💻", None).unwrap();
+            }
+            assert!(editor.replace_native(None, "中🌊").unwrap());
+            assert_eq!(editor.document.source(), "前中🌊后");
+            assert_eq!(editor.selection(), Selection::caret(10));
+            editor.undo();
+            assert_eq!(editor.document.source(), "前😀字后");
+            assert_eq!(editor.selection(), selected);
+        }
+    }
 
     #[test]
     fn source_local_graphemes_match_full_unicode_segmentation() {

@@ -312,7 +312,29 @@ pub(super) fn filter_code_languages(
     out
 }
 
+fn initial_selection(query: &str, current: &str) -> usize {
+    if !sanitize_code_language(query).is_empty() {
+        return 0;
+    }
+    let current = sanitize_code_language(current);
+    // Non-preset languages (including aliases) appear directly below Plain Text.
+    CODE_LANG_PRESETS
+        .iter()
+        .position(|preset| preset.id.eq_ignore_ascii_case(&current))
+        .unwrap_or(1)
+}
+
 impl Workbench {
+    pub(super) fn reset_code_language_selection(&mut self, cx: &App) {
+        let OverlayKind::CodeLanguage { current, .. } = &self.overlay else {
+            return;
+        };
+        self.code_lang_selected =
+            initial_selection(&self.code_lang_input.read(cx).value(), current);
+        self.code_lang_scroll
+            .scroll_to_item(self.code_lang_selected);
+    }
+
     pub(super) fn open_code_language_picker(
         &mut self,
         writer_id: gpui_kit::EntityId,
@@ -334,8 +356,6 @@ impl Workbench {
             .unwrap_or_default();
         self.code_lang_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.code_lang_selected = 0;
-        self.code_lang_scroll.scroll_to_item(0);
         self.code_lang_input_needs_focus = true;
         self.overlay = OverlayKind::CodeLanguage {
             writer_id,
@@ -343,6 +363,7 @@ impl Workbench {
             anchor,
             current,
         };
+        self.reset_code_language_selection(cx);
         cx.notify();
     }
 
@@ -357,7 +378,13 @@ impl Workbench {
         self.overlay = OverlayKind::None;
         if let Some(tab) = self.tabs.iter().find(|t| t.writer.entity_id() == writer_id) {
             tab.writer.update(cx, |v, cx| {
-                v.set_code_language(node_pos, language, window, cx);
+                if let Some(original) = v.code_language_at(node_pos)
+                    && !sanitize_code_language(&original).eq_ignore_ascii_case(language)
+                {
+                    v.set_code_language(node_pos, language, window, cx);
+                } else {
+                    v.focus(window, cx);
+                }
             });
         }
         cx.notify();
@@ -399,7 +426,7 @@ impl Workbench {
                 cx.stop_propagation();
                 cx.notify();
             }
-            "enter" => {
+            "enter" | "return" => {
                 if let Some(row) = rows.get(self.code_lang_selected.min(count.saturating_sub(1))) {
                     let lang_id = row.id.clone();
                     cx.stop_propagation();
@@ -455,7 +482,7 @@ impl Workbench {
             let row_id = row.id.clone();
             let ent = cx.entity();
             let label_color = if is_current {
-                Palette::hsla(pal.accent)
+                Palette::hsla(pal.text_on_tint(pal.accent))
             } else {
                 Palette::hsla(pal.ink)
             };
@@ -469,6 +496,7 @@ impl Workbench {
                     .id(("code-lang-opt", idx))
                     .w_full()
                     .h(px(30.0))
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .rounded(px(RADIUS_MD - 1.0))
                     .cursor_pointer()
@@ -508,8 +536,8 @@ impl Workbench {
                                 d.child(
                                     div()
                                         .font_family(mono_font.clone())
-                                        .text_size(px(11.0))
-                                        .text_color(Palette::hsla_alpha(pal.muted, 0.85))
+                                        .text_size(px(12.0))
+                                        .text_color(Palette::hsla(pal.quiet_text()))
                                         .child(row.id.clone()),
                                 )
                             })
@@ -618,6 +646,25 @@ mod tests {
         assert_eq!(opts[1].id, "zig");
         assert!(opts[1].custom);
         assert!(opts.iter().any(|o| o.id == "sh"));
+    }
+
+    #[test]
+    fn empty_and_cleared_queries_start_at_the_existing_language() {
+        for current in CODE_LANG_PRESETS
+            .iter()
+            .map(|p| p.id)
+            .chain(["zig", "Py", "TSX", "GraphQL", "rs"])
+        {
+            for query in ["", "  "] {
+                let rows = filter_code_languages(query, current, true);
+                assert!(
+                    rows[initial_selection(query, current)]
+                        .id
+                        .eq_ignore_ascii_case(current)
+                );
+            }
+            assert_eq!(initial_selection("cpp", current), 0);
+        }
     }
 
     #[test]

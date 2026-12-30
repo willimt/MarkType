@@ -173,7 +173,7 @@ pub(in crate::desktop) fn render_prose_canvas(
             .child(
                 div()
                     .id(("block-handle", unit_idx))
-                    .w(px(74.))
+                    .w(px(crate::desktop::writer::PROSE_GUTTER_WIDTH))
                     .h(handle_h)
                     .mt(handle_top)
                     .pr(px(10.))
