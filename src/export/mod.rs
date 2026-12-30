@@ -36,7 +36,7 @@ impl<'a> MermaidRenderer<'a> {
         }
     }
 
-    /// HTML keeps the SVG inline. Typst needs a successfully written asset.
+    /// HTML embeds the SVG as an image. Typst needs a successfully written asset.
     /// Either failure must be reported before falling back to a code block.
     fn render(
         &mut self,

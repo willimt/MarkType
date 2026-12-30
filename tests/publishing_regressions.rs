@@ -26,6 +26,101 @@ fn options(dir: &Path) -> HtmlExportOptions<'_> {
 }
 
 #[test]
+fn email_autolinks_are_never_relative_files_and_link_hints_are_escaped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("share");
+    fs::create_dir(&out).unwrap();
+    let md = r#"<team+docs@example.org> [local](b.md 'Read "first" & check')
+
+<p><a href="dir/" title="&quot;test&quot; &amp; preview" onclick="BAD">Folder</a></p>"#;
+    let result = export_to_html_with_report(md, options(tmp.path()), &out.join("a.html"));
+    assert!(result.warnings.is_empty());
+    assert!(
+        result
+            .html
+            .contains(r#"href="mailto:team+docs@example.org""#)
+    );
+    assert!(
+        result
+            .html
+            .contains(r#"href="../b.md" title="Read &quot;first&quot; &amp; check""#)
+    );
+    assert!(
+        result
+            .html
+            .contains(r#"href="../dir/" title="&quot;test&quot; &amp; preview""#)
+    );
+    assert!(!result.html.contains("BAD"));
+    let typ = compile_markdown_to_typst(md, Some(tmp.path()), &out, false, None);
+    assert!(
+        typ.body
+            .contains(r#"#link("mailto:team+docs@example.org")["#)
+    );
+}
+
+#[test]
+fn html_preserves_reading_semantics_without_passing_through_unknown_attributes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let md = r#"<details open ontoggle="BAD"><summary>Keys</summary><p align="center"><kbd>Ctrl</kbd></p></details>
+
+<table><tr><th colspan="2" style="text-align:right" onfocus="BAD">Day</th></tr>
+<tr><td rowspan="2">A</td><td colspan="2 BAD">B</td></tr></table>
+
+<ol start="12"><li>Check</li></ol>"#;
+    let result = export_to_html_with_report(md, options(tmp.path()), &tmp.path().join("a.html"));
+    for fragment in [
+        r#"<details open><summary>Keys</summary>"#,
+        r#"<p style="text-align:center"><kbd>Ctrl</kbd></p>"#,
+        r#"<div class="table-wrap"><table>"#,
+        r#"<th colspan="2" style="text-align:right">Day</th>"#,
+        r#"<td rowspan="2">A</td><td>B</td>"#,
+        r#"<ol start="12">"#,
+    ] {
+        assert!(result.html.contains(fragment), "missing {fragment}");
+    }
+    assert!(!result.html.contains("BAD"));
+}
+
+#[test]
+fn moving_an_offline_page_preserves_chinese_links_without_exposing_local_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs = tmp.path().join("河谷 记录");
+    let share = tmp.path().join("提交 目录");
+    fs::create_dir_all(docs.join("图片")).unwrap();
+    fs::create_dir(&share).unwrap();
+    fs::write(docs.join("图片/数据 #1.svg"), "<svg/>").unwrap();
+    let md = "# 观测点\n\n## 观测点\n\n[第二处](#观测点-1)\n\n![数据](图片/数据%20%231.svg)\n\n![缺图](图片/缺图.png)\n\n[另见](同事.md)";
+    let report = export_to_html_with_report(md, options(&docs), &share.join("观察记录.html"));
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("缺图.png"));
+    assert!(report.html.contains(r##"href="#观测点-1">第二处</a>"##));
+    assert!(report.html.contains("data:image/svg+xml;base64,PHN2Zy8+"));
+    assert!(
+        report
+            .html
+            .contains(r#"href="../%E6%B2%B3%E8%B0%B7%20%E8%AE%B0%E5%BD%95/同事.md""#)
+    );
+    assert!(!report.html.contains(&*tmp.path().to_string_lossy()));
+    assert!(!report.html.contains("file:///"));
+}
+
+#[test]
+fn svg_fragment_is_preserved_when_the_image_is_embedded() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("plot.svg"), "<svg/>").unwrap();
+    let result = export_to_html_with_report(
+        "![slope](plot.svg?v=3#left)",
+        options(tmp.path()),
+        &tmp.path().join("a.html"),
+    );
+    assert!(
+        result
+            .html
+            .contains(r#"src="data:image/svg+xml;base64,PHN2Zy8+#left""#)
+    );
+}
+
+#[test]
 fn html_block_keeps_visible_text_in_order_without_copying_executable_markup() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -374,6 +469,38 @@ fn all_callout_kinds_compile_in_minimal_and_styled_templates() {
     }
     let plain = run_typst_export(request("plain", "file:memo", &dir.join("plain.typ"))).unwrap();
     assert!(!plain.typ_source.contains("#let callout"));
+}
+
+#[test]
+fn repeated_diagrams_do_not_steal_document_anchors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let render = |_: &str| {
+        Some(r#"<svg xmlns="http://www.w3.org/2000/svg"><path id="edge-0" /></svg>"#.into())
+    };
+    let md = "# Edge-0\n\n~~~mermaid\nflowchart TD\naccTitle: Data & \"report\"\n~~~\n\n~~~mermaid\nflowchart LR\n~~~";
+    let result = export_to_html_with_report(
+        md,
+        HtmlExportOptions {
+            render_mermaid: Some(&render),
+            ..options(tmp.path())
+        },
+        &tmp.path().join("index.html"),
+    );
+    assert!(result.warnings.is_empty());
+    assert_eq!(result.html.matches(r#"id="edge-0""#).count(), 1);
+    assert_eq!(
+        result
+            .html
+            .matches(r#"<img src="data:image/svg+xml;base64,"#)
+            .count(),
+        2
+    );
+    assert!(
+        result
+            .html
+            .contains(r#"alt="Data &amp; &quot;report&quot;""#)
+    );
+    assert!(result.html.contains(r#"alt="Mermaid diagram 2""#));
 }
 
 #[test]

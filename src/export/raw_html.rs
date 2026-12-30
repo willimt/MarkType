@@ -323,13 +323,14 @@ impl Target<'_> {
             "mark" => ("mark", "highlight"),
             "sub" => ("sub", "sub"),
             "sup" => ("sup", "super"),
-            "code" | "kbd" => ("code", "strong"),
+            "code" => ("code", "strong"),
+            "kbd" => ("kbd", "strong"),
             "span" | "font" => return Some(self.span(el)),
             "a" => {
                 let href = self.href(el.attr("href").unwrap_or_default());
                 return Some(match self {
                     Self::Html(_) => (
-                        format!("<a href=\"{}\">", html::escape_html(&href)),
+                        html::link_tag(&href, el.attr("title").unwrap_or_default()),
                         "</a>".into(),
                     ),
                     Self::Typst(anchors) => {
@@ -495,9 +496,46 @@ impl Target<'_> {
                     | "dd"
             );
             if matches!(self, Self::Html(_)) && supported {
-                out.push_str(&format!("<{tag}>"));
+                if tag == "table" {
+                    out.push_str("<div class=\"table-wrap\">");
+                }
+                out.push('<');
+                out.push_str(tag);
+                match tag {
+                    "details" if el.attr("open").is_some() => out.push_str(" open"),
+                    "ol" => {
+                        if let Some(start) =
+                            el.attr("start").and_then(|s| s.trim().parse::<i32>().ok())
+                        {
+                            out.push_str(&format!(" start=\"{start}\""));
+                        }
+                    }
+                    "th" | "td" => {
+                        for attr in ["colspan", "rowspan"] {
+                            if let Some(span) =
+                                el.attr(attr).and_then(|s| s.trim().parse::<u16>().ok())
+                                && (2..=1000).contains(&span)
+                            {
+                                out.push_str(&format!(" {attr}=\"{span}\""));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(alignment) = parse_align(el) {
+                    let value = match alignment {
+                        HtmlAlign::Left => "left",
+                        HtmlAlign::Center => "center",
+                        HtmlAlign::Right => "right",
+                    };
+                    out.push_str(&format!(" style=\"text-align:{value}\""));
+                }
+                out.push('>');
                 self.nodes(&el.children, align, image, out, partial);
                 out.push_str(&format!("</{tag}>"));
+                if tag == "table" {
+                    out.push_str("</div>");
+                }
             } else {
                 // Unknown wrappers degrade to visible content. Preserve cell
                 // boundaries even for tables that cannot be laid out natively.

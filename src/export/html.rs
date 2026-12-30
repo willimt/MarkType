@@ -4,7 +4,7 @@ use super::raw_html::{InlineTags, Target, coalesce_html};
 use super::{ExportImage, ExportPalette, Footnotes, HighlightHook, MermaidHook, hex_color};
 use crate::mv_core::markdown::github_heading_slug;
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -41,7 +41,7 @@ pub fn escape_html(s: &str) -> String {
 /// Convert common LaTeX expressions into clean native MathML markup.
 pub fn latex_to_mathml(latex: &str, display: bool) -> String {
     let trimmed = latex.trim();
-    let inner = convert_latex_tokens(trimmed);
+    let inner = convert_latex_tokens(trimmed, 0);
     if display {
         format!(
             "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\">{inner}</math>"
@@ -83,6 +83,15 @@ pub(super) fn sanitize_href(raw: &str) -> String {
     }
 }
 
+pub(super) fn link_tag(href: &str, title: &str) -> String {
+    let href = escape_html(href);
+    if title.is_empty() {
+        format!("<a href=\"{href}\">")
+    } else {
+        format!("<a href=\"{href}\" title=\"{}\">", escape_html(title))
+    }
+}
+
 fn read_sup_or_sub(chars: &[char], mut i: usize) -> Option<(bool, String, usize)> {
     while i < chars.len() && chars[i].is_whitespace() {
         i += 1;
@@ -96,7 +105,13 @@ fn read_sup_or_sub(chars: &[char], mut i: usize) -> Option<(bool, String, usize)
     }
 }
 
-fn convert_latex_tokens(input: &str) -> String {
+fn convert_latex_tokens(input: &str, depth: usize) -> String {
+    // Preserve unusually deep input as readable text instead of recursing
+    // indefinitely on a malformed formula.
+    if depth >= 48 {
+        return format!("<mtext>{}</mtext>", escape_html(input));
+    }
+    let nested = |s: &str| convert_latex_tokens(s, depth + 1);
     let mut atoms: Vec<String> = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0usize;
@@ -121,38 +136,70 @@ fn convert_latex_tokens(input: &str) -> String {
                     i = di;
                     format!(
                         "<mfrac><mrow>{}</mrow><mrow>{}</mrow></mfrac>",
-                        convert_latex_tokens(&num),
-                        convert_latex_tokens(&den)
+                        nested(&num),
+                        nested(&den)
                     )
                 }
                 "sqrt" => {
                     let degree = super::root_degree(&chars, &mut i);
                     let (body, ni) = read_braced(&chars, i);
                     i = ni;
-                    let body = convert_latex_tokens(&body);
+                    let body = nested(&body);
                     if let Some(index) = degree {
-                        let index = convert_latex_tokens(&index.iter().collect::<String>());
+                        let index = nested(&index.iter().collect::<String>());
                         format!("<mroot><mrow>{body}</mrow><mrow>{index}</mrow></mroot>")
                     } else {
                         format!("<msqrt><mrow>{body}</mrow></msqrt>")
                     }
                 }
+                "bar" | "overline" | "vec" | "hat" | "dot" | "ddot" => {
+                    let accent = match cmd.as_str() {
+                        "vec" => "→",
+                        "hat" => "^",
+                        "dot" => "˙",
+                        "ddot" => "¨",
+                        _ => "¯",
+                    };
+                    let (arg, end) = read_braced(&chars, i);
+                    i = end;
+                    format!(
+                        "<mover accent=\"true\"><mrow>{}</mrow><mo>{accent}</mo></mover>",
+                        nested(&arg)
+                    )
+                }
+                "text" | "textrm" | "mbox" | "mathrm" | "operatorname" => {
+                    let (arg, end) = read_braced(&chars, i);
+                    i = end;
+                    let text = escape_html(&arg);
+                    if matches!(cmd.as_str(), "mathrm" | "operatorname") {
+                        format!("<mi mathvariant=\"normal\">{text}</mi>")
+                    } else {
+                        format!("<mtext>{text}</mtext>")
+                    }
+                }
+                "left" | "right" => String::new(),
                 "sum" => "<mo>&sum;</mo>".to_owned(),
                 "prod" => "<mo>&prod;</mo>".to_owned(),
                 "int" => "<mo>&int;</mo>".to_owned(),
                 "cup" => "<mo>∪</mo>".to_owned(),
                 "cap" => "<mo>∩</mo>".to_owned(),
                 "infty" => "<mi>&infin;</mi>".to_owned(),
-                "alpha" => "<mi>&alpha;</mi>".to_owned(),
-                "beta" => "<mi>&beta;</mi>".to_owned(),
-                "gamma" => "<mi>&gamma;</mi>".to_owned(),
-                "delta" => "<mi>&delta;</mi>".to_owned(),
-                "theta" => "<mi>&theta;</mi>".to_owned(),
-                "lambda" => "<mi>&lambda;</mi>".to_owned(),
-                "mu" => "<mi>&mu;</mi>".to_owned(),
-                "pi" => "<mi>&pi;</mi>".to_owned(),
-                "sigma" => "<mi>&sigma;</mi>".to_owned(),
-                "omega" => "<mi>&omega;</mi>".to_owned(),
+                "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "zeta" | "eta" | "theta"
+                | "iota" | "kappa" | "lambda" | "mu" | "nu" | "xi" | "omicron" | "pi" | "rho"
+                | "sigma" | "tau" | "upsilon" | "phi" | "chi" | "psi" | "omega" | "Gamma"
+                | "Delta" | "Theta" | "Lambda" | "Xi" | "Pi" | "Sigma" | "Upsilon" | "Phi"
+                | "Psi" | "Omega" => format!("<mi>&{cmd};</mi>"),
+                "pm" => "<mo>±</mo>".to_owned(),
+                "mp" => "<mo>∓</mo>".to_owned(),
+                "div" => "<mo>÷</mo>".to_owned(),
+                "partial" => "<mo>∂</mo>".to_owned(),
+                "nabla" => "<mo>∇</mo>".to_owned(),
+                "in" => "<mo>∈</mo>".to_owned(),
+                "notin" => "<mo>∉</mo>".to_owned(),
+                "forall" => "<mo>∀</mo>".to_owned(),
+                "exists" => "<mo>∃</mo>".to_owned(),
+                "subset" => "<mo>⊂</mo>".to_owned(),
+                "subseteq" => "<mo>⊆</mo>".to_owned(),
                 "times" => "<mo>&times;</mo>".to_owned(),
                 "cdot" => "<mo>&middot;</mo>".to_owned(),
                 "leq" => "<mo>&le;</mo>".to_owned(),
@@ -195,14 +242,14 @@ fn convert_latex_tokens(input: &str) -> String {
                 };
                 atoms.push(format!(
                     "<msubsup>{base}<mrow>{}</mrow><mrow>{}</mrow></msubsup>",
-                    convert_latex_tokens(&sub),
-                    convert_latex_tokens(&sup)
+                    nested(&sub),
+                    nested(&sup)
                 ));
             } else {
                 let tag = if is_sup { "msup" } else { "msub" };
                 atoms.push(format!(
                     "<{tag}>{base}<mrow>{}</mrow></{tag}>",
-                    convert_latex_tokens(&arg)
+                    nested(&arg)
                 ));
             }
             continue;
@@ -211,7 +258,7 @@ fn convert_latex_tokens(input: &str) -> String {
         if ch == '{' {
             let (grp, ni) = read_braced(&chars, i);
             i = ni;
-            atoms.push(format!("<mrow>{}</mrow>", convert_latex_tokens(&grp)));
+            atoms.push(format!("<mrow>{}</mrow>", nested(&grp)));
             continue;
         }
 
@@ -258,6 +305,10 @@ fn read_braced(chars: &[char], mut i: usize) -> (String, usize) {
     let start = i;
     let mut depth = 1usize;
     while i < chars.len() && depth > 0 {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
         if chars[i] == '{' {
             depth += 1;
         } else if chars[i] == '}' {
@@ -445,7 +496,14 @@ impl<'a> ImageResolver<'a> {
         };
         if self.inline {
             match embed_image(&candidate) {
-                Ok(uri) => return uri,
+                Ok(mut uri) => {
+                    // An SVG fragment can select a particular view of the file.
+                    if let Some((_, fragment)) = safe_url.split_once('#') {
+                        uri.push('#');
+                        uri.push_str(fragment);
+                    }
+                    return uri;
+                }
                 Err((en, zh)) => self.warn(&safe_url, en, zh),
             }
         }
@@ -554,7 +612,7 @@ pub fn export_to_html_with_report(
     export_html(source, opts, output_path.parent())
 }
 
-fn export_html(
+pub(crate) fn export_html(
     source: &str,
     opts: HtmlExportOptions<'_>,
     output_dir: Option<&Path>,
@@ -600,6 +658,7 @@ fn export_html(
     let mut table_aligns: Vec<Alignment> = Vec::new();
     let mut table_col = 0usize;
     let mut in_image: Option<ExportImage> = None;
+    let mut nested_images = 0;
     let mut heading_ids = HashMap::new();
     let mut footnotes = Footnotes::default();
 
@@ -625,28 +684,62 @@ fn export_html(
                     if lang.eq_ignore_ascii_case("mermaid") {
                         match mermaid.render(&code_buf, start, Ok) {
                             Ok(svg) => {
-                                body.push_str("<div class=\"mermaid-card\">");
-                                body.push_str(&svg);
-                                body.push_str("</div>\n");
+                                // Each renderer invocation reuses internal IDs for
+                                // arrows and other markers. Keep diagrams in their
+                                // own SVG documents to avoid clashes with headers
+                                // and other diagrams on the same page.
+                                let label = if opts.english {
+                                    format!("Mermaid diagram {}", mermaid.index)
+                                } else {
+                                    format!("Mermaid 图表 {}", mermaid.index)
+                                };
+                                let alt = code_buf
+                                    .lines()
+                                    .find_map(|line| line.trim().strip_prefix("accTitle:"))
+                                    .map(str::trim)
+                                    .filter(|title| !title.is_empty())
+                                    .unwrap_or(&label);
+                                body.push_str("<div class=\"mermaid-card\"><img src=\"data:image/svg+xml;base64,");
+                                body.push_str(&base64_encode(svg.as_bytes()));
+                                body.push_str("\" alt=\"");
+                                body.push_str(&escape_html(alt));
+                                body.push_str("\" /></div>\n");
                                 continue;
                             }
                             Err(warning) => images.warnings.push(warning),
                         }
                     }
-                    if let Some(hl) = opts.highlight_code {
-                        body.push_str("<div class=\"code-card\">");
+                    body.push_str("<div class=\"code-card\">");
+                    // A narrow phone fits roughly 32 monospace characters.
+                    // Keep short, unlabelled snippets free of added controls.
+                    let wrap = code_buf.lines().any(|line| line.len() >= 32);
+                    if !lang.is_empty() || wrap {
+                        body.push_str("<div class=\"code-tools\">");
                         if !lang.is_empty() {
-                            body.push_str("<div class=\"code-lang\">");
+                            body.push_str("<span class=\"code-lang\">");
                             body.push_str(&escape_html(&lang));
-                            body.push_str("</div>");
+                            body.push_str("</span>");
                         }
+                        if wrap {
+                            let label = if opts.english {
+                                "Wrap lines"
+                            } else {
+                                "自动换行"
+                            };
+                            body.push_str(&format!(
+                                "<label class=\"code-wrap\"><input type=\"checkbox\" />{label}</label>"
+                            ));
+                        }
+                        body.push_str("</div>");
+                    }
+                    if let Some(hl) = opts.highlight_code {
                         body.push_str(&hl(&lang, &code_buf));
-                        body.push_str("</div>\n");
                     } else {
                         body.push_str("<pre><code>");
                         body.push_str(&escape_html(&code_buf));
-                        body.push_str("</code></pre>\n");
+                        body.push_str("</code></pre>");
                     }
+                    body.push_str("</div>\n");
                     continue;
                 }
                 _ => {
@@ -658,9 +751,12 @@ fn export_html(
 
         if let Some(image) = &mut in_image {
             match event {
-                Event::Text(t) | Event::Code(t) => {
+                Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
                     image.alt.push_str(&t);
                 }
+                Event::SoftBreak | Event::HardBreak => image.alt.push(' '),
+                Event::Start(Tag::Image { .. }) => nested_images += 1,
+                Event::End(TagEnd::Image) if nested_images > 0 => nested_images -= 1,
                 Event::End(TagEnd::Image) => {
                     image.finish_markdown_alt();
                     push_target(
@@ -697,7 +793,9 @@ fn export_html(
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((lvl, html_inner, plain)) = in_heading.take() {
                     let id = heading_id(&plain, &mut heading_ids);
-                    toc.push((lvl, id.clone(), plain));
+                    if opts.show_toc && !plain.trim().is_empty() {
+                        toc.push((lvl, id.clone(), plain));
+                    }
                     body.push_str(&format!("<h{lvl} id=\"{id}\">{html_inner}</h{lvl}>\n"));
                 }
             }
@@ -705,16 +803,16 @@ fn export_html(
             Event::End(TagEnd::Paragraph) => body.push_str("</p>\n"),
             Event::Start(Tag::BlockQuote(kind)) => {
                 if let Some(k) = kind {
-                    let cls = match k {
-                        BlockQuoteKind::Note => "note",
-                        BlockQuoteKind::Tip => "tip",
-                        BlockQuoteKind::Important => "important",
-                        BlockQuoteKind::Warning => "warning",
-                        BlockQuoteKind::Caution => "caution",
+                    let (cls, en, zh) = match k {
+                        BlockQuoteKind::Note => ("note", "Note", "说明"),
+                        BlockQuoteKind::Tip => ("tip", "Tip", "提示"),
+                        BlockQuoteKind::Important => ("important", "Important", "重要"),
+                        BlockQuoteKind::Warning => ("warning", "Warning", "注意"),
+                        BlockQuoteKind::Caution => ("caution", "Caution", "警示"),
                     };
                     body.push_str(&format!(
                         "<blockquote class=\"callout callout-{cls}\"><div class=\"callout-title\">{}</div>",
-                        cls.to_ascii_uppercase()
+                        if opts.english { en } else { zh }
                     ));
                 } else {
                     body.push_str("<blockquote>");
@@ -798,9 +896,20 @@ fn export_html(
             Event::End(TagEnd::Strikethrough) => {
                 push_target(&mut in_heading, &mut body, "</del>", "")
             }
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                let safe_url = target.href(&dest_url);
-                let tag = format!("<a href=\"{}\">", escape_html(&safe_url));
+            Event::Start(Tag::Link {
+                dest_url,
+                link_type,
+                title,
+                ..
+            }) => {
+                // CommonMark email autolinks carry the bare address. Treating
+                // them as a relative path breaks links on export to a new folder.
+                let safe_url = if link_type == LinkType::Email {
+                    format!("mailto:{dest_url}")
+                } else {
+                    target.href(&dest_url)
+                };
+                let tag = link_tag(&safe_url, &title);
                 push_target(&mut in_heading, &mut body, &tag, "");
             }
             Event::End(TagEnd::Link) => push_target(&mut in_heading, &mut body, "</a>", ""),
@@ -862,12 +971,15 @@ fn export_html(
             }
             Event::InlineMath(latex) => {
                 let mml = latex_to_mathml(&latex, false);
-                push_target(&mut in_heading, &mut body, &mml, &latex);
+                let inline = format!("<span class=\"math-inline\">{mml}</span>");
+                push_target(&mut in_heading, &mut body, &inline, &latex);
             }
             Event::DisplayMath(latex) => {
-                body.push_str("<div class=\"math-block\">");
-                body.push_str(&latex_to_mathml(&latex, true));
-                body.push_str("</div>\n");
+                // Display math can occur inside a paragraph, heading or table
+                // cell. A div implicitly closes the paragraph in HTML parsers.
+                let mml = latex_to_mathml(&latex, true);
+                let block = format!("<span class=\"math-block\">{mml}</span>");
+                push_target(&mut in_heading, &mut body, &block, &latex);
             }
             Event::SoftBreak => push_target(&mut in_heading, &mut body, "\n", " "),
             Event::HardBreak => push_target(&mut in_heading, &mut body, "<br />\n", " "),
@@ -877,36 +989,44 @@ fn export_html(
     }
 
     if !footnotes.notes.is_empty() {
-        body.push_str("<section class=\"footnotes\"><hr /><ol>\n");
+        let notes = if opts.english { "Footnotes" } else { "脚注" };
+        body.push_str(&format!(
+            "<section class=\"footnotes\" aria-label=\"{notes}\"><hr /><ol>\n"
+        ));
         for (i, note) in footnotes.notes.iter().enumerate() {
             let n = i + 1;
             body.push_str(&format!("<li id=\"fn:{n}\">"));
             body.push_str(&note.body);
             for occurrence in 1..=note.references {
-                body.push_str(&format!(" <a href=\"#fnref:{n}:{occurrence}\">↩</a>"));
+                let label = if opts.english {
+                    format!("Back to footnote {n}, reference {occurrence}")
+                } else {
+                    format!("返回脚注 {n} 的第 {occurrence} 处引用")
+                };
+                body.push_str(&format!(
+                    " <a href=\"#fnref:{n}:{occurrence}\" aria-label=\"{label}\">↩</a>"
+                ));
             }
             body.push_str("</li>\n");
         }
         body.push_str("</ol></section>\n");
     }
-    let toc_html = if !opts.show_toc || toc.is_empty() {
-        String::new()
+    let navigation = reader_navigation(&toc, opts.english);
+    let layout = if toc.is_empty() {
+        "reader"
     } else {
-        let toc_heading = if opts.english {
-            "Table of Contents"
-        } else {
-            "目录"
-        };
-        let mut t = format!("<details class=\"toc\"><summary>{toc_heading}</summary><ul>\n");
-        for (lvl, id, title) in &toc {
-            t.push_str(&format!(
-                "<li class=\"toc-l{lvl}\"><a href=\"#{id}\">{}</a></li>\n",
-                escape_html(title)
-            ));
-        }
-        t.push_str("</ul></details>\n");
-        t
+        "reader with-toc"
     };
+    if !toc.is_empty() {
+        let back = if opts.english {
+            "Back to top"
+        } else {
+            "返回顶部"
+        };
+        body.push_str(&format!(
+            "<footer><a href=\"#mt:top\"><span aria-hidden=\"true\">↑</span> {back}</a></footer>\n"
+        ));
+    }
 
     let bg = hex_color(palette.paper);
     let surface = hex_color(palette.surface);
@@ -916,6 +1036,7 @@ fn export_html(
     let border = hex_color(palette.border);
 
     let html_lang = if opts.english { "en" } else { "zh-CN" };
+    let scheme = if palette.dark { "dark" } else { "light" };
     let favicon = app_favicon_data_uri();
 
     let html = format!(
@@ -928,6 +1049,7 @@ fn export_html(
 <link rel="icon" type="image/svg+xml" href="{favicon}" />
 <style>
 :root {{
+  color-scheme: {scheme};
   --bg: {bg};
   --surface: {surface};
   --fg: {fg};
@@ -935,45 +1057,19 @@ fn export_html(
   --accent: {accent};
   --border: {border};
 }}
-* {{ box-sizing: border-box; }}
-body {{
-  margin: 0;
-  padding: 40px 24px 72px;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: "Segoe UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
-  line-height: 1.75;
-}}
-main {{ max-width: 780px; margin: 0 auto; }}
-h1, h2, h3, h4 {{ line-height: 1.3; margin-top: 1.6em; margin-bottom: 0.6em; }}
-a {{ color: var(--accent); text-decoration: none; }}
-a:hover {{ text-decoration: underline; }}
-code {{ background: var(--surface); padding: 2px 5px; border-radius: 4px; font-family: Consolas, monospace; font-size: 0.9em; }}
-.code-card, pre {{ background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; overflow-x: auto; margin: 16px 0; }}
-.code-lang {{ font-size: 11px; color: var(--muted); text-transform: uppercase; margin-bottom: 6px; }}
-blockquote {{ margin: 16px 0; padding: 8px 16px; border-left: 3px solid var(--accent); color: var(--muted); background: var(--surface); border-radius: 0 6px 6px 0; }}
-.callout-title {{ font-weight: 700; font-size: 12px; margin-bottom: 4px; color: var(--accent); }}
-.table-wrap {{ overflow-x: auto; margin: 16px 0; }}
-table {{ width: 100%; border-collapse: collapse; }}
-th, td {{ border: 1px solid var(--border); padding: 8px 12px; }}
-th {{ background: var(--surface); font-weight: 600; }}
-img {{ max-width: 100%; border-radius: 6px; }}
-.math-block, .mermaid-card {{ overflow-x: auto; padding: 12px 0; text-align: center; }}
-.toc {{ background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 16px; margin-bottom: 24px; }}
-.toc ul {{ margin: 8px 0 0; padding-left: 18px; }}
-.toc-l2 {{ margin-left: 12px; }}
-.toc-l3 {{ margin-left: 24px; }}
-hr {{ border: none; border-top: 1px solid var(--border); margin: 24px 0; }}
-@media print {{ body {{ padding: 0; }} }}
+{css}
 </style>
 </head>
-<body>
-<main>
-{toc_html}{body}</main>
+<body id="mt:top">
+<div class="{layout}">
+{navigation}<main id="mt:content" tabindex="-1">
+{body}</main>
+</div>
 </body>
 </html>
 "#,
         title = escape_html(opts.title),
+        css = include_str!("reader.css"),
     );
     if links.unresolved.get() {
         images.warnings.push(if opts.english {
@@ -986,6 +1082,34 @@ hr {{ border: none; border-top: 1px solid var(--border); margin: 24px 0; }}
         html,
         warnings: images.warnings,
     }
+}
+
+/// One outline for every viewport. Native details, links and focus targets
+/// keep the document navigable offline, even with scripting disabled.
+fn reader_navigation(toc: &[(u8, String, String)], english: bool) -> String {
+    let Some(first_level) = toc.iter().map(|(level, ..)| *level).min() else {
+        return String::new();
+    };
+    let (heading, skip) = if english {
+        ("Table of Contents", "Skip to content")
+    } else {
+        ("目录", "跳到正文")
+    };
+    // Colons never occur in generated Markdown slugs.
+    let mut nav = format!(
+        "<a class=\"skip\" href=\"#mt:content\">{skip}</a>\n\
+         <nav aria-label=\"{heading}\"><details class=\"toc\" open>\
+         <summary>{heading}</summary><ul>\n"
+    );
+    for (level, id, title) in toc {
+        let depth = level - first_level;
+        nav.push_str(&format!(
+            "<li style=\"--depth:{depth}\"><a href=\"#{id}\">{}</a></li>\n",
+            escape_html(title)
+        ));
+    }
+    nav.push_str("</ul></details></nav>\n");
+    nav
 }
 
 fn push_target(
@@ -1021,6 +1145,59 @@ mod tests {
                 render_mermaid: None,
             },
         )
+    }
+
+    #[test]
+    fn reader_navigation_is_localized_and_does_not_collide_with_document_slugs() {
+        let html = simple_export("## mt:top\n\n### 章节 A\n\n###### 章节 A\n\n## mt:content");
+        assert!(html.contains(r##"href="#mt:content">跳到正文</a>"##));
+        assert!(html.contains(r#"<nav aria-label="目录">"#));
+        assert!(html.contains(r##"style="--depth:0"><a href="#mttop""##));
+        assert!(html.contains(r##"style="--depth:4"><a href="#章节-a-1""##));
+        for id in ["mt:top", "mt:content", "mttop", "mtcontent"] {
+            assert_eq!(html.matches(&format!("id=\"{id}\"")).count(), 1);
+        }
+        assert!(html.contains("返回顶部"));
+        assert!(!html.contains("<script"));
+        let plain = simple_export("A short note.");
+        assert!(!plain.contains("<nav"));
+        assert!(!plain.contains("<footer"));
+    }
+
+    #[test]
+    fn long_code_can_be_wrapped_without_modifying_its_source() {
+        let html = simple_export(
+            "~~~lang\nif a < b { println!(\"hello from a long line\"); }\n~~~\n\n~~~\nx\n~~~",
+        );
+        assert_eq!(html.matches(r#"class="code-wrap""#).count(), 1);
+        assert!(html.contains("自动换行"));
+        assert!(html.contains("if a &lt; b { println!(&quot;hello from a long line&quot;); }\n"));
+        assert!(html.contains("<pre><code>x\n</code></pre>"));
+    }
+
+    #[test]
+    fn mathml_keeps_accents_text_and_display_math_inside_its_parent() {
+        let html = simple_export(r#"The mean $\bar{x}$ is $$\frac{a+b}{2}\text{ A&B < 3}$$ here."#);
+        assert!(html.contains(r#"<mover accent="true"><mrow><mi>x</mi></mrow><mo>¯</mo></mover>"#));
+        assert!(html.contains(r#"<span class="math-block"><math"#));
+        assert!(html.contains("<mtext> A&amp;B &lt; 3</mtext></math></span> here.</p>"));
+        assert!(!html.contains("<p><div"));
+        let formula = format!("{}x < y{}", "{".repeat(128), "}".repeat(128));
+        let math = latex_to_mathml(&formula, false);
+        assert!(math.contains("x &lt; y"));
+        assert_eq!(
+            math.matches("<mrow>").count(),
+            math.matches("</mrow>").count()
+        );
+    }
+
+    #[test]
+    fn nested_alt_and_empty_headings_do_not_break_navigation() {
+        let html = simple_export("#\n\n## ![Map ![inset](inner.png) end|240](outer.png)\n");
+        assert!(html.contains(r#"alt="Map inset end" width="240""#));
+        assert!(!html.contains("inner.png"));
+        assert!(html.contains(r##"href="#map-inset-end""##));
+        assert!(!html.contains(r##"href="#sec-1""##));
     }
 
     #[test]

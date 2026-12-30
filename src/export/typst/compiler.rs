@@ -967,8 +967,14 @@ pub(super) fn compile_markdown_to_typst_localized(
                 push_cell_or_out(&mut table_buf, &mut out, "#strike[")
             }
             Event::End(TagEnd::Strikethrough) => push_cell_or_out(&mut table_buf, &mut out, "]"),
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                let s = if let Some(frag) = dest_url.trim().strip_prefix('#') {
+            Event::Start(Tag::Link {
+                dest_url,
+                link_type,
+                ..
+            }) => {
+                let s = if link_type == pulldown_cmark::LinkType::Email {
+                    format!("#link(\"mailto:{}\")[", escape_typst_string(&dest_url))
+                } else if let Some(frag) = dest_url.trim().strip_prefix('#') {
                     let fragment = crate::export::percent_decode_path(frag);
                     let slug = crate::mv_core::markdown::github_heading_slug(&fragment);
                     if let Some(&idx) = scan.slug_to_idx.get(&slug) {
