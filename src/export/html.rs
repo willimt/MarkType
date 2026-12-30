@@ -25,6 +25,11 @@ pub struct HtmlExportOptions<'a> {
 
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    push_escaped(&mut out, s);
+    out
+}
+
+fn push_escaped(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -35,7 +40,6 @@ pub fn escape_html(s: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
 }
 
 /// Convert common LaTeX expressions into clean native MathML markup.
@@ -341,9 +345,9 @@ fn read_braced(chars: &[char], mut i: usize) -> (String, usize) {
     (chars[start..i].iter().collect(), i)
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+fn append_base64(out: &mut String, bytes: &[u8]) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    out.reserve(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as usize;
         let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
@@ -362,14 +366,14 @@ fn base64_encode(bytes: &[u8]) -> String {
             out.push('=');
         }
     }
-    out
 }
 
 fn app_favicon_data_uri() -> &'static str {
     static URI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     URI.get_or_init(|| {
-        let b64 = base64_encode(include_bytes!("../../assets/icons/marktype.svg"));
-        format!("data:image/svg+xml;base64,{b64}")
+        let mut uri = String::from("data:image/svg+xml;base64,");
+        append_base64(&mut uri, include_bytes!("../../assets/icons/marktype.svg"));
+        uri
     })
 }
 
@@ -431,6 +435,7 @@ struct ImageResolver<'a> {
     output_dir: Option<PathBuf>,
     links: &'a RelativeLinks,
     inline: bool,
+    remaining_bytes: usize,
     preview_fallback: bool,
     english: bool,
     warnings: Vec<String>,
@@ -505,7 +510,7 @@ impl ImageResolver<'_> {
             return Some(self.links.rebase(safe_url.to_owned()));
         };
         if self.inline || self.preview_fallback {
-            match embed_image(&candidate) {
+            match embed_image(&candidate, &mut self.remaining_bytes) {
                 Ok(mut uri) => {
                     // An SVG fragment can select a particular view of the file.
                     if let Some((_, fragment)) = safe_url.split_once('#') {
@@ -539,8 +544,8 @@ impl ImageResolver<'_> {
     }
 }
 
-fn embed_image(path: &Path) -> Result<String, (&'static str, &'static str)> {
-    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+fn embed_image(path: &Path, remaining: &mut usize) -> Result<String, (&'static str, &'static str)> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -555,19 +560,27 @@ fn embed_image(path: &Path) -> Result<String, (&'static str, &'static str)> {
         _ => return Err(("unsupported image format", "不支持的图片格式")),
     };
     let read_error = ("read failed", "读取失败");
-    let too_large = ("over 8 MiB", "超过 8 MiB");
+    let too_large = if *remaining < MAX_BYTES {
+        ("total over 256 MiB", "嵌入图片合计超过 256 MiB")
+    } else {
+        ("over 8 MiB", "超过 8 MiB")
+    };
+    let limit = MAX_BYTES.min(*remaining);
     let file = fs::File::open(path).map_err(|_| read_error)?;
-    if file.metadata().map_err(|_| read_error)?.len() > MAX_BYTES {
+    if file.metadata().map_err(|_| read_error)?.len() > limit as u64 {
         return Err(too_large);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| read_error)?;
-    if bytes.len() as u64 > MAX_BYTES {
+    if bytes.len() > limit {
         return Err(too_large);
     }
-    Ok(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+    *remaining -= bytes.len();
+    let mut uri = format!("data:{mime};base64,");
+    append_base64(&mut uri, &bytes);
+    Ok(uri)
 }
 
 fn render_image(image: &ExportImage, resolver: &mut ImageResolver<'_>) -> String {
@@ -583,11 +596,12 @@ fn render_image(image: &ExportImage, resolver: &mut ImageResolver<'_>) -> String
         }
         return format!("<span class=\"missing-image\">{label}</span>");
     };
-    let mut img = format!(
-        "<img src=\"{}\" alt=\"{}\"",
-        escape_html(&url),
-        escape_html(&image.alt)
-    );
+    let mut img = String::with_capacity(url.len() + image.alt.len() + 80);
+    img.push_str("<img src=\"");
+    push_escaped(&mut img, &url);
+    img.push_str("\" alt=\"");
+    push_escaped(&mut img, &image.alt);
+    img.push('"');
     if let Some(title) = &image.title {
         img.push_str(&format!(" title=\"{}\"", escape_html(title)));
     }
@@ -683,6 +697,7 @@ pub(crate) fn export_html(
         base_dir: opts.base_dir,
         output_dir: directory,
         inline: opts.inline_local_images,
+        remaining_bytes: super::MAX_TOTAL_IMAGE_BYTES,
         // A Windows preview often resides on a different drive. Use an
         // in-scope copy for display only. Never write an absolute file URL.
         preview_fallback: output.is_some_and(|file| file.preview) && links.prefix.is_none(),
@@ -758,7 +773,7 @@ pub(crate) fn export_html(
                                     .filter(|title| !title.is_empty())
                                     .unwrap_or(&label);
                                 body.push_str("<div class=\"mermaid-card\"><img src=\"data:image/svg+xml;base64,");
-                                body.push_str(&base64_encode(svg.as_bytes()));
+                                append_base64(&mut body, svg.as_bytes());
                                 body.push_str("\" alt=\"");
                                 body.push_str(&escape_html(alt));
                                 body.push_str("\" /></div>\n");
@@ -1098,7 +1113,7 @@ pub(crate) fn export_html(
     let scheme = if palette.dark { "dark" } else { "light" };
     let favicon = app_favicon_data_uri();
 
-    let html = format!(
+    let header = format!(
         r#"<!DOCTYPE html>
 <html lang="{html_lang}">
 <head>
@@ -1123,14 +1138,16 @@ pub(crate) fn export_html(
 <body id="mt:top">
 <div class="{layout}">
 {navigation}<main id="mt:content" tabindex="-1">
-{body}</main>
-</div>
-</body>
-</html>
 "#,
         title = escape_html(opts.title),
         css = include_str!("reader.css"),
     );
+    // Reuse the body allocation. Interpolating it into the template can
+    // duplicate hundreds of MiB while exporting a photo-heavy document.
+    const END: &str = "</main>\n</div>\n</body>\n</html>\n";
+    body.reserve_exact(header.len() + END.len());
+    body.insert_str(0, &header);
+    body.push_str(END);
     if links.unresolved.get() {
         images.warnings.push(if opts.english {
             "Could not rebase local links. Original links were kept. Export to an existing folder on the same drive.".into()
@@ -1139,7 +1156,7 @@ pub(crate) fn export_html(
         });
     }
     HtmlExportResult {
-        html,
+        html: body,
         warnings: images.warnings,
     }
 }
@@ -1436,6 +1453,48 @@ mod tests {
         assert!(linked.html.contains("Image unavailable · Map"));
         assert!(!linked.html.contains(r#"src="map.svg""#));
         assert!(!linked.html.contains("PHN2Zy8+"));
+    }
+
+    #[test]
+    fn repeated_inlined_images_share_a_budget_and_fall_back_to_the_right_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("out");
+        fs::create_dir(&output).unwrap();
+        fs::write(root.path().join("map.svg"), "<svg/>").unwrap();
+        fs::write(root.path().join("tiny.png"), [0x89]).unwrap();
+        let links = RelativeLinks {
+            prefix: Some("../".into()),
+            unresolved: std::cell::Cell::new(false),
+        };
+        let mut images = ImageResolver {
+            base_dir: Some(root.path()),
+            output_dir: Some(output.canonicalize().unwrap()),
+            links: &links,
+            inline: true,
+            remaining_bytes: 7,
+            preview_fallback: false,
+            english: true,
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            images.resolve("map.svg#here").as_deref(),
+            Some("data:image/svg+xml;base64,PHN2Zy8+#here")
+        );
+        assert_eq!(
+            images.resolve("map.svg#there").as_deref(),
+            Some("../map.svg#there")
+        );
+        assert_eq!(images.warnings.len(), 1);
+        assert!(images.warnings[0].contains("256 MiB"));
+        assert_eq!(
+            images.resolve("tiny.png").as_deref(),
+            Some("data:image/png;base64,iQ==")
+        );
+        assert_eq!(images.remaining_bytes, 0);
+        // No destination to fall back to, as in a merged document.
+        images.output_dir = None;
+        assert_eq!(images.resolve("map.svg"), None);
+        assert_eq!(images.warnings.len(), 2);
     }
 
     #[test]

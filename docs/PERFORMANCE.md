@@ -1,5 +1,11 @@
 # Editor performance and release size
 
+## Standalone HTML with repeated images, 2026-12-30
+
+The HTML exporter now reuses its body buffer when adding the page header and footer. On Windows x64, the median peak working set of the test process fell from 102.9 MiB to 41.3 MiB. All six outputs were byte-identical at 34,346,122 bytes.
+
+The fixture contains 60 numbered level-two headings, each followed by a reference to the same 429,055-byte `docs/images/markdown-comparison.png`. A fresh process called `export_to_html_with_report` with the outline and local embedding enabled, then wrote the result to disk. The test used three alternating pairs of runs with Rust 1.100.1, unoptimized core builds, and no desktop window. Peak working set includes the process and file I/O. The desktop application's total memory use will differ.
+
 ## Windows x64 editing results, 2026-12-16
 
 Both builds used Rust 1.100.1, the same release profile and the expanded benchmark below. The baseline was the local workspace before this round of changes. Each cell is the median of five run medians, alternating which build ran first.

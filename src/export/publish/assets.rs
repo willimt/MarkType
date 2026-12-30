@@ -7,7 +7,7 @@ use super::{
 use crate::{
     desktop::media::{MAX_IMAGE_BYTES, MediaFormat},
     export::{
-        decode_image_path,
+        MAX_TOTAL_IMAGE_BYTES, decode_image_path,
         typst::{
             compiler::{heading_slug, markdown_options},
             frontmatter::strip_frontmatter,
@@ -26,7 +26,6 @@ use std::{
 use tempfile::TempDir;
 
 const MAX_ASSETS: usize = 2048;
-const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) struct MergedDocument {
     pub(crate) source: Arc<str>,
@@ -180,7 +179,7 @@ impl<'a> Assets<'a> {
             format!("assets/{digest}.{ext}")
         };
         if !self.files.contains(&file) {
-            if self.files.len() >= MAX_ASSETS || self.sent + bytes.len() > MAX_TOTAL_BYTES {
+            if self.files.len() >= MAX_ASSETS || self.sent + bytes.len() > MAX_TOTAL_IMAGE_BYTES {
                 return Err(StageError::Failed(text(
                     self.english,
                     "图片总量超过 2,048 张或 256 MiB",

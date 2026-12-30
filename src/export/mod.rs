@@ -13,6 +13,10 @@ pub mod typst;
 pub type HighlightHook<'a> = &'a dyn Fn(&str, &str) -> String;
 pub type MermaidHook<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// The bundle counts stored files once. In a standalone HTML document each
+/// use of an embedded image contributes another copy to the output.
+const MAX_TOTAL_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+
 /// Number every Mermaid diagram, including ones that rendered successfully.
 /// Count lines only as far as required for each diagnostic, in source order.
 struct MermaidRenderer<'a> {
