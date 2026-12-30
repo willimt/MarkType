@@ -93,6 +93,12 @@ fn moving_an_offline_page_preserves_chinese_links_without_exposing_local_paths()
     let report = export_to_html_with_report(md, options(&docs), &share.join("观察记录.html"));
     assert_eq!(report.warnings.len(), 1);
     assert!(report.warnings[0].contains("缺图.png"));
+    assert!(!report.html.contains("缺图.png"));
+    assert!(
+        report
+            .html
+            .contains(r#"<span class="missing-image">Image unavailable · 缺图</span>"#)
+    );
     assert!(report.html.contains(r##"href="#观测点-1">第二处</a>"##));
     assert!(report.html.contains("data:image/svg+xml;base64,PHN2Zy8+"));
     assert!(
@@ -102,6 +108,48 @@ fn moving_an_offline_page_preserves_chinese_links_without_exposing_local_paths()
     );
     assert!(!report.html.contains(&*tmp.path().to_string_lossy()));
     assert!(!report.html.contains("file:///"));
+}
+
+#[test]
+fn image_notices_omit_secrets_and_failed_embeds_cannot_open_a_different_local_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = tmp.path().join("shared");
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("lost.png"), b"unrelated").unwrap();
+    fs::write(tmp.path().join("plot.svg"), b"<svg/>").unwrap();
+    let md = r#"![remote](https://person:secret@assets.example.org/private.png?key=secret#big)
+
+![Soil & Water](lost.png?key=secret)
+
+![figure](plot.svg?time=14:30#grid)
+
+<p><img src="/D:/hidden/pic.png" alt="&lt;photo&gt;"><a href="\\server\hidden\doc.md">notes</a></p>"#;
+    let report = export_to_html_with_report(md, options(tmp.path()), &output.join("test.html"));
+    assert_eq!(report.warnings.len(), 3);
+    assert!(report.warnings[0].contains("assets.example.org"));
+    assert!(report.warnings[1].contains("lost.png"));
+    assert!(!report.warnings.join(" ").contains("secret"));
+    assert!(
+        report
+            .html
+            .contains("data:image/svg+xml;base64,PHN2Zy8+#grid")
+    );
+    assert!(report.html.contains("Image unavailable · Soil &amp; Water"));
+    assert!(report.html.contains("Image unavailable · &lt;photo&gt;"));
+    assert!(!report.html.contains("lost.png"));
+    assert!(!report.html.contains("hidden/"));
+    assert!(!report.html.contains(r"\\server"));
+    assert!(
+        report
+            .html
+            .contains(r#"<meta name="referrer" content="no-referrer" />"#)
+    );
+    let mut linked = options(tmp.path());
+    linked.inline_local_images = false;
+    let report =
+        export_to_html_with_report("![draft](lost.png)", linked, &output.join("test.html"));
+    assert!(report.html.contains(r#"src="../lost.png""#));
+    assert!(!report.html.contains(r#"src="lost.png""#));
 }
 
 #[test]

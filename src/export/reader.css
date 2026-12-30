@@ -67,6 +67,17 @@ main details { margin-block: 1.4em; padding: .7em 1em; border: 1px solid var(--b
 figure { margin: 1.6em 0; }
 figcaption, caption { color: var(--muted); padding: .4em; font-size: .9em; text-align: center; }
 img { max-width: 100%; height: auto; border-radius: .4rem; }
+.missing-image {
+  display: inline-block;
+  max-width: 100%;
+  padding: .32em .72em;
+  color: var(--muted);
+  font-size: .9em;
+  line-height: 1.5;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: .4rem;
+}
 
 /* Only the wide element should scroll, never the entire document. */
 .table-wrap, .math-block, .mermaid-card, pre {
@@ -221,6 +232,14 @@ nav { margin-bottom: 2rem; min-width: 0; }
   .with-toc main { grid-row: 1; grid-column: 1; }
   .toc ul { max-height: calc(100vh - 8rem); }
 }
+/* Follow the active heading in a long desktop outline. Give control back
+   while the reader is choosing a link. A touch list always scrolls freely. */
+@supports selector(:target-current) {
+  @media screen and (min-width: 64em) and (hover: hover) and (not (any-pointer: coarse)) {
+    .toc ul:not(:hover, :focus-within) { scroll-snap-type: y mandatory; }
+    .toc a:target-current { scroll-snap-align: center; }
+  }
+}
 @media screen and (max-width: 63.999em) {
   nav { border-bottom: 1px solid var(--border); padding-bottom: .4rem; margin-bottom: 1.5rem; }
   .toc a { padding-block: .65em; }
@@ -240,6 +259,8 @@ nav { margin-bottom: 2rem; min-width: 0; }
   .reader { max-width: none; }
   nav, footer, .skip, .code-wrap { display: none; }
   main { font-size: 11pt; }
+  main details::details-content { content-visibility: visible; }
+  main summary { display: block; }
   h1, h2, h3, h4, h5, h6, summary, .code-lang, .callout-title { break-after: avoid; }
   tr, figure, img, .math-block, .mermaid-card { break-inside: avoid; }
   p { widows: 3; orphans: 3; }

@@ -62,24 +62,42 @@ pub(super) fn sanitize_href(raw: &str) -> String {
         let slug = github_heading_slug(&super::percent_decode_path(fragment));
         return format!("#{slug}");
     }
-    // Strip ASCII whitespace & control chars when inspecting any explicit scheme
-    let compact: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
-        .collect();
-    let lower = compact.to_ascii_lowercase();
-    if lower.starts_with('#') || lower.starts_with('/') {
-        return trimmed.to_owned();
-    }
-    if let Some((scheme, _)) = lower.split_once(':') {
-        // A colon after the first path component, '?' or '#' is not a scheme.
-        if scheme.contains(['/', '?', '#']) || matches!(scheme, "http" | "https" | "mailto") {
-            trimmed.to_owned()
-        } else {
-            "#".to_owned()
-        }
-    } else {
+    if allowed_reference(trimmed, false) {
         trimmed.to_owned()
+    } else {
+        "#".to_owned()
+    }
+}
+
+/// Inspect only the scheme. A colon in a file's query or fragment does
+/// not introduce a scheme. Never copy a Windows drive or UNC path to HTML.
+fn allowed_reference(url: &str, image: bool) -> bool {
+    let clean = url
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_ascii_whitespace());
+    let start: String = clean.clone().take(4).collect();
+    if start.starts_with('\\')
+        || start.starts_with("/\\")
+        || matches!(start.as_bytes(), [b'/', drive, b':', ..] if drive.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let prefix: String = clean
+        .take_while(|&c| !matches!(c, '/' | '?' | '#'))
+        .collect();
+    let Some((scheme, _)) = prefix.split_once(':') else {
+        return true;
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => true,
+        "mailto" => !image,
+        "data" => {
+            image
+                && url
+                    .get(..11)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"))
+        }
+        _ => false,
     }
 }
 
@@ -355,31 +373,6 @@ fn app_favicon_data_uri() -> &'static str {
     })
 }
 
-fn sanitize_img_src(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let compact: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
-        .collect();
-    let lower = compact.to_ascii_lowercase();
-    if let Some((scheme, _)) = lower.split_once(':') {
-        let has_slash_before_colon = trimmed
-            .find(':')
-            .zip(trimmed.find('/'))
-            .is_some_and(|(c, s)| s < c);
-        if has_slash_before_colon
-            || matches!(scheme, "http" | "https")
-            || lower.starts_with("data:image/")
-        {
-            trimmed.to_owned()
-        } else {
-            String::new()
-        }
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Convert path components separately. A file named "a#b%20.png" must not
 /// become a fragment or point to a different file after URL decoding.
 fn relative_url(from_dir: &Path, target: &Path) -> Option<String> {
@@ -436,63 +429,78 @@ impl RelativeLinks {
 struct ImageResolver<'a> {
     base_dir: Option<&'a Path>,
     output_dir: Option<PathBuf>,
+    links: &'a RelativeLinks,
     inline: bool,
     english: bool,
     warnings: Vec<String>,
 }
 
-impl<'a> ImageResolver<'a> {
-    fn new(opts: &HtmlExportOptions<'a>, output_dir: Option<&Path>) -> Self {
-        Self {
-            base_dir: opts.base_dir,
-            output_dir: output_dir.and_then(|dir| {
-                let dir = if dir.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    dir
-                };
-                fs::canonicalize(dir).ok()
-            }),
-            inline: opts.inline_local_images,
-            english: opts.english,
-            warnings: Vec::new(),
-        }
-    }
-
+impl ImageResolver<'_> {
     fn warn(&mut self, src: &str, en: &str, zh: &str) {
+        // Signed URLs can contain credentials. Reports, notices and logs need
+        // the server name or a local filename, never the entire query string.
+        let path = src.split(['?', '#']).next().unwrap_or_default();
+        let label = match path.split_once("//") {
+            Some((_, authority)) => authority
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .rsplit('@')
+                .next()
+                .unwrap_or_default(),
+            None => path,
+        };
+        let label: String = label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
         self.warnings.push(if self.english {
-            format!("Image not embedded ({en}): {src}")
+            format!("Image not embedded ({en}): {label}")
         } else {
-            format!("图片未嵌入（{zh}）：{src}")
+            format!("图片未嵌入（{zh}）：{label}")
         });
     }
 
-    fn resolve(&mut self, raw_url: &str) -> String {
-        let safe_url = sanitize_img_src(raw_url);
-        if safe_url.is_empty() {
+    fn resolve(&mut self, raw_url: &str) -> Option<String> {
+        let safe_url = raw_url.trim();
+        if safe_url.is_empty() || !allowed_reference(safe_url, true) {
             self.warn(raw_url, "invalid source", "来源无效");
-            return safe_url;
+            return None;
         }
-        let lower = safe_url.to_ascii_lowercase();
+        let lower = safe_url
+            .chars()
+            .take(11)
+            .collect::<String>()
+            .to_ascii_lowercase();
         if lower.starts_with("data:image/") {
-            return safe_url;
+            return Some(safe_url.to_owned());
         }
         if lower.starts_with("https:") || lower.starts_with("http:") || lower.starts_with("//") {
             if self.inline {
-                self.warn(&safe_url, "requires a network connection", "需要联网加载");
+                self.warn(safe_url, "requires a network connection", "需要联网加载");
             }
-            return safe_url;
+            return Some(safe_url.to_owned());
         }
         if !self.inline && self.output_dir.is_none() {
-            return safe_url;
+            return Some(safe_url.to_owned());
         }
-        let Some(candidate) = super::resolve_confined_local_image(&safe_url, self.base_dir) else {
+        let Some(candidate) = super::resolve_confined_local_image(safe_url, self.base_dir) else {
             self.warn(
-                &safe_url,
+                safe_url,
                 "missing or outside the document folder",
                 "文件不存在或超出文档目录",
             );
-            return safe_url;
+            if safe_url.starts_with('/') {
+                return Some(safe_url.to_owned());
+            }
+            // A missing relative file may exist in the receiving folder.
+            // In linked mode point back to the original location so that
+            // restoring the image there also repairs the exported page.
+            if self.inline || self.links.prefix.is_none() {
+                return None;
+            }
+            return Some(self.links.rebase(safe_url.to_owned()));
         };
         if self.inline {
             match embed_image(&candidate) {
@@ -502,9 +510,9 @@ impl<'a> ImageResolver<'a> {
                         uri.push('#');
                         uri.push_str(fragment);
                     }
-                    return uri;
+                    return Some(uri);
                 }
-                Err((en, zh)) => self.warn(&safe_url, en, zh),
+                Err((en, zh)) => self.warn(safe_url, en, zh),
             }
         }
         if let Some(dir) = &self.output_dir {
@@ -512,15 +520,15 @@ impl<'a> ImageResolver<'a> {
                 if let Some(i) = safe_url.find(['?', '#']) {
                     url.push_str(&safe_url[i..]);
                 }
-                return url;
+                return Some(url);
             }
             self.warn(
-                &safe_url,
+                safe_url,
                 "cannot rebase the link to the output directory",
                 "无法按目标目录重算链接",
             );
         }
-        safe_url
+        None
     }
 }
 
@@ -556,7 +564,18 @@ fn embed_image(path: &Path) -> Result<String, (&'static str, &'static str)> {
 }
 
 fn render_image(image: &ExportImage, resolver: &mut ImageResolver<'_>) -> String {
-    let url = resolver.resolve(&image.src);
+    let Some(url) = resolver.resolve(&image.src) else {
+        let mut label = if resolver.english {
+            "Image unavailable".to_owned()
+        } else {
+            "图片不可用".to_owned()
+        };
+        if !image.alt.trim().is_empty() {
+            label.push_str(" · ");
+            label.push_str(&escape_html(&image.alt));
+        }
+        return format!("<span class=\"missing-image\">{label}</span>");
+    };
     let mut img = format!(
         "<img src=\"{}\" alt=\"{}\"",
         escape_html(&url),
@@ -617,13 +636,19 @@ pub(crate) fn export_html(
     opts: HtmlExportOptions<'_>,
     output_dir: Option<&Path>,
 ) -> HtmlExportResult {
-    let mut images = ImageResolver::new(&opts, output_dir);
+    let directory = output_dir.and_then(|dir| {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        fs::canonicalize(dir).ok()
+    });
     // Compute the URL from the exported file back to the note's folder once.
     // Keep the original href suffix intact, even for missing files or links
     // containing encoded path components, a query string, or a fragment.
     let prefix = match (output_dir, opts.base_dir) {
-        (Some(_), Some(base)) => images
-            .output_dir
+        (Some(_), Some(base)) => directory
             .as_deref()
             .zip(fs::canonicalize(base).ok())
             .and_then(|(out, base)| relative_url(out, &base)),
@@ -632,6 +657,14 @@ pub(crate) fn export_html(
     let links = RelativeLinks {
         prefix,
         unresolved: std::cell::Cell::new(false),
+    };
+    let mut images = ImageResolver {
+        base_dir: opts.base_dir,
+        output_dir: directory,
+        inline: opts.inline_local_images,
+        english: opts.english,
+        warnings: Vec::new(),
+        links: &links,
     };
     let target = Target::Html(&links);
     let palette = if opts.light_print {
@@ -1044,6 +1077,7 @@ pub(crate) fn export_html(
 <html lang="{html_lang}">
 <head>
 <meta charset="utf-8" />
+<meta name="referrer" content="no-referrer" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{title}</title>
 <link rel="icon" type="image/svg+xml" href="{favicon}" />
@@ -1251,7 +1285,8 @@ mod tests {
 <img src="raw.png" alt="图注|640" width="120" />"#,
         );
         assert!(html.contains(r#"<img src="bad.png" alt="图注|640x0" loading="lazy" />"#));
-        assert!(html.contains(r#"<img src="" alt="图注" width="640""#));
+        assert!(html.contains(r#"<span class="missing-image">图片不可用 · 图注</span>"#));
+        assert!(!html.contains(r#"<img src="""#));
         assert!(!html.contains("javascript:evil"));
         assert!(html.contains(r#"<img src="raw.png" alt="图注|640" width="120""#));
     }
