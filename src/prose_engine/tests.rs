@@ -1937,3 +1937,92 @@ fn valid_gfm_container_edge_cases_open_without_load_error() {
         );
     }
 }
+
+#[test]
+fn backspace_deleting_nested_list_items_keeps_remaining_siblings_nested_and_undoes() {
+    fn caret_at_end_of(engine: &mut ProseEngine, needle: &str) {
+        let mut found = None;
+        engine.doc().descendants(&mut |node, pos, _, _| {
+            if found.is_none()
+                && node.is_text()
+                && let Some(byte_idx) = node.text().unwrap_or_default().find(needle)
+            {
+                let prefix_u16: usize = node.text().unwrap()[..byte_idx + needle.len()]
+                    .chars()
+                    .map(char::len_utf16)
+                    .sum();
+                found = Some(pos + prefix_u16);
+            }
+            found.is_none()
+        });
+        let pos = found.unwrap_or_else(|| panic!("no text {needle:?}"));
+        assert!(engine.set_text_selection(pos, pos));
+    }
+
+    // 1. Two-level bullet list: delete 2nd nested item ("二级2").
+    let bullet_md = "- 一级1\n  - 二级1\n  - 二级2\n  - 二级3\n  - 二级4\n- 一级2\n";
+    let mut engine = ProseEngine::from_markdown(bullet_md);
+    caret_at_end_of(&mut engine, "二级2");
+    for _ in 0.."二级2".chars().count() {
+        assert!(engine.delete_backward());
+    }
+    assert!(engine.delete_backward());
+    let top = engine.doc().child(0);
+    assert_eq!(top.ty().name(), "bulletList");
+    assert_eq!(top.child_count(), 2);
+    let nested = top.child(0).child(1);
+    assert_eq!(nested.ty().name(), "bulletList");
+    assert_eq!(nested.child_count(), 3);
+    let nested_texts: Vec<String> = (0..nested.child_count())
+        .map(|i| nested.child(i).text_content())
+        .collect();
+    assert_eq!(nested_texts, vec!["二级1", "二级3", "二级4"]);
+    assert_eq!(
+        engine.to_markdown(),
+        "- 一级1\n\n  - 二级1\n  - 二级3\n  - 二级4\n\n- 一级2\n"
+    );
+
+    // Undo restores the 4-item level-2 list structure.
+    assert!(engine.undo());
+    assert_eq!(
+        engine.doc().child(0).child(0).child(1).child_count(),
+        4,
+        "undo must restore all 4 level-2 items"
+    );
+    assert_eq!(engine.to_markdown(), bullet_md);
+
+    // 2. Delete 1st nested item ("二级1").
+    let mut engine = ProseEngine::from_markdown(bullet_md);
+    caret_at_end_of(&mut engine, "二级1");
+    for _ in 0.."二级1".chars().count() {
+        assert!(engine.delete_backward());
+    }
+    assert!(engine.delete_backward());
+    assert_eq!(
+        engine.to_markdown(),
+        "- 一级1\n\n  - 二级2\n  - 二级3\n  - 二级4\n\n- 一级2\n"
+    );
+
+    // 3. Two-level ordered list: deleting "二级2" keeps "二级3" and "二级4" at level 2.
+    let ordered_md = "1. 一级1\n   1. 二级1\n   2. 二级2\n   3. 二级3\n   4. 二级4\n2. 一级2\n";
+    let mut engine = ProseEngine::from_markdown(ordered_md);
+    caret_at_end_of(&mut engine, "二级2");
+    for _ in 0.."二级2".chars().count() {
+        assert!(engine.delete_backward());
+    }
+    assert!(engine.delete_backward());
+    let top = engine.doc().child(0);
+    assert_eq!(top.ty().name(), "orderedList");
+    assert_eq!(top.child_count(), 2);
+    let nested = top.child(0).child(1);
+    assert_eq!(nested.ty().name(), "orderedList");
+    assert_eq!(nested.child_count(), 3);
+    let nested_texts: Vec<String> = (0..nested.child_count())
+        .map(|i| nested.child(i).text_content())
+        .collect();
+    assert_eq!(nested_texts, vec!["二级1", "二级3", "二级4"]);
+    assert_eq!(
+        engine.to_markdown(),
+        "1. 一级1\n\n   1. 二级1\n   2. 二级3\n   3. 二级4\n\n2. 一级2\n"
+    );
+}

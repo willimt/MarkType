@@ -14,8 +14,9 @@ use crate::rich_editor::{
         BoxCommand, Dispatch, command, is_node_active, join_backward, join_textblock_backward,
         join_textblock_forward, lift, lift_list_item,
     },
-    model::{Fragment, NodeType, ResolvedPos},
+    model::{Fragment, Node, NodeType, ResolvedPos},
     state::{EditorState, Selection, TextSelection},
+    transform::can_join,
 };
 
 /// A list item type and the list types that hold it.
@@ -127,7 +128,9 @@ fn has_list_before(state: &EditorState, wrappers: &[String]) -> bool {
 /// Tiptap's list Backspace: takes back an input rule; at the start of a
 /// paragraph right after a list, moves the paragraph into the list's last
 /// item and joins it with that item's text; at the start of an item's
-/// first child, lifts the item out.
+/// first child, merges into the previous sibling item when present,
+/// deletes an empty first nested item (or empty nested list), and lifts
+/// only for non-empty first nested items or first top-level items.
 pub fn handle_backspace(
     state: &EditorState,
     mut dispatch: Dispatch<'_>,
@@ -191,14 +194,204 @@ pub fn handle_backspace(
         return false;
     }
     let from = selection.resolved_from();
-    if from.depth < 1 {
+    if from.depth < 2 {
         return false;
     }
     let item_depth = from.depth - 1;
+    let list_depth = item_depth - 1;
     if from.node(item_depth).ty() != item || from.index(item_depth) != 0 {
         return false;
     }
+    let item_index = from.index(list_depth);
+    if item_index > 0 {
+        return join_list_item_backward(state, dispatch, item, from, item_depth, list_depth);
+    }
+    let is_nested = list_depth >= 2
+        && (from.node(list_depth - 1).ty() == item
+            || from.node(list_depth - 2).ty().is_in_group("list"));
+    if is_nested && from.parent().content().size() == 0 {
+        return delete_empty_first_nested_item(state, dispatch, from, item_depth, list_depth);
+    }
     lift_list_item(item.clone())(state, dispatch)
+}
+
+// Walks down `last_child()` from `node` (whose content ends at `content_end`)
+// to find the trailing textblock and the position at the end of its content.
+fn trailing_textblock(node: &Node, content_end: usize) -> Option<(usize, Node)> {
+    let mut cur = node.clone();
+    let mut end_pos = content_end;
+    while !cur.is_textblock() {
+        if cur.ty().spec().isolating {
+            return None;
+        }
+        let last = cur.last_child()?.clone();
+        if last.is_leaf() && !last.is_textblock() {
+            return None;
+        }
+        end_pos = end_pos.checked_sub(1)?;
+        cur = last;
+    }
+    Some((end_pos, cur))
+}
+
+// Merges a non-first list item backward into its previous sibling item without
+// disturbing subsequent sibling items in the same list.
+fn join_list_item_backward(
+    state: &EditorState,
+    dispatch: Dispatch<'_>,
+    item: &NodeType,
+    from: &ResolvedPos,
+    item_depth: usize,
+    list_depth: usize,
+) -> bool {
+    let list_node = from.node(list_depth);
+    let item_index = from.index(list_depth);
+    let prev_item = list_node.child(item_index - 1);
+    let cur_item = from.node(item_depth);
+    if prev_item.ty() != item {
+        return false;
+    }
+    let item_from = from.before(item_depth);
+    let item_to = from.after(item_depth);
+    let prev_item_end = item_from - 1;
+    let cur_first_content = from.parent().content();
+    let cur_rest: Vec<Node> = (1..cur_item.child_count())
+        .map(|i| cur_item.child(i).clone())
+        .collect();
+    let trailing = trailing_textblock(prev_item, prev_item_end);
+    let can_merge_inline = trailing.as_ref().is_some_and(|(_, tb)| {
+        !tb.ty().spec().code
+            && (cur_first_content.size() == 0
+                || tb.can_replace(
+                    tb.child_count(),
+                    tb.child_count(),
+                    cur_first_content,
+                    0,
+                    cur_first_content.child_count(),
+                ))
+    });
+    let mut tr = state.tr();
+    if can_merge_inline {
+        let (prev_text_end, _) = trailing.unwrap();
+        if tr.delete(item_from, item_to).is_err() {
+            return false;
+        }
+        if cur_first_content.size() > 0
+            && tr.insert(prev_text_end, cur_first_content.clone()).is_err()
+        {
+            return false;
+        }
+        if !cur_rest.is_empty() {
+            let insert_rest_at = tr.mapping.map(prev_item_end, 1);
+            if tr.insert(insert_rest_at, Fragment::from(cur_rest)).is_err() {
+                return false;
+            }
+            if let Ok(join_at) = tr.doc().resolve(insert_rest_at)
+                && can_join(tr.doc(), join_at.pos)
+                && let (Some(before), Some(after)) = (join_at.node_before(), join_at.node_after())
+                && before.ty() == after.ty()
+                && before.ty().is_in_group("list")
+            {
+                let _ = tr.join(join_at.pos, 1);
+            }
+        }
+        tr.set_selection(TextSelection::create(tr.doc(), prev_text_end, None));
+    } else if cur_first_content.size() == 0 {
+        if tr.delete(item_from, item_to).is_err() {
+            return false;
+        }
+        if !cur_rest.is_empty() {
+            if tr.insert(prev_item_end, Fragment::from(cur_rest)).is_err() {
+                return false;
+            }
+            if let Ok(join_at) = tr.doc().resolve(prev_item_end)
+                && can_join(tr.doc(), join_at.pos)
+                && let (Some(before), Some(after)) = (join_at.node_before(), join_at.node_after())
+                && before.ty() == after.ty()
+                && before.ty().is_in_group("list")
+            {
+                let _ = tr.join(join_at.pos, 1);
+            }
+        }
+        if let Ok(at) = tr.doc().resolve(prev_item_end) {
+            tr.set_selection(Selection::near(&at, -1));
+        }
+    } else {
+        if !can_join(state.doc(), item_from) || tr.join(item_from, 1).is_err() {
+            return false;
+        }
+        tr.set_selection(TextSelection::create(tr.doc(), item_from, None));
+    }
+    tr.scroll_into_view();
+    if let Some(dispatch) = dispatch {
+        dispatch(tr);
+    }
+    true
+}
+
+// Deletes an empty first item of a nested list (removing the nested list when
+// it was the sole item, or hoisting a single child sublist) without hijacking
+// subsequent sibling items into it.
+fn delete_empty_first_nested_item(
+    state: &EditorState,
+    dispatch: Dispatch<'_>,
+    from: &ResolvedPos,
+    item_depth: usize,
+    list_depth: usize,
+) -> bool {
+    let list_node = from.node(list_depth);
+    let cur_item = from.node(item_depth);
+    let item_from = from.before(item_depth);
+    let item_to = from.after(item_depth);
+    let list_from = from.before(list_depth);
+    let list_to = from.after(list_depth);
+    let mut tr = state.tr();
+    if cur_item.child_count() == 1 {
+        let deleted = if list_node.child_count() > 1 {
+            tr.delete(item_from, item_to)
+        } else {
+            tr.delete(list_from, list_to)
+        };
+        if deleted.is_err() {
+            return false;
+        }
+        if let Ok(at) = tr.doc().resolve(list_from) {
+            tr.set_selection(Selection::near(&at, -1));
+        }
+    } else if cur_item.child_count() == 2
+        && (cur_item.child(1).ty().is_in_group("list") || cur_item.child(1).ty() == list_node.ty())
+        && cur_item.child(1).child_count() > 0
+        && list_node.can_replace(
+            0,
+            1,
+            cur_item.child(1).content(),
+            0,
+            cur_item.child(1).child_count(),
+        )
+    {
+        if tr
+            .replace_with(item_from, item_to, cur_item.child(1).content().clone())
+            .is_err()
+        {
+            return false;
+        }
+        if let Ok(at) = tr.doc().resolve(list_from) {
+            tr.set_selection(Selection::near(&at, -1));
+        }
+    } else if cur_item.child_count() > 1 && cur_item.child(1).ty() == from.parent().ty() {
+        let para_from = from.before(from.depth);
+        if tr.delete(para_from, from.after(from.depth)).is_err() {
+            return false;
+        }
+        tr.set_selection(TextSelection::create(tr.doc(), para_from + 1, None));
+    } else {
+        return false;
+    }
+    tr.scroll_into_view();
+    if let Some(dispatch) = dispatch {
+        dispatch(tr);
+    }
+    true
 }
 
 // The cursor's innermost item of `item` and the position `depth` levels
